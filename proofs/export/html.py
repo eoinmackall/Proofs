@@ -94,9 +94,9 @@ def _script_json(value: Any) -> str:
             .replace(" ", "\\u2029"))
 
 
-def _cited_refs(node: Mapping[str, Any]) -> List[str]:
+def _cited_axioms(node: Mapping[str, Any]) -> List[str]:
     out: List[str] = []
-    for r in node.get("cited_references") or []:
+    for r in node.get("cited_axioms") or []:
         if isinstance(r, str) and r.strip() and r not in out:
             out.append(r)
     return out
@@ -127,7 +127,7 @@ def render(
             "x": nd["x"], "y": nd["y"], "r": nd["r"], "n": nd["cited_by"],
             "s": nd["suspended"], "res": nd.get("settles"), "ext": nd["external"],
             "why": list(suspended.get(nd["id"], ())) if nd["suspended"] else [],
-            "refs": _cited_refs(node),
+            "axioms": _cited_axioms(node),
             "st": str(node.get("statement") or "").strip(),
             "pf": str(node.get("proof") or "").strip(),
         })

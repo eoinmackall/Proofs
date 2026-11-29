@@ -675,10 +675,10 @@
     section(`Cites (${cited.length})`, cited.length ? linkList(cited) : el("div", "empty", "Nothing."));
     section(`Cited by (${citers[i].length})`,
             citers[i].length ? linkList(citers[i].map((j) => N[j].id)) : el("div", "empty", "Nothing yet."));
-    if (d.refs.length) {
-      const refs = el("div", "links");
-      for (const r of d.refs) refs.append(el("span", "", r));
-      section(`References (${d.refs.length})`, refs);
+    if (d.axioms.length) {
+      const axioms = el("div", "links");
+      for (const a of d.axioms) axioms.append(el("span", "", a));
+      section(`Axioms (${d.axioms.length})`, axioms);
     }
     panel.scrollTop = 0;
   }

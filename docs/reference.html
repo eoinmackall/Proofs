@@ -102,9 +102,8 @@
             <tbody>
               <tr><td><code>proofs config [--global] KEY [VALUE]</code></td><td>Read, set, or remove <code>user.id</code>, <code>user.name</code>, and <code>user.email</code> in <code>~/.config/proofs/config</code>. Use <code>--list</code> to see current values.</td></tr>
               <tr><td><code>proofs init [DIR]</code></td><td>Initialize a workspace: creates <code>conjectures/</code>, <code>.proofs</code>, <code>.proofs-local.json</code> (defaults, plus blank model entries and routes to fill in), and updates the managed <code>.gitignore</code> block.</td></tr>
-              <tr><td><code>proofs new NAME</code></td><td>Create <code>conjectures/NAME/</code> with a blank statement and notes, an empty <code>references/</code> directory, and <code>references.md</code> initialized to <code>[]</code>. An existing name is refused.</td></tr>
+              <tr><td><code>proofs new NAME</code></td><td>Create <code>conjectures/NAME/</code> with a blank statement and notes, an empty <code>references/</code> directory, and an <code>axioms.toml</code> holding only a comment on its format. An existing name is refused.</td></tr>
               <tr><td><code>proofs run DIR [FLAGS]</code></td><td>Run the serial or <code>--parallel N</code> proving loop on a conjecture.</td></tr>
-              <tr><td><code>proofs parse DIR [FLAGS]</code></td><td>Maintainer tool: parse local <code>references/</code> files into committed <code>references.md</code>.</td></tr>
               <tr><td><code>proofs verify DIR LEMMA_ID [--full]</code></td><td>Check a stored lemma. Add <code>--full</code> to check everything it depends on, <code>--tools ... --run-code</code> to rerun its scripts, or <code>--parallel N</code> to run verifier checks in parallel.</td></tr>
               <tr><td><code>proofs verify DIR --uncertified</code></td><td>Verify every suspended lemma whose only fault is a missing certificate, from the roots up.</td></tr>
               <tr><td><code>proofs repair PATH_TO_REFUTATION</code></td><td>Re-verify or re-prove a refuted lemma and repair affected dependents up the DAG.</td></tr>
@@ -114,7 +113,8 @@
               <tr><td><code>proofs export DIR [LEMMA_ID] -o OUT --format ...</code></td><td>Export the whole DAG, one <code>--user</code>, or a lemma's closure as <code>latex</code>, interactive <code>html</code>, or <code>png</code>. Add <code>--suspended</code> to include suspended lemmas, marked in red.</td></tr>
               <tr><td><code>proofs limits DIR</code></td><td>Display active <code>code.*</code> limits and which config layer each value came from.</td></tr>
               <tr><td><code>proofs tools lock|check DIR</code></td><td><code>lock</code> writes <code>tools.lock</code> from <code>flake.nix</code> via <code>nix eval</code>; <code>check</code> verifies installed tools and sandbox availability.</td></tr>
-              <tr><td><code>proofs migrate [DIR]</code></td><td>Rewrite a legacy format-1 workspace as format-2 streams. Commit or back up the workspace first and review the rewritten files before sharing.</td></tr>
+              <tr><td><code>proofs axioms lock|update DIR</code></td><td>Maintainer tool: pin <code>axioms.toml</code> in <code>axioms.lock</code>. <code>lock</code> takes new axioms only; <code>update</code> also edited and removed ones, after listing the lemmas they affect (<code>--yes</code> to skip the question).</td></tr>
+              <tr><td><code>proofs migrate [DIR]</code></td><td>Rewrite an older workspace as format 3: format-1 per-user files as streams, and format 2’s <code>references.md</code> as <code>axioms.toml</code> (cited references become axioms; the rest move to <code>references/migrated_references.md</code>). Stop any run on it, commit or back up the workspace first, and review the rewritten files before sharing.</td></tr>
             </tbody>
           </table>
         </div>
@@ -203,7 +203,7 @@
           Without <code>-n</code>, a whole-graph export is <code>proof</code> plus the format’s extension. Give a lemma ID after the conjecture name to export just its argument and everything it cites. Alternatively, <code>--user alice</code> selects Alice’s lemmas, not other contributors’ lemmas they cite. Suspended lemmas are left out unless you add <code>--suspended</code>, which includes them and marks them in red: red ringed dots in the graph, and a red “(suspended)” tag with the reasons in LaTeX. Choose the format according to what you want to read:
         </p>
         <ul>
-          <li><code>--format latex</code> (<code>.tex</code>): dependency-ordered lemmas, cross-referenced citations, references section, and a verbatim Computations appendix with SHA-256 hashes and recorded <code>RESULT</code>s.</li>
+          <li><code>--format latex</code> (<code>.tex</code>): dependency-ordered lemmas, cross-referenced citations, an axioms section, and a verbatim Computations appendix with SHA-256 hashes and recorded <code>RESULT</code>s.</li>
           <li><code>--format html</code> (<code>.html</code>): an interactive citation graph with KaTeX included, so it works offline. Rows show depth, colors identify contributors, and larger dots indicate more citations. With <code>--suspended</code>, suspended lemmas are included as red dots ringed in red, and a double ring marks the lemma that settles the conjecture, always labelled with whether it proves or disproves it. You can pan, zoom, find a lemma by ID, trace a chain of citations, or switch between Light, Dark and Theme, which uses this site’s palette and follows your OS setting. <code>--theme light|dark|proofs</code> picks the one it opens in (default <code>proofs</code>).</li>
           <li><code>--format png</code> (<code>.png</code>): static citation graph rendered via <code>matplotlib</code> (up to 3840×2160, <code>--theme light|dark|proofs|proofs-light</code>, where <code>proofs</code> is this site’s palette and <code>proofs-light</code> its light variant).</li>
         </ul>
@@ -216,7 +216,7 @@
           The program repository contains the CLI (<code>proofs/cli/</code>) and default prompts (<code>proofs/agents/</code>). You do not edit those to add a problem. Below is the separate workspace for the parity example <em>after some runs</em>. Don’t worry if <code>dags/</code>, <code>certificates/</code>, or the optional code files don’t exist immediately after <code>proofs new</code>.
         </p>
 <pre><code># Workspace root (e.g. ~/my-proofs/)
-.proofs                                  # workspace marker (format = 2)
+.proofs                                  # workspace marker (format = 3)
 .gitignore                               # managed proofs ignore block + your rules
 .proofs-local.json                       # gitignored: machine limits, settings &amp; llm.models/routes
 conjectures/
@@ -227,9 +227,9 @@ conjectures/
     computations/&lt;user&gt;/&lt;run&gt;/*.jsonl    # committed: code execution records
     code/&lt;user&gt;/&lt;run&gt;/&lt;sha256&gt;.sage      # committed: scripts cited by proofs
     refutations/*.json                   # committed: active/stale refutations
-    references.md                        # committed: parsed theorem collection
+    axioms.toml, axioms.lock             # committed: citable unproved results, pinned
     flake.nix, flake.lock, tools.lock    # optional, committed: reproducible code tools
-    references/                          # gitignored: maintainer-local source papers
+    references/                          # gitignored: your source material (not citable)
     comments.md                          # gitignored: private planner notes
     checkpoints/&lt;user&gt;/&lt;run&gt;/            # gitignored: atomic checkpoints &amp; locks
     scratch/&lt;user&gt;/&lt;run&gt;/                # gitignored: in-flight scripts</code></pre>

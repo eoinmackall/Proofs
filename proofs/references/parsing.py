@@ -1,5 +1,11 @@
 """Standalone references parser.
 
+NOT WIRED TO THE CLI. Format 3 replaced references.md with hand-written
+axioms (proofs/axioms), and proofs parse is gone; this module is kept as the
+starting point of the library builder (proofs library), which will index
+references/ as background material the agents may read but never cite.
+What follows describes the format-2 behaviour.
+
 Scans a conjecture's references/ directory for .tex/.md/plain-text files,
 reads each one with the LLM (proofs/agents/parsing.md), extracts the theorem-level
 results, and writes them to references.md as a strict JSON array:

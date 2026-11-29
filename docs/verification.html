@@ -96,7 +96,7 @@
 <pre><code>SHA-256({
   statement_hash,                    # whitespace-normalized statement
   proof_hash,                        # whitespace-normalized proof
-  sorted_cited_statement_hashes,     # cited lemmas' statements + cited references' formal statements
+  sorted_cited_statement_hashes,     # cited lemmas' and cited axioms' statements
   computations                       # script hashes, languages and recorded RESULTs
 })</code></pre>
         <ul>
@@ -126,7 +126,7 @@
           <li>It holds no valid certificate (<code>uncertified</code>).</li>
           <li>A refutation matches its current hash (<code>refuted</code>).</li>
           <li>It has conflicting fork versions or lies on a citation cycle.</li>
-          <li>It cites a missing reference, a missing lemma, or any suspended lemma.</li>
+          <li>It cites a missing axiom, a missing lemma, or any suspended lemma.</li>
         </ul>
         <p>A lemma can therefore have a valid certificate and still be suspended. If the odd-square lemma is under challenge, the parity proof that cites it is unusable until that challenge is resolved. There is no “suspended” flag to edit by hand.</p>
 

@@ -163,7 +163,6 @@ def prune_entry(
         parser.error(str(e))
     ctx.paths.conjecture_root = str(paths.root)
     ctx.paths.dags_dir = str(paths.dags_dir)
-    ctx.paths.references_file = str(paths.references)
     ctx.ui.log(workspace.describe(paths))
     root = Path(paths.root)
     try:

@@ -11,8 +11,8 @@ Every text is hashed once, raw, and never inside JSON:
                                            everything it cites],
                              "code":      [its computations]})
 
-A cited lemma and a cited reference contribute the same thing, the hash of
-their statement (a reference's "formal statement"): a citation pins the
+A cited lemma and a cited axiom contribute the same thing, the hash of
+their statement (axioms.toml's statement): a citation pins the
 result, not its label, its slogan or how it was proved. A citation that
 resolves to nothing contributes a marker (_unresolved) that names it, so
 the hash still exists and moves when the citation is fixed. "code" is the
@@ -78,7 +78,7 @@ __all__ = [
     "normalize",
     "normalized_hash",
     "proof_hash",
-    "reference_hash",
+    "axiom_hash",
     "sha256_hex",
     "statement_hash",
     "version_hash",
@@ -134,7 +134,7 @@ def normalized_hash(text: str) -> str:
 
 
 def statement_hash(statement: Any) -> str:
-    """The hash of a normalized statement: what a cited lemma or reference
+    """The hash of a normalized statement: what a cited lemma or axiom
     contributes to the hash of a lemma citing it."""
     return normalized_hash(normalize(statement))
 
@@ -144,9 +144,9 @@ def proof_hash(proof: Any) -> str:
     return normalized_hash(normalize(proof))
 
 
-def reference_hash(reference: Mapping[str, Any]) -> str:
-    """A cited reference's contribution: its formal statement's hash."""
-    return statement_hash(reference.get("formal statement", ""))
+def axiom_hash(axiom: Mapping[str, Any]) -> str:
+    """A cited axiom's contribution: its statement's hash."""
+    return statement_hash(axiom.get("statement", ""))
 
 
 def code_entries(node: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -208,7 +208,7 @@ def version_hash(node: Mapping[str, Any]) -> str:
         "statement": sh,
         "proof": ph,
         "cited_lemmas": sorted(set(ids(node.get("cited_lemmas")))),
-        "cited_references": sorted(set(ids(node.get("cited_references")))),
+        "cited_axioms": sorted(set(ids(node.get("cited_axioms")))),
         "code": code_entries(node),
     }).encode("utf-8"))
 
@@ -220,33 +220,33 @@ class Merkle:
     """The hashes of one complete DAG.
 
     lemmas maps a lemma id to its node: statement (or statement_hash),
-    proof (or proof_hash), cited_lemmas (ids), cited_references (ids) and
-    code. references is the reference collection (references.md).
+    proof (or proof_hash), cited_lemmas (ids), cited_axioms (ids) and
+    code. axioms is the conjecture's axioms (axioms.toml).
 
     clean says the nodes are already in the in-memory DAG's form
     (core/dag.py): statement_hash and proof_hash present, cited_lemmas and
-    cited_references lists of ids as ids() makes them, code as
+    cited_axioms lists of ids as ids() makes them, code as
     code_entries() makes it — so they are used as they are, not cleaned
     again. A node given to node_hash is cleaned unless said otherwise."""
 
     def __init__(
         self,
         lemmas: Mapping[str, Mapping[str, Any]],
-        references: Optional[Iterable[Mapping[str, Any]]] = None,
+        axioms: Optional[Iterable[Mapping[str, Any]]] = None,
         clean: bool = False,
     ) -> None:
         self._lemmas = lemmas
         self._clean = clean
-        self._ref_hashes: Dict[str, str] = {}
-        for ref in references or []:
-            if not isinstance(ref, Mapping):
+        self._axiom_hashes: Dict[str, str] = {}
+        for axiom in axioms or []:
+            if not isinstance(axiom, Mapping):
                 continue
-            rid = str(ref.get("id") or "").strip()
-            if rid:
-                self._ref_hashes[rid] = reference_hash(ref)
+            aid = str(axiom.get("id") or "").strip()
+            if aid:
+                self._axiom_hashes[aid] = axiom_hash(axiom)
 
     def node_hash(self, node: Mapping[str, Any], clean: bool = False) -> str:
-        """The hash node has over this DAG's statements and references,
+        """The hash node has over this DAG's statements and axioms,
         with no cycle check: what it cites contributes statement hashes
         only, so nothing below it is visited. clean: node is in the
         in-memory DAG's form (see the class docstring)."""
@@ -331,6 +331,6 @@ class Merkle:
                 hashes.append(cited["statement_hash"])
             else:
                 hashes.append(text_hashes(cited)[0])
-        for rid in node["cited_references"] if clean else ids(node.get("cited_references")):
-            hashes.append(self._ref_hashes.get(rid) or _unresolved("reference", rid))
+        for aid in node["cited_axioms"] if clean else ids(node.get("cited_axioms")):
+            hashes.append(self._axiom_hashes.get(aid) or _unresolved("axiom", aid))
         return hashes

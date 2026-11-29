@@ -12,7 +12,7 @@ explains how. It contains one of two kinds of failure.
 
 Besides the failure itself, the message lists the lemmas already proved
 (each with its id and its statement) and, if there are
-any, the known references. Use them: a choice must neither duplicate what
+any, the axioms. Use them: a choice must neither duplicate what
 is already established nor contradict it.
 
 Your job is to salvage the attempt. If the proof can be fixed, say exactly
@@ -74,8 +74,8 @@ is met.
 
 2. "revise_statement": choose this if the verifier's reasoning, the last
    proof, or the thinking trace gives concrete evidence that the statement
-   is false or badly posed: a counterexample, a contradiction with a known
-   reference, or an identified error in its quantifiers or hypotheses.
+   is false or badly posed: a counterexample, a contradiction with an
+   axiom, or an identified error in its quantifiers or hypotheses.
    Write the corrected proposition afresh, as if it were being stated for
    the first time: change the hypothesis or the conclusion that the
    evidence touches, and do not append guards, exceptions, or explanations
@@ -100,10 +100,10 @@ Choosing "new_lemma":
   reasoning, or the thinking trace), but state it in its own natural
   generality and notation, not in the local notation of the failed proof.
 - Do NOT choose a step the verifier said was wrong, false, or incorrect,
-  and do not propose a statement that contradicts any known reference. A
+  and do not propose a statement that contradicts any axiom. A
   false step cannot be proved; only a missing or unjustified one can.
-- Do NOT restate a lemma already in the proved list or a result already in
-  the references. A small or standard-looking fact is acceptable if the
+- Do NOT restate a lemma already in the proved list or a result already
+  among the axioms. A small or standard-looking fact is acceptable if the
   failed proof actually needed it and it is in neither list.
 - Do NOT move the difficulty into the hypotheses. A lemma of the form "if
   (a long assumption equivalent to the hard part), then the target" proves
@@ -120,7 +120,7 @@ The diagnosis:
 - For "new_lemma": why the proof could not be fixed and why this lemma is
   the right next step; then, addressed to the prover who will attempt the
   new lemma without having seen the failed proof, the suggested route, the
-  proved lemmas and references likely to be useful (by id), and the
+  proved lemmas and axioms likely to be useful (by id), and the
   specific mistakes from the failed attempt to avoid.
 - The diagnosis may be as long as it needs to be. The statement may not.
 

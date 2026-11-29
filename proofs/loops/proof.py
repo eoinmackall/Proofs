@@ -121,11 +121,11 @@ def _proof_loop(
     conjecture: str,
     prover_sys: str,
     reviser_sys: str,
-    reference_block: str,
-    reviser_ref_block: str,
-    references: List[Dict[str, Any]],
+    axiom_block: str,
+    reviser_axiom_block: str,
+    axioms: List[Dict[str, Any]],
     verifier_sys: Dict[str, str],
-    ref_ids: Set[str],
+    axiom_ids: Set[str],
     initial: Optional[Dict[str, Any]],
     fresh_target: Optional[Dict[str, Any]],
     on_round,
@@ -332,8 +332,8 @@ def _proof_loop(
 
         # ---------------- Step 2: Prover ----------------
         # prover.md instructs the model to reply with {"lemma_id",
-        # "cited_lemmas", "cited_references", "proof"} — the two citation
-        # lists are separate: lemma ids, and reference ids. We parse that
+        # "cited_lemmas", "cited_axioms", "proof"} — the two citation
+        # lists are separate: lemma ids, and axiom ids. We parse that
         # JSON locally
         # rather than via a second model call, so the proof text can never
         # be abridged or paraphrased; if the model ignored the format, its
@@ -363,7 +363,7 @@ def _proof_loop(
                     f"Conjecture:\n{conjecture}\n\n"
                     f"Available proved lemmas:\n"
                     f"{json.dumps(prover_context(ctx, dag, suspended), indent=2)}"
-                    f"{reference_block}\n\n"
+                    f"{axiom_block}\n\n"
                     f"Lemma to prove:\n{json.dumps(target, indent=2)}\n"
                     + (
                         f"\nReviser's guidance for this statement (it holds for "
@@ -387,7 +387,7 @@ def _proof_loop(
                 "prover", prover_sys, build_prover, verbose,
                 parts={
                     "the conjecture": conjecture,
-                    "the references block": reference_block,
+                    "the axioms block": axiom_block,
                     "the lemma": json.dumps(target, indent=2),
                     "the reviser's guidance": guidance,
                     "the feedback": json.dumps(feedback, indent=2) if feedback else "",
@@ -471,7 +471,7 @@ def _proof_loop(
                 return (
                     f"Conjecture:\n{conjecture}\n\n"
                     f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
-                    f"{reviser_ref_block}\n\n"
+                    f"{reviser_axiom_block}\n\n"
                     f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
                     f"{report}",
                     agent_tools(ctx, "reviser", dag, suspended),
@@ -481,7 +481,7 @@ def _proof_loop(
                 "reviser", reviser_sys, build_overflow, verbose,
                 parts={
                     "the conjecture": conjecture,
-                    "the references block": reviser_ref_block,
+                    "the axioms block": reviser_axiom_block,
                     "the lemma": json.dumps(target, indent=2),
                     "the partial proof": report,
                 },
@@ -606,17 +606,17 @@ def _proof_loop(
 
         proof = proof_text
         cited_lemmas: List[str] = []
-        cited_refs: List[str] = []
+        cited_axiom_ids: List[str] = []
         prover_res = parse_json_or_none(proof_text, expect=("proof",))
         raw_cited_lemmas: Any = None
-        raw_cited_refs: Any = None
+        raw_cited_axioms: Any = None
         raw_code_runs: Any = None
         if prover_res is not None:
             candidate = prover_res.get("proof")
             if isinstance(candidate, str) and candidate.strip():
                 proof = candidate.strip()
             raw_cited_lemmas = prover_res.get("cited_lemmas")
-            raw_cited_refs = prover_res.get("cited_references")
+            raw_cited_axioms = prover_res.get("cited_axioms")
             raw_code_runs = prover_res.get("code_runs")
 
         if not proof and restoring:
@@ -643,33 +643,33 @@ def _proof_loop(
         last_code_runs = _as_list(raw_code_runs)
 
         # The DAG's edges now come from here, in the two stored fields:
-        # cited_lemmas, a list of lemma ids, and cited_references, a list
-        # of reference ids. A response with neither list means the
+        # cited_lemmas, a list of lemma ids, and cited_axioms, a list
+        # of axiom ids. A response with neither list means the
         # prover ignored its format, and scanning the text beats recording
         # a lemma as standing on nothing; the scan only ever names
         # something that exists, so what it recovers cannot be a phantom.
         if not (
             isinstance(raw_cited_lemmas, list)
-            or isinstance(raw_cited_refs, list)
+            or isinstance(raw_cited_axioms, list)
         ):
-            cited_lemmas, cited_refs = scan_citations(
-                proof, dag, references, suspended
+            cited_lemmas, cited_axiom_ids = scan_citations(
+                proof, dag, axioms, suspended
             )
-            if cited_lemmas or cited_refs:
+            if cited_lemmas or cited_axiom_ids:
                 ctx.ui.log(
                     f"  Prover declared no citations; recovered "
-                    f"{', '.join(str(d) for d in [*cited_lemmas, *cited_refs])} "
+                    f"{', '.join(str(d) for d in [*cited_lemmas, *cited_axiom_ids])} "
                     f"from the proof text.",
                     verbose,
                 )
         else:
             # Every cited pair is checked against the complete DAG and
-            # every id against the reference collection; whatever matches
+            # every id against the axioms; whatever matches
             # nothing is sent back to the prover as feedback and the round
             # is spent, so a proof that claims a result nobody has proved
             # never reaches the verifiers to be rejected there instead.
-            cited_lemmas, cited_refs, unmatched = check_citations(
-                raw_cited_lemmas, raw_cited_refs, dag, ref_ids,
+            cited_lemmas, cited_axiom_ids, unmatched = check_citations(
+                raw_cited_lemmas, raw_cited_axioms, dag, axiom_ids,
                 # A proof resumed at its citation checks already passed its
                 # verifiers with these edges, and a suspension since (perhaps
                 # from its own recheck) is inherited at commit. Any earlier
@@ -696,7 +696,7 @@ def _proof_loop(
                 if unknown_labels:
                     ctx.ui.log(
                         f"  Prover cited {len(unknown_labels)} result(s) "
-                        f"that match no lemma and no reference: "
+                        f"that match no lemma and no axiom: "
                         f"{', '.join(unknown_labels)} — sent back as "
                         f"feedback.",
                         verbose,
@@ -708,25 +708,23 @@ def _proof_loop(
                         f"— not to be built on; sent back as feedback.",
                         verbose,
                     )
-                missing_refs = [
+                missing_axioms = [
                     label for label, kind in unmatched
-                    if kind == "reference"
+                    if kind == "axiom"
                 ]
-                if missing_refs:
+                if missing_axioms:
                     ctx.ui.log(
-                        f"  none of these is in "
-                        f"{os.path.basename(ctx.paths.references_file)}: "
-                        f"{', '.join(missing_refs)} — this run cannot add "
-                        f"references. Request the missing one(s) from the "
-                        f"conjecture's maintainer, who keeps the file with "
-                        f"proofs parse and commits it.",
+                        f"  none of these is in axioms.toml: "
+                        f"{', '.join(missing_axioms)} — this run cannot add "
+                        f"axioms. If one is needed, ask the conjecture's "
+                        f"maintainer to add it, or have it proved as a lemma.",
                         verbose,
                     )
                 problems = []
                 if unknown_labels:
                     problems.append(
                         "cited result(s) that do not exist in the DAG or "
-                        "the reference collection: "
+                        "the axioms: "
                         + ", ".join(unknown_labels)
                     )
                 if suspended_labels:
@@ -743,9 +741,9 @@ def _proof_loop(
                     + "; and ".join(problems)
                     + ". Cite only lemmas from the 'Available proved "
                     "lemmas' list, each by the exact id that list shows, "
-                    "and references from the 'Known references' list by "
+                    "and axioms from the 'Axioms' list by "
                     "id. The two go in separate lists: cited_lemmas and "
-                    "cited_references."
+                    "cited_axioms."
                 ]
                 attempt_notes.append(
                     f"Prover attempt {attempt}: the proof cited "
@@ -829,7 +827,7 @@ def _proof_loop(
             "statement": target["statement"],
             "proof": proof,
             "cited_lemmas": list(cited_lemmas or []),
-            "cited_references": list(cited_refs or []),
+            "cited_axioms": list(cited_axiom_ids or []),
         }
         if code:
             proved_node["code"] = code
@@ -845,12 +843,12 @@ def _proof_loop(
         if not restoring:
             in_flight_state["stage"] = "verify"
             in_flight_state["proof"] = dict(proof=proof, cited_lemmas=cited_lemmas,
-                                            cited_references=cited_refs, code_runs=last_code_runs)
+                                            cited_axioms=cited_axiom_ids, code_runs=last_code_runs)
             in_flight_state["prover_model"] = prover_model
             in_flight_state["verdicts"] = []
             on_round(in_flight_state)
 
-        all_cited = [*cited_lemmas, *cited_refs]
+        all_cited = [*cited_lemmas, *cited_axiom_ids]
         if all_cited:
             ctx.ui.log(
                 f"Proof generated for {lemma_id} ({len(proof)} chars, "
@@ -874,9 +872,9 @@ def _proof_loop(
         verifier_user = (
             f"Conjecture:\n{conjecture}\n\n"
             f"Cited results (statements of exactly the lemmas and "
-            f"references the proof declares it used; nothing else is "
+            f"axioms the proof declares it used; nothing else is "
             f"available to it):\n"
-            f"{json.dumps(verifier_context(dag, cited_lemmas, cited_refs, references), indent=2)}\n\n"
+            f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
             f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
             f"Proposed proof:\n{proof}"
             + computations_block(ctx, {"code": code}, code_sources)
@@ -1033,7 +1031,7 @@ def _proof_loop(
             if audit_citations and (in_flight_state['stage'] == 'citations' or
                                     (cited_lemmas and ctx.settings.citation_recheck_base != -1)):
                 # Canonical edges also for pre-feature prover checkpoints.
-                in_flight_state['proof'].update(cited_lemmas=cited_lemmas, cited_references=cited_refs)
+                in_flight_state['proof'].update(cited_lemmas=cited_lemmas, cited_axioms=cited_axiom_ids)
                 ready = citation_checks.run_checks(
                     ctx, in_flight_state, on_round, proved_node, verified_hash,
                     conjecture, verifier_sys, verbose, should_stop,
@@ -1059,7 +1057,7 @@ def _proof_loop(
             return (
                 f"Conjecture:\n{conjecture}\n\n"
                 f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
-                f"{reviser_ref_block}\n\n"
+                f"{reviser_axiom_block}\n\n"
                 f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
                 f"The last proof of this lemma (the one just rejected; judge "
                 f"the lemma's difficulty from it):\n{proof}\n\n"
@@ -1071,7 +1069,7 @@ def _proof_loop(
             "reviser", reviser_sys, build_reviser, verbose,
             parts={
                 "the conjecture": conjecture,
-                "the references block": reviser_ref_block,
+                "the axioms block": reviser_axiom_block,
                 "the lemma": json.dumps(target, indent=2),
                 "the proof": proof,
                 "the verifier's reasoning": reject_just or "",

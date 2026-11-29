@@ -55,7 +55,7 @@ from .json_repair import parse_json_or_none
 from .mode import check_mode_toggle
 from . import strategies
 from .prompts import (
-    _build_comments_block, _build_reference_blocks, _fit_prompt, agent_tools,
+    _build_comments_block, _build_axiom_blocks, _fit_prompt, agent_tools,
     candidate, planner_dag_view, rejected_block, replan_note,
 )
 from .citation_checks import recover_checks
@@ -954,14 +954,14 @@ def _steering_inputs(state: ParallelState) -> Tuple[Any, ...]:
     )
 
 
-# What the steering planner is told about the references and the operator's
+# What the steering planner is told about the axioms and the operator's
 # comments, each only while its prompt carries them (_planner_system): an
 # instruction about a section that is not there invites the model to
 # imagine one.
-_PLANNER_REFERENCES_NOTE = """\
-If "Known references" are provided, they name theorem-level results the
-provers are allowed to cite by id without proving them. Priorities should
-build on them rather than re-prove them."""
+_PLANNER_AXIOMS_NOTE = """\
+If "Axioms" are provided, they are established results the provers are
+allowed to cite by id without proving them. Priorities should build on them
+rather than re-prove them."""
 
 _PLANNER_COMMENTS_NOTE = """\
 If "Human comments" are provided, they are the operator's notes on how to
@@ -974,18 +974,18 @@ suggestions, not instructions — a comment may be mistaken or stale."""
 
 # The line in parallel_planner.md the notes take the place of, so that the
 # output format stays the last thing the planner reads.
-_PLANNER_NOTES_MARKER = "{{references_and_comments}}"
+_PLANNER_NOTES_MARKER = "{{axioms_and_comments}}"
 
 
-def _planner_system(planner_sys: str, ref_block: str, comments_block: str) -> str:
-    """parallel_planner.md, with the note on the references when the
-    planner is shown references (ref_block is empty without them, and at
-    or above PLANNER_REFERENCE_LIMIT) and the note on the comments when
+def _planner_system(planner_sys: str, plan_axiom_block: str, comments_block: str) -> str:
+    """parallel_planner.md, with the note on the axioms when the
+    planner is shown axioms (plan_axiom_block is empty without them) and
+    the note on the comments when
     there is a comments.md, in place of the marker line; the marker goes
     when neither applies. A prompt override without the marker gets the
     notes at its end."""
     notes = "\n\n".join(note for note, block in (
-        (_PLANNER_REFERENCES_NOTE, ref_block),
+        (_PLANNER_AXIOMS_NOTE, plan_axiom_block),
         (_PLANNER_COMMENTS_NOTE, comments_block),
     ) if block)
     if _PLANNER_NOTES_MARKER in planner_sys:
@@ -1001,7 +1001,7 @@ def _plan_round(
     planner_sys: str,
     conjecture: str,
     comments_block: str,
-    ref_block: str,
+    plan_axiom_block: str,
     epoch: int,
     operator_note: str,
 ) -> bool:
@@ -1033,7 +1033,7 @@ def _plan_round(
         return (
             f"Conjecture:\n{conjecture}\n\n"
             f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, susp.suspended), indent=2)}"
-            f"{ref_block}{comments_block}\n\n"
+            f"{plan_axiom_block}{comments_block}\n\n"
             f"{rejected}\n"
             + (f"\n{operator_note}\n" if operator_note else ""),
             agent_tools(ctx, "parallel_planner", dag, susp.suspended),
@@ -1043,7 +1043,7 @@ def _plan_round(
         "parallel_planner", planner_sys, build_plan, verbose,
         parts={
             "the conjecture": conjecture,
-            "the references block": ref_block,
+            "the axioms block": plan_axiom_block,
             "the comments": comments_block,
             "the rejected lemmas": rejected,
         },
@@ -1300,8 +1300,8 @@ def _parallel_manual_step(
     loop_id: str,
     verbose: bool,
     conjecture: str,
-    references: List[Dict[str, Any]],
-    ref_ids: Set[str],
+    axioms: List[Dict[str, Any]],
+    axiom_ids: Set[str],
     verifier_sys: Dict[str, str],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     """One manual planning step: the buffer on the menu, as the serial run
@@ -1332,7 +1332,7 @@ def _parallel_manual_step(
             ctx,
             shortlist, lambda: new_lemma_id(ctx), ctx.run.hotkey, summary,
             check_citations=_operator_citation_check(
-                dag, ref_ids, susp.suspended
+                dag, axiom_ids, susp.suspended
             ),
         )
         if choice.action == "quit":
@@ -1380,7 +1380,7 @@ def _parallel_manual_step(
                 continue
             verified = _verify_operator_proof(
                 ctx,
-                choice, dag, references, ref_ids, susp.suspended,
+                choice, dag, axioms, axiom_ids, susp.suspended,
                 conjecture, verifier_sys, verbose,
             )
             if verified is None:
@@ -1422,7 +1422,7 @@ def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str]
     try:
         installed = _plan_round(
             ctx, state, verbose, steering["planner_sys"], conjecture,
-            steering["comments_block"], steering["ref_block"], epoch,
+            steering["comments_block"], steering["plan_axiom_block"], epoch,
             operator_note)
     except Cancelled:
         ctx.ui.log("The operator asked for a new plan; the one being written "
@@ -1454,11 +1454,11 @@ def _parallel_worker(
     conjecture: str,
     prover_sys: str,
     reviser_sys: str,
-    reference_block: str,
-    reviser_ref_block: str,
-    references: List[Dict[str, Any]],
+    axiom_block: str,
+    reviser_axiom_block: str,
+    axioms: List[Dict[str, Any]],
     verifier_sys: Dict[str, str],
-    ref_ids: Set[str],
+    axiom_ids: Set[str],
     steering: Dict[str, str],
 ) -> None:
     """One of the N workers: finish the lemma it holds in flight, if any,
@@ -1467,7 +1467,7 @@ def _parallel_worker(
     the shared proof engine on it — until the worker spends its iteration
     budget, the run resolves, or it is stopped. steering holds the plan and
     generate tasks' prompts: planner_sys, generator_sys, comments_block and
-    ref_block.
+    plan_axiom_block.
 
     Loop 0 is the operator's while --mode manual: each lemma it proves is
     picked at the menu (the buffer is the shortlist), and the hotkey still
@@ -1560,7 +1560,7 @@ def _parallel_worker(
                 action, lemma = _parallel_manual_step(
                     ctx,
                     state, loop_id, verbose, conjecture,
-                    references, ref_ids, verifier_sys,
+                    axioms, axiom_ids, verifier_sys,
                 )
                 if action == "quit":
                     # The operator ended the run, the serial way: stop every
@@ -1606,11 +1606,11 @@ def _parallel_worker(
             conjecture=conjecture,
             prover_sys=prover_sys,
             reviser_sys=reviser_sys,
-            reference_block=reference_block,
-            reviser_ref_block=reviser_ref_block,
-            references=references,
+            axiom_block=axiom_block,
+            reviser_axiom_block=reviser_axiom_block,
+            axioms=axioms,
             verifier_sys=verifier_sys,
-            ref_ids=ref_ids,
+            axiom_ids=axiom_ids,
             initial=initial,
             fresh_target=fresh_target,
             on_round=lambda state_dict: state.set_in_flight(
@@ -1696,17 +1696,17 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         ctx.ui.log(f"Missing or empty prompt files: {', '.join(empty)}. Aborting.", verbose)
         return ctx.dag
 
-    references, reference_block, planner_ref_block, reviser_ref_block = (
-        _build_reference_blocks(ctx, verbose)
+    axioms, axiom_block, planner_axiom_block, reviser_axiom_block = (
+        _build_axiom_blocks(ctx, verbose)
     )
     # The planner and the generator steer by the short view (the same one
     # the serial planner gets — empty at or above the limit, by the same
     # rule); the prover in each loop gets the full collection through
-    # reference_block.
-    ref_block = planner_ref_block
-    ref_ids = {str(r["id"]) for r in references}
+    # axiom_block.
+    plan_axiom_block = planner_axiom_block
+    axiom_ids = {str(a["id"]) for a in axioms}
     comments_block = _build_comments_block(ctx)
-    planner_sys = _planner_system(planner_sys, ref_block, comments_block)
+    planner_sys = _planner_system(planner_sys, plan_axiom_block, comments_block)
 
     loop_ids = [f"loop-{i}" for i in range(parallel_loops)]
     state = ParallelState(ctx, loop_ids, ctx.settings.max_iterations,
@@ -1751,7 +1751,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         report_checkpoint_stop(ctx, e, verbose)
         return ctx.dag
     steering = {"planner_sys": planner_sys, "generator_sys": generator_sys,
-                "comments_block": comments_block, "ref_block": ref_block}
+                "comments_block": comments_block, "plan_axiom_block": plan_axiom_block}
 
     # A worker is restarted after a crash. A server context 400 (a
     # mis-sized --ctx-budget) is not a crash — every restart would 400 the
@@ -1775,8 +1775,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                     _parallel_worker(
                         lctx,
                         state, lid, i, verbose, conjecture, prover_sys,
-                        reviser_sys, reference_block, reviser_ref_block,
-                        references, verifier_sys, ref_ids, steering,
+                        reviser_sys, axiom_block, reviser_axiom_block,
+                        axioms, verifier_sys, axiom_ids, steering,
                     )
                     return
                 except (CitationCommitError, CitationCheckpointError) as e:

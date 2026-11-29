@@ -49,7 +49,6 @@ class Paths:
     conjecture_file: str = ""
     dags_dir: str = ""
     checkpoint_file: str = ""
-    references_file: str = ""
     comments_file: str = ""
     prompt_paths: Dict[str, str] = field(default_factory=dict)
 
@@ -61,7 +60,6 @@ class Paths:
             conjecture_file=str(paths.conjecture),
             dags_dir=str(paths.dags_dir),
             checkpoint_file=checkpoint_file,
-            references_file=str(paths.references),
             comments_file=str(paths.comments),
             prompt_paths={name: str(p) for name, p in paths.prompts.items()},
         )

@@ -12,10 +12,10 @@ legitimate route: if the conjecture looks false, the shortest way to settle
 it may be to build the refutation rather than the proof, so some of the
 five may work toward a concrete counterexample instead of a proof.
 
-If a "Known references" list is provided, it names theorem-level results the
-prover is allowed to cite by id without proving them. 
-Do not propose as a candidate a lemma that merely restates a reference;
-it is already available to the prover.
+If an "Axioms" list is provided, its entries are established results the
+prover is allowed to cite by id without proving them, even where they
+postdate what you know. Do not propose as a candidate a lemma that merely
+restates an axiom; it is already available to the prover.
 
 If "Human comments" are provided, they are the operator's notes on how to
 attack the conjecture — suggested approaches to a proof or a counterexample,
@@ -41,7 +41,7 @@ stored permanently and cited by later proofs.
   prover ("prove", "show", "use", "without reproving"), no proof route, no
   hint, no history, no title, no commentary, no words in capitals for
   emphasis.
-- It does not cite lemmas or references by id; a hypothesis it needs is
+- It does not cite lemmas or axioms by id; a hypothesis it needs is
   written out in mathematical terms.
 - It defines only the notation its conclusion uses, and is about as long as
   a lemma in a research paper (as a guide, under roughly 120 words).

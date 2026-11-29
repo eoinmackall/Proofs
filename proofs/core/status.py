@@ -41,7 +41,6 @@ def status_entry(
         parser.error(str(e))
     ctx.paths.conjecture_root = str(paths.root)
     ctx.paths.dags_dir = str(paths.dags_dir)
-    ctx.paths.references_file = str(paths.references)
     ctx.ui.log(workspace.describe(paths))
     dag = ctx.dag
     for warning in dag.warnings:

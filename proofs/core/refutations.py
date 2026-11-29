@@ -224,8 +224,8 @@ def is_counting(ref: Mapping[str, Any], current_hash: str) -> bool:
 
     The same rule certificates.py checks for an acceptance, checked for
     the record of a rejection. current_hash is the hash the caller
-    recomputed from the DAG and references.md as they stand now
-    (merkle.Merkle over the in-memory DAG's lemmas and references); the
+    recomputed from the DAG and axioms.toml as they stand now
+    (merkle.Merkle over the in-memory DAG's lemmas and axioms); the
     refutation's own hash is frozen at the moment of the rejection, so
     the comparison is always against a fresh computation, never against
     itself.

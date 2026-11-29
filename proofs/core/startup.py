@@ -68,7 +68,7 @@ computations, verifier_2 specializes in logic (definitions, cited results,
 the conclusion), and verifier_3 in computations and completeness. Any single
 reject ends the counting and sends the proof to the reviser with the
 verifier's reasoning about the failure, along with the rejected proof itself
-(the last proof), the lemmas already proved, and the known references. The
+(the last proof), the lemmas already proved, and the axioms. The
 reviser decides where the fault lies: a fault in the
 argument keeps the statement and sends the prover back with the verdict as
 feedback; a fault in the statement comes back as a revised statement, which
@@ -141,7 +141,6 @@ Usage
 -----
     proofs run conjectures/algebra_example --host http://localhost:8081 --model qwen3.8-27b
     proofs run conjectures/algebra_example --host http://localhost:8081 --model qwen3.8-27b --mode manual
-    proofs parse conjectures/algebra_example
     proofs verify algebra_example alice/3f9a2c1b4d5e6f70/42 --full
     proofs repair conjectures/algebra_example/refutations/alice--3f9a2c1b4d5e6f70--42--bob--20250102T030405Z.json
     proofs status algebra_example alice/3f9a2c1b4d5e6f70/42
@@ -151,17 +150,13 @@ Usage
 proofs run calls main() with DIR as --conjecture; verify, repair, prune,
 status and export call the *_entry functions below.
 
-proofs parse (parsing.py) is standalone: the conjecture's maintainer points
-it at conjectures/<name>/references/ (any .tex or .md file in it), it asks
-the model for the theorem-level results, and writes them as a strict-JSON
-array to conjectures/<name>/references.md, which the maintainer commits with
-the conjecture. The reference collection is a shared, committed artefact:
-every other user pulls references.md and never regenerates it, and a result
-they need that is missing is requested from the maintainer. The run only
-ever reads that file, and offers those references to the prover (citable by
-id), to the verifiers (the formal statements of the cited ones only) and to
-the planner and the reviser (an id + slogan shortlist, only while the
-collection is small enough to be one).
+The axioms (proofs/axioms) are the conjecture's short, hand-written list of
+results its proofs may cite without proving: conjectures/<name>/axioms.toml,
+which the maintainer writes and pins with proofs axioms lock (or update),
+committing it with axioms.lock. Every command checks the two agree before it
+reads the DAG. The run shows every axiom in full to the planner, the prover
+and the reviser on every call (the list is capped, so it always fits), and
+the verifiers the statements of the ones a proof cites.
 
 A conjecture directory may also carry a comments.md beside its
 conjecture.md: free-form operator notes on possible approaches to a proof or
@@ -205,6 +200,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .. import llm
+from ..axioms import AxiomsError
 from ..cli.flags import (
     add_backend_flags, add_lemma_window_flags, add_settings_flags,
     add_tool_flags, model_flags,
@@ -382,7 +378,7 @@ def main(
     # is said once.
     try:
         dag = ctx.dag
-    except streams.StreamError as e:
+    except (streams.StreamError, AxiomsError) as e:
         parser.error(str(e))
     for warning in dag.warnings:
         ctx.ui.log(f"warning: {warning}", err=True)

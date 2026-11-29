@@ -39,7 +39,7 @@ stored permanently and cited by later proofs.
   prover ("prove", "show", "use", "without reproving"), no proof route, no
   hint, no history, no title, no commentary, no words in capitals for
   emphasis.
-- It does not cite lemmas or references by id; a hypothesis it needs is
+- It does not cite lemmas or axioms by id; a hypothesis it needs is
   written out in mathematical terms.
 - It defines only the notation its conclusion uses, and is about as long as
   a lemma in a research paper (as a guide, under roughly 120 words).
@@ -56,9 +56,9 @@ Rules:
   instance) are actually proved. Its statement is filled in by the system
   from the conjecture verbatim, so whatever you write there is replaced.
   Leave "settles" out of every other lemma.
-- If "Known references" are provided, they name theorem-level results the
-  provers may cite by id without proving them. Do not propose a lemma that
-  merely restates a reference; it is already available.
+- If "Axioms" are provided, they are established results the provers may
+  cite by id without proving them. Do not propose a lemma that merely
+  restates an axiom; it is already available.
 
 Output strictly valid JSON, with no markdown fences and no extra text: an
 object whose "candidate_lemmas" list holds one entry per lemma, as many

@@ -149,7 +149,7 @@ def _rerun(ctx, scripts, rerun_dir: Path, verbose: bool) -> Tuple[str, str, str]
 def verify_stored_lemma(
     ctx,
     dag: Any,
-    references: List[Dict[str, Any]],
+    axioms: List[Dict[str, Any]],
     lemma_id: str,
     conjecture_text: str,
     verifier_sys: Dict[str, str],
@@ -159,14 +159,14 @@ def verify_stored_lemma(
     (--with-fallback) sets kept for its refutation or certificate and
     dropped after it: the next lemma starts on the verifiers' own model."""
     with pinned(ctx, {}):
-        return _verify_stored_lemma(ctx, dag, references, lemma_id,
+        return _verify_stored_lemma(ctx, dag, axioms, lemma_id,
                                     conjecture_text, verifier_sys, verbose)
 
 
 def _verify_stored_lemma(
     ctx,
     dag: Any,
-    references: List[Dict[str, Any]],
+    axioms: List[Dict[str, Any]],
     lemma_id: str,
     conjecture_text: str,
     verifier_sys: Dict[str, str],
@@ -176,7 +176,7 @@ def _verify_stored_lemma(
     with the refutation bookkeeping around them (see refutations.py).
 
     The lemma's current Merkle hash is recomputed from the DAG and
-    references as they stand now, and every refutation file the lemma has
+    axioms as they stand now, and every refutation file the lemma has
     is loaded. A refutation counts while its hash matches the current
     one (refutations.is_counting); the ones that do not are stale —
     objections to versions of the lemma that are no longer in the files —
@@ -273,7 +273,7 @@ def _verify_stored_lemma(
             f"the run's computations stream.", verbose)
 
     outcome, justification = with_verifier_failover(ctx, lambda: review_stored(
-        ctx, dag, references, lemma_id, conjecture_text, verifier_sys, verbose, on_file,
+        ctx, dag, axioms, lemma_id, conjecture_text, verifier_sys, verbose, on_file,
     ), verbose)
     if outcome == "no_verdict":
         return outcome, justification
@@ -290,7 +290,7 @@ def _verify_stored_lemma(
 
 
 def review_stored(
-    ctx, dag: Dag, references: List[Dict[str, Any]], lemma_id: str,
+    ctx, dag: Dag, axioms: List[Dict[str, Any]], lemma_id: str,
     conjecture_text: str, verifier_sys: Mapping[str, str], verbose: bool,
     on_file: List[Tuple[Path, Dict[str, Any]]], *,
     accepted: Collection[str] = (),
@@ -303,7 +303,7 @@ def review_stored(
     node = dag.lemmas[lemma_id]
     h = dag.hash(lemma_id)
     cited_lemmas = [str(c) for c in node.get("cited_lemmas", [])]
-    cited_references = [str(r) for r in node.get("cited_references", [])]
+    cited_axioms = [str(r) for r in node.get("cited_axioms", [])]
     statement = str(node.get("statement") or "")
     proof = dag.proof(lemma_id)
 
@@ -333,9 +333,9 @@ def review_stored(
 
     verifier_user = (
         f"Conjecture:\n{conjecture_text}\n\n"
-        "Cited results (statements of exactly the lemmas and references "
+        "Cited results (statements of exactly the lemmas and axioms "
         "the proof declares it used; nothing else is available to it):\n"
-        f"{json.dumps(verifier_context(dag, cited_lemmas, cited_references, references), indent=2)}\n\n"
+        f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axioms, axioms), indent=2)}\n\n"
         f"{refutation_block}"
         "Target lemma:\n"
         f"{json.dumps({'id': lemma_id, 'statement': statement}, indent=2)}\n\n"
@@ -596,7 +596,7 @@ def verify_entry(
         for lid in order:
             outcome, _just = verify_stored_lemma(
                 ctx,
-                ctx.dag, ctx.dag.references, lid, conjecture_text,
+                ctx.dag, ctx.dag.axioms, lid, conjecture_text,
                 verifier_sys, verbose,
             )
             if outcome == "rejected":
@@ -702,7 +702,7 @@ def verify_uncertified_entry(
             ctx.ui.log(f"\n[{done:,}/{total:,}] {lid}", verbose)
             outcome, _just = verify_stored_lemma(
                 ctx,
-                ctx.dag, ctx.dag.references, lid, conjecture_text,
+                ctx.dag, ctx.dag.axioms, lid, conjecture_text,
                 verifier_sys, verbose,
             )
             if outcome == "accepted":

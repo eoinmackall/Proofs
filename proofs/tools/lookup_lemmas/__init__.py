@@ -47,7 +47,7 @@ def lemma_lookup(
                     "id": lid,
                     "statement": str(node.get("statement", "")),
                     "cited_lemmas": list(node.get("cited_lemmas", [])),
-                    "cited_references": list(node.get("cited_references", [])),
+                    "cited_axioms": list(node.get("cited_axioms", [])),
                 })
         note = (
             f" (only the first {max_lookup} were looked up)"

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Miscellaneous — Proofs Docs</title>
-  <meta name="description" content="Declare sandboxed Sage and Python tools, choose lemma window strategies, leave private planner comments, and parse references.">
+  <meta name="description" content="Declare sandboxed Sage and Python tools, choose lemma window strategies, leave private planner comments, and declare axioms.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <script>(function(){try{var t=localStorage.getItem("proofs-docs-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t;}catch(e){}})();</script>
   <link rel="stylesheet" href="assets/style.css">
@@ -66,7 +66,7 @@
               <li><a href="#declaring-tools">Declaring Tools</a></li>
               <li><a href="#lemma-window">Lemma Window Strategies</a></li>
               <li><a href="#comments">Comments</a></li>
-              <li><a href="#references">References</a></li>
+              <li><a href="#axioms">Axioms</a></li>
             </ul>
           </li>
         </ul>
@@ -86,7 +86,7 @@
         <div class="eyebrow">Documentation</div>
         <h1>Miscellaneous</h1>
         <p class="lead">
-          Most conjectures can start with just a statement. Add a tool when an argument needs an exact computation, a reference when there is a published result worth citing, or a planner note when you have an idea but not a proof. None is required for the first run.
+          Most conjectures can start with just a statement. Add a tool when an argument needs an exact computation, an axiom when there is a published result worth citing, or a planner note when you have an idea but not a proof. None is required for the first run.
         </p>
 
         <h2 id="declaring-tools">Declaring Tools</h2>
@@ -220,17 +220,26 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
           To steer the parity run, you might put “Try the contrapositive: what can the square of an odd integer look like?” in <code>conjectures/parity/comments.md</code>. The planner reads the notes at startup and weighs them as suggestions, not hypotheses it can assume. Restart the run to pick up edits. “Private” means Git ignores the file: its text is still sent to the planner’s model. It is not sent to the prover, reviser, or verifiers.
         </p>
 
-        <h2 id="references">References &amp; <code>proofs parse</code></h2>
+        <h2 id="axioms">Axioms &amp; <code>proofs axioms</code></h2>
         <p>
-          If a proof should be able to cite a theorem from the literature, a hint in <code>comments.md</code> is not enough. Put the source text (for example <code>.tex</code>, <code>.md</code>, or <code>.txt</code>, not a PDF) in the conjecture’s <code>references/</code> directory. As maintainer, run <code>proofs parse parity</code> with your <a href="getting-started.html#backends">model route or flags</a>. The parser sends the sources to its model and extracts individual statements, not whole papers.
+          If a proof should be able to cite a theorem from the literature without proving it, a hint in <code>comments.md</code> is not enough. As maintainer, write it into the conjecture’s <code>axioms.toml</code>: one table per axiom, keyed by an ID you choose, with a required <code>statement</code> and an optional <code>slogan</code> and <code>source</code>. Put LaTeX in a literal string (<code>'''...'''</code>) so backslashes need no escaping. This is also how to give models a result proved after their training data ends.
         </p>
+<pre><code>[odd_square]
+slogan = "The square of an odd integer is odd"
+statement = '''
+If $n = 2k + 1$ for an integer $k$, then $n^2 = 2(2k^2 + 2k) + 1$.'''
+source = "Any first course in number theory"</code></pre>
         <p>
-          Review the extracted hypotheses and source locations against the original before committing <code>references.md</code>. Despite its name it contains a JSON array. Collaborators pull this file, not your gitignored source directory, and do not need to rerun the parser.
+          Then run <code>proofs axioms lock parity</code> and commit <code>axioms.toml</code> with <code>axioms.lock</code>. Every command checks the two agree before reading the DAG, so an unpinned edit stops it with a message naming the fix.
         </p>
         <ul>
-          <li><strong>Stable citations:</strong> the parser assigns each result an ID such as <code>ref_1</code>. Parsing again reuses the ID when the formal statement matches and does not remove earlier results.</li>
-          <li><strong>Who sees what:</strong> for collections under 100 entries, planners and revisers see a short description (<code>slogan</code>) and ID for each result. Provers see the formal statements and list their sources in <code>cited_references</code>. Verifiers see the statements of the cited references only.</li>
+          <li><strong>Edits are deliberate:</strong> <code>lock</code> takes only new axioms. An axiom’s statement is part of the hash of every lemma that cites it, so editing or removing one goes through <code>proofs axioms update</code>, which lists the lemmas affected first. A removed ID is retired and can never come back with a different statement.</li>
+          <li><strong>Kept small:</strong> both commands refuse a list over about 6,000 tokens, because every planner, prover and reviser call carries all of it.</li>
+          <li><strong>Who sees what:</strong> planners, provers and revisers see every axiom in full. Provers cite them by ID in <code>cited_axioms</code>. Verifiers see the statements of the cited axioms only.</li>
         </ul>
+        <p>
+          The <code>references/</code> directory is separate: your own source material (notes, papers, conversations), gitignored and never cited. It is reserved for the library, background the agents will be able to search but not cite.
+        </p>
 
         <nav class="pager" aria-label="Pagination">
           <a class="pager-link" href="collaboration.html">

@@ -24,7 +24,7 @@ from ..validity import verdicts
 from ..workspace.settings import (
     DEFAULT_STRATEGY, DEFAULT_TOOL_MODE, DEFAULT_WINDOW_SIZE,
 )
-from .prompts import _build_reference_blocks
+from .prompts import _build_axiom_blocks
 from .reasoning import VERIFIER_ROLES
 from .proof import run_proof_loop
 from .verify import (
@@ -79,7 +79,7 @@ class _Repairer:
         self._proof_inputs: Optional[Dict[str, Any]] = None
 
     def _inputs(self) -> Dict[str, Any]:
-        """The prover's and reviser's prompts and the reference blocks,
+        """The prover's and reviser's prompts and the axiom blocks,
         read the first time a lemma has to be re-proved."""
         if self._proof_inputs is None:
             ctx = self.ctx
@@ -92,23 +92,23 @@ class _Repairer:
             ]
             if empty:
                 self.parser.error(f"no prompt text for: {', '.join(empty)}")
-            references, reference_block, _planner_ref_block, reviser_ref_block = (
-                _build_reference_blocks(ctx, self.verbose)
+            axioms, axiom_block, _planner_axiom_block, reviser_axiom_block = (
+                _build_axiom_blocks(ctx, self.verbose)
             )
             self._proof_inputs = {
                 "prover_sys": prover_sys,
                 "reviser_sys": reviser_sys,
-                "references": references,
-                "reference_block": reference_block,
-                "reviser_ref_block": reviser_ref_block,
-                "ref_ids": {str(r["id"]) for r in references},
+                "axioms": axioms,
+                "axiom_block": axiom_block,
+                "reviser_axiom_block": reviser_axiom_block,
+                "axiom_ids": {str(a["id"]) for a in axioms},
             }
         return self._proof_inputs
 
     def verify(self, lid: str) -> Tuple[str, Optional[str]]:
         return verify_stored_lemma(
             self.ctx,
-            self.ctx.dag, self.ctx.dag.references, lid, self.conjecture_text,
+            self.ctx.dag, self.ctx.dag.axioms, lid, self.conjecture_text,
             self.verifier_sys, self.verbose,
         )
 
@@ -178,11 +178,11 @@ class _Repairer:
             conjecture=self.conjecture_text,
             prover_sys=inputs["prover_sys"],
             reviser_sys=inputs["reviser_sys"],
-            reference_block=inputs["reference_block"],
-            reviser_ref_block=inputs["reviser_ref_block"],
-            references=inputs["references"],
+            axiom_block=inputs["axiom_block"],
+            reviser_axiom_block=inputs["reviser_axiom_block"],
+            axioms=inputs["axioms"],
             verifier_sys=self.verifier_sys,
-            ref_ids=inputs["ref_ids"],
+            axiom_ids=inputs["axiom_ids"],
             initial=initial,
             fresh_target=None,
             on_round=lambda state: None,

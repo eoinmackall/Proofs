@@ -16,7 +16,7 @@ specific missing results an attack on the conjecture needs.
 A priority is a description of a missing technique, an avenue to the mathematics,
 not a finished lemma statement.
 
-{{references_and_comments}}
+{{axioms_and_comments}}
 
 A counterexample route is a legitimate route: if the conjecture looks
 false, the shortest way to settle it may be to build the refutation rather

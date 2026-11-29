@@ -3,7 +3,7 @@
 A lemma is suspended if
 
   * it has a refutation whose hash matches the lemma — the Merkle hash the
-    DAG and references.md have now, the way refutations.is_counting checks
+    DAG and axioms.toml have now, the way refutations.is_counting checks
     it: the proof in the file is one a verification has rejected;
   * it has no valid certificate — no line in any user's certificate file
     whose hash matches the lemma's current Merkle hash, the way
@@ -44,7 +44,7 @@ class Suspension:
     """The suspension of a loaded DAG, with the reason for each lemma.
 
     Compute it with compute(), the only constructor this module offers,
-    and hold it only as long as the DAG, references.md and the two file
+    and hold it only as long as the DAG, axioms.toml and the two file
     directories it was computed against stand as they stood: suspension is
     recomputed each time the DAG is loaded, and this describes the state
     it was computed for, not the state in between.

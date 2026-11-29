@@ -56,7 +56,7 @@ Each iteration:
    completeness.
 5. **Reviser** (`reviser.md`) handles a reject, judging the lemma's
    difficulty from the rejected proof itself (the *last proof*), which it
-   sees alongside the lemmas already proved and the known references. It
+   sees alongside the lemmas already proved and the axioms. It
    decides
    whether the fault is in the *proof* (keep the statement; send the prover
    back with the verdict as feedback), in the *statement* (return a revised
@@ -464,16 +464,16 @@ One command, twelve subcommands:
 | Subcommand | Takes | Does |
 | --- | --- | --- |
 | `proofs config KEY [VALUE]` | a config key, an optional value | Gets or sets the user's config, git-style: `user.id`, `user.name`, `user.email`. |
-| `proofs init [DIR]` | a directory (default `.`) | Makes `DIR` a proofs workspace: creates `DIR/conjectures/`, writes the `.proofs` marker (`format = 2`) and a `.proofs-local.json` holding the default code limits and run settings (and the model routes as blank fields to fill in), and writes or updates the proofs block of `DIR/.gitignore` (between `# >>> proofs >>>` and `# <<< proofs <<<`; lines outside it are never touched). Safe to re-run; refuses a `DIR` inside another workspace. |
-| `proofs new NAME` | a directory name | Lays out a blank conjecture, `conjectures/NAME/` under the workspace root: an empty `references/` directory, an empty `conjecture.md` and `comments.md`, and a `references.md` holding the empty collection `[]`. Refuses a `NAME` that already exists. |
+| `proofs init [DIR]` | a directory (default `.`) | Makes `DIR` a proofs workspace: creates `DIR/conjectures/`, writes the `.proofs` marker (`format = 3`) and a `.proofs-local.json` holding the default code limits and run settings (and the model routes as blank fields to fill in), and writes or updates the proofs block of `DIR/.gitignore` (between `# >>> proofs >>>` and `# <<< proofs <<<`; lines outside it are never touched). Safe to re-run; refuses a `DIR` inside another workspace. |
+| `proofs new NAME` | a directory name | Lays out a blank conjecture, `conjectures/NAME/` under the workspace root: an empty `references/` directory, an empty `conjecture.md` and `comments.md`, and an `axioms.toml` holding only a comment on its format. Refuses a `NAME` that already exists. |
 | `proofs run DIR` | `DIR`, then the loop's options | Runs the proof loop on the conjecture. |
-| `proofs parse DIR` | `DIR`, then the parser's options | The maintainer's tool: parses `DIR`'s `references/` into the committed `references.md`. |
+| `proofs axioms lock\|update DIR` | `DIR` (`update`: `--yes`) | The maintainer's tool: pins `axioms.toml` in `axioms.lock`. `lock` takes new axioms only; `update` also edited and removed ones, after listing the lemmas they affect. See [Axioms](#axioms). |
 | `proofs verify DIR LEMMA_ID [--full]` | a conjecture, a lemma id | Verifies the lemma; with `--full`, what it cites too, cited lemmas first. With `--tools ... --run-code`, re-executes the lemma's [computations](#code-tools-sage-python) first, after asking. |
 | `proofs verify DIR --uncertified` | a conjecture | Verifies every [suspended](#suspension) lemma that lacks only a certificate, cited lemmas first. |
 | `proofs repair path_to_refutation` | a refutation file | Repairs the lemma the refutation names. |
 | `proofs repair --all DIR` | a conjecture | Repairs every refuted lemma, cited lemmas first, each at most once. |
 | `proofs prune DIR [--with-dependents]` | a conjecture directory | Removes every lemma whose refutation still counts, with its certificates and refutation files (and, with `--with-dependents`, everything citing it); compacts repaired lemmas to their current version and drops certificates that match no current hash; and clears scratch no run needs. See [Pruning](#pruning). |
-| `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts a format-1 workspace (one file per user and kind) to streams. See [Migrating a format-1 workspace](#migrating-a-format-1-workspace). |
+| `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts an older workspace to format 3: format 1 (one file per user and kind) to streams, and format 2 (`references.md`) to axioms. See [Migrating an older workspace](#migrating-an-older-workspace). |
 | `proofs status DIR LEMMA_ID` | a conjecture, a lemma id | Lists the lemma's citation closure: each lemma's hash, stream file, valid certificates with how many times each was issued, and suspension; then whether the conjecture is settled. |
 | `proofs limits DIR` | a conjecture directory | Prints the [code limits](#limits) in effect on this machine and where each comes from. |
 | `proofs tools lock\|check DIR` | a conjecture directory | `lock`: the maintainer's tool — writes `tools.lock` from the conjecture's `flake.nix`. `check`: whether each declared tool is on PATH at its version, and whether the sandbox starts. See [Code tools](#code-tools-sage-python). |
@@ -581,8 +581,8 @@ proofs run algebra_example \
 proofs run algebra_example
 proofs run algebra_example --route prover=strong
 
-# once, before proving: parse the conjecture's reference collection
-proofs parse algebra_example
+# the maintainer, after editing axioms.toml: pin it, then commit both files
+proofs axioms lock algebra_example
 
 # the DAG as a LaTeX document, in dependency order: the complete DAG, or
 # one user's lemmas, or a single lemma with everything it cites, written
@@ -934,14 +934,14 @@ supply the proof:
    send it as Enter, which submits. Backspace and Ctrl+U edit; Ctrl+D on an
    empty proof cancels. Without a terminal (a pipe, or Windows), the proof is
    read line by line and ended by a line holding a single `.`.
-2. **The citations**, cited as the prover cites them: lemmas and references
+2. **The citations**, cited as the prover cites them: lemmas and axioms
    by their ids. Type them on one line separated by commas, e.g.
    `alice/3f9a2c1b4d5e6f70/5e02bd, eoinm/0c1d2e3f4a5b6c7d/c3917f, ref_3`, or paste the
-   prover's JSON (`{"cited_lemmas": [...], "cited_references": [...]}`).
+   prover's JSON (`{"cited_lemmas": [...], "cited_axioms": [...]}`).
    An empty line means none. If you paste the prover's whole output object
    (with a `"proof"` field) as the proof, its citations are taken from it. A
    citation that does not parse, or that names a lemma that does not exist or
-   is suspended, or a reference not in `references.md`, is reported as an
+   is suspended, or an axiom not in `axioms.toml`, is reported as an
    error and asked for again; your proof is kept.
 3. **Verification.** The three verifiers check your proof exactly as they
    check the prover's, seeing the same things: the statements of what you
@@ -965,7 +965,7 @@ in the same file and a merge is only ever additions.
 | File | Written by | Committed |
 | --- | --- | --- |
 | `.proofs`, the proofs block of `.gitignore` | `proofs init` | yes |
-| `conjecture.md`, `references.md` | the conjecture's maintainer | yes |
+| `conjecture.md`, `axioms.toml`, `axioms.lock` | the conjecture's maintainer (`proofs axioms lock`/`update` writes the lock) | yes |
 | `dags/<user_id>/<run_id>/*.jsonl` | that run: its lemmas, and a repair's reproofs | yes |
 | `certificates/<user_id>/<run_id>/*.jsonl` | that run (`run`, `verify`, `repair`): its acceptances | yes |
 | `computations/<user_id>/<run_id>/*.jsonl`, `code/<user_id>/<run_id>/` | that run: its code executions, and the scripts its lemmas rest on | yes |
@@ -1003,7 +1003,7 @@ A stream file is JSON lines: a header first — the writer's `user.id`,
 with a `"type"`. Files are numbered in hex, `000001.jsonl`,
 `000002.jsonl`, …, at most 40 MB each; a record is never split between files.
 A lemma record holds the lemma's id, statement, proof, the ids it cites
-(`cited_lemmas`, `cited_references`), its computations, when it was
+(`cited_lemmas`, `cited_axioms`), its computations, when it was
 proved and the model that proved it. `proofs repair` never edits a lemma: it appends a **reproof** — the
 whole new version under the same id, with `supersedes` naming the version it
 replaces by that version's own content hash — to its own run's stream, until
@@ -1033,8 +1033,8 @@ and the proof are each hashed on their own, whitespace-normalised and raw
 (a stream stores them already normalised, so they are hashed as stored),
 and the lemma hash is the SHA-256 of `{statement hash, proof hash, the sorted
 statement hashes of everything it cites, its computations}`. A cited lemma
-contributes the hash of its statement and a cited reference the hash of its
-formal statement — not their ids, and not a cited lemma's proof. The hash therefore covers exactly
+contributes the hash of its statement and a cited axiom the hash of its
+statement — not their ids, and not a cited lemma's proof. The hash therefore covers exactly
 what the verifiers are shown. A new statement for a lemma changes the hash
 of every lemma that cites it; a new proof under the same statement changes
 only the lemma's own hash. Whether everything beneath a lemma is sound is
@@ -1066,7 +1066,7 @@ For base `p` and `d` successful verification rounds for the cited lemma's
 as one round, not three or four agents. With the default `p=2`, the first
 chance is 1/2; after a second acceptance it is 1/4. Set
 `"run.citation_recheck_base": 1` in `.proofs-local.json` to always check,
-or `-1` to disable new selections. Reference entries are not checked and
+or `-1` to disable new selections. Axioms are not checked and
 rechecks do not trigger further sampling. Operator-written proofs,
 `proofs verify` and `proofs repair` do not initiate these checks.
 
@@ -1116,8 +1116,8 @@ them by what brings each back, again whenever the counts change:
   cites changed): `proofs verify DIR --uncertified`;
 - **only citing a suspended lemma** — its own certificate stands, so it
   comes back with what it cites;
-- **citing a lemma or reference that is not there** — pruned, not pulled,
-  or dropped from `references.md`;
+- **citing a lemma or axiom that is not there** — pruned, not pulled,
+  or retired from `axioms.toml`;
 - **forked with different statements**, or **on a citation cycle** — a
   person settles these.
 
@@ -1375,7 +1375,7 @@ proofs/
     planner.md  prover.md  verifier_1/2/3.md  reviser.md   # one reviser for rejects and overflows
     parallel/                                    # parallel-mode prompts
       parallel_planner.md  parallel_lemma_generator.md
-    parsing.md                                   # references parser prompt
+    parsing.md                                   # the old references parser's prompt (kept for the library)
     coding.md                                    # the run_code contract, shown with --tools
     coding_verifier.md                           # the fourth check, for proofs with computations
   cli/
@@ -1396,6 +1396,7 @@ proofs/
     resolution.py      # whether the conjecture is settled, computed from the files
     prune.py, status.py  # proofs prune, proofs status
     migrate.py         # proofs migrate: format-1 workspaces to streams
+    migrate_axioms.py  # proofs migrate: format 2's references.md to axioms (format 3)
     locking.py         # the run lock
   workspace/
     config.py          # the user's global config (~/.config/proofs/config): user.id, user.name, user.email
@@ -1439,8 +1440,11 @@ proofs/
       execution.py     # running one script: its files, watchdog, RESULT
       files.py         # each agent's scripts: names, edits, citing by script id, the carry-over
       computations.py  # computations in the DAG: code/, computations/, what verifiers see
+  axioms/
+    __init__.py        # axioms.toml and axioms.lock: reading, checking, the budget
+    command.py         # proofs axioms lock | update
   references/
-    parsing.py         # standalone references/ → references.md parser
+    parsing.py         # the format-2 references parser, not wired in: the library's starting point
   export/
     latex.py           # the LaTeX export
     graph.py           # the citation graph's layout: rows, order, sizes, colours
@@ -1461,7 +1465,7 @@ flake.nix                  # Nix dev shell, package and app (`nix run .`)
 A workspace, as `proofs init` and `proofs new` lay it out:
 
 ```
-.proofs                # the workspace marker (format = 2)
+.proofs                # the workspace marker (format = 3)
 .gitignore             # your own rules, plus the proofs block proofs init writes
 .proofs-local.json     # gitignored: this machine's code limits, run settings and model routes, from proofs init
 conjectures/
@@ -1471,8 +1475,9 @@ conjectures/
     certificates/<user_id>/<run_id>/000001.jsonl  # committed: each run's acceptances
     checkpoints/<user_id>/<run_id>/  # gitignored: each run's checkpoint and lock
     refutations/           # committed: one file per rejection by verify or repair (created on first write)
-    references/            # maintainer-local source files (.tex/.md/plain text), gitignored
-    references.md          # committed: parsed theorem-level results (strict JSON array)
+    references/            # gitignored: this machine's source material (the library, not citable)
+    axioms.toml            # committed: the results proofs may cite without proving
+    axioms.lock            # committed with it: what proofs axioms lock/update pinned
     comments.md            # optional, gitignored: this user's private notes for the planner
     prover.md              # optional per-conjecture prompt override
     flake.nix, flake.lock  # optional, committed: the maintainer's code tools
@@ -1491,7 +1496,7 @@ directory. `proofs init [DIR]` makes one (`DIR` defaults to the current
 directory, and is created if it is not there):
 
 - it creates `DIR/conjectures/`;
-- it writes `DIR/.proofs`, which records the layout version, `format = 2`;
+- it writes `DIR/.proofs`, which records the layout version, `format = 3`;
 - it writes `DIR/.proofs-local.json`, this machine's [code limits](#limits)
   and [run settings](#settings), set to the built-in defaults for you to
   edit, and the [model routes](#model-routing) as blank fields to fill in;
@@ -1525,14 +1530,45 @@ A directory laid out before workspaces — a `./conjectures/` with no
 `.proofs` above it — is still used as the root when commands are run from
 it, with a warning to run `proofs init` there.
 
-### Migrating a format-1 workspace
+### Migrating an older workspace
+
+Every command refuses a workspace in an older format and says to run
+**`proofs migrate [DIR]`**, where `DIR` is the workspace root. Stop any run
+on it first (a run live on this machine stops the migration before anything
+is written), commit your work, migrate, then review the result (`git
+status`) and commit it. A stopped run resumes from its checkpoint as
+before. Each step below runs only where it is needed.
+
+#### Format 2 to 3: references to axioms
+
+Format 2 kept the citable results in `references.md`, written by the old
+`proofs parse`, and a lemma cited them in `cited_references`.
+
+- The references some lemma version cites become the axioms in
+  `axioms.toml`, under the same ids (`ref_N`), their statements copied
+  verbatim. A citation is hashed by its statement's text, so every lemma
+  hash, certificate and refutation is unchanged.
+- The rest are written to `references/migrated_references.md`, readable,
+  and recorded in `axioms.lock` as retired with their statements' hashes:
+  copy one back into `axioms.toml` unchanged and `proofs axioms lock`
+  restores it under its old id.
+- Every lemma record's `cited_references` becomes `cited_axioms`, in place,
+  in every run's stream, and so does every such key in this machine's
+  checkpoints.
+- A version hash covers the citation lists under their field names, so
+  every version hash changes; every reproof's `supersedes`, which names the
+  version it replaces by that hash, is rewritten to the new hash of the
+  same version.
+- Nothing is written until the DAG the new files would make has been built
+  in memory and found identical to the old one (each lemma's current
+  version, hashes, forks, suspensions); after the rewrite it is read back and checked again before
+  `references.md` is deleted.
+
+#### Format 1 to 2: per-user files to streams
 
 Format 1 kept one file per user and kind: `dags/<user_id>_dag.json`,
 `certificates/<user_id>.jsonl`, `runs/<user_id>.jsonl` and
 `code/<user_id>/`, with lemmas identified by the pair (user, lemma id).
-Every command refuses a conjecture still laid out that way, and says to run
-**`proofs migrate [DIR]`**, where `DIR` is the workspace root. Commit your
-work first; then review the result (`git status`) and commit it.
 
 - Each user becomes one run per conjecture, with a run id derived from the
   user id, so everyone who migrates the same files gets the same files, and
@@ -1550,8 +1586,9 @@ work first; then review the result (`git status`) and commit it.
   counted is dropped.
 - `runs/` becomes each user's computation stream, counts kept, and
   `code/<user_id>/` moves to `code/<user_id>/<run_id>/`.
-- The old files, old checkpoints, locks and temp files are deleted, the
-  marker goes to `format = 2`, and the `.gitignore` block is rewritten.
+- The old files, old checkpoints, locks and temp files are deleted, and
+  the format 2 to 3 step follows. At the end the marker goes to
+  `format = 3`, and the `.gitignore` block is rewritten.
 
 ### Conjectures and the shared DAG
 
@@ -1574,7 +1611,7 @@ A lemma record stores exactly:
 | `statement` | The lemma's statement. |
 | `proof` | The proof of this version. |
 | `cited_lemmas` | The ids of the lemmas the proof cites. |
-| `cited_references` | The ids of the references the proof cites. |
+| `cited_axioms` | The ids of the axioms the proof cites. |
 | `code` | The computations the proof rests on, if any (see [Code tools](#code-tools-sage-python)). |
 | `proved_at` | When this version was written (the lemma window's recency). |
 | `model` | The model that wrote this version's proof; absent when not known (a lemma `proofs migrate` converted, or one resumed from a checkpoint older than the field). |
@@ -1691,82 +1728,66 @@ takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 | `llm.max_retries` | 3 | `--max-retries` | Attempts at one model call. |
 | `llm.max_compaction_passes` | 2 | `--max-compaction-passes` | Compaction-and-resume passes one truncated call may get. |
 
-### References
+### Axioms
 
-The conjecture's maintainer keeps a `references/` directory beside
-`conjecture.md`: chapters, surveys or papers, as `.tex`, `.md` or plain
-text, that the agents may lean on. In the distributed setup the two sides
-of that directory have different owners:
+A conjecture's **axioms** are a short, hand-written list of results its
+proofs may cite without proving: a classical theorem the agents should not
+re-derive, or a recent result (a proof of GRH, say) that models trained
+before it would never assume. They live in `axioms.toml` beside
+`conjecture.md`, one table per axiom, keyed by its id:
 
-- **`references/` (the input) is the conjecture maintainer's local
-  material.** It is gitignored and never committed: it may be large, and it
-  is the maintainer's working copy of the sources.
-- **`references.md` (the output) is a committed artefact, maintained by the
-  maintainer and committed with the conjecture.** Only the maintainer runs
-  the parser — a standalone tool, not part of the proving loop:
+```toml
+[grh]
+slogan = "Generalized Riemann Hypothesis"
+statement = '''
+For every Dirichlet character $\chi$, every nontrivial zero of
+$L(s,\chi)$ has real part $\tfrac12$.'''
+source = "arXiv:XXXX.XXXXX, Theorem 1.1"
+```
 
-  ```sh
-  proofs parse conjectures/algebra_example
-  ```
+`statement` is required; `slogan` and `source` are optional and never
+hashed. Write LaTeX in a literal string (`'''...'''`) and it reads as written,
+with no backslash escaping. An id is letters, digits, `_` and `-`, so it can
+never look like a lemma id.
 
-  It reads every parsable file in `references/`, asks the model (via
-  `proofs/agents/parsing.md`) for the theorem-level results, and writes them to
-  `references.md` beside the DAG as a **strict JSON array** — one object per
-  result with `id`, `slogan`, `formal statement` and `reference` (where it
-  appears in the file). The maintainer then commits and pushes the file
-  (the tool reminds them to).
-- **Every other user pulls `references.md` and never regenerates it.**
-  Nothing in `run`, `verify` or `repair` writes the file; the loop only
-  reads it. A result they need that is missing is *requested from the
-  maintainer*, who parses it in and commits the new entry — and the loop
-  says so in the log when a proof cites a reference id that is not in the
-  collection, instead of burning rounds retrying the same citation.
-  (Running `proofs parse` in a clone without the maintainer's
-  `references/` is a clean no-op that leaves the pulled file untouched.)
+**The lock.** `axioms.lock` records the statement hash of every id the
+conjecture has had, active or retired. Every command checks `axioms.toml`
+against it before reading the DAG and stops on a difference, so an edit
+never reaches the DAG by accident. The maintainer moves the lock with:
 
-`main.py` feeds that file to the loop at three granularities:
+```sh
+proofs axioms lock algebra_example     # new axioms, or a retired id restored as it was
+proofs axioms update algebra_example   # also edited or removed axioms [--yes]
+```
 
-- **Planner and reviser** — an `id` + `slogan` shortlist, and only while the
-  collection is small: below `PLANNER_REFERENCE_LIMIT` (100) entries each
-  gets every result, at or above it none. A shortlist of hundreds of
-  slogans costs more than it returns, and the prover sees the full
-  collection anyway, so a named result the planner misses is one round
-  away, not lost. A strategy for large collections is deliberately not
-  built yet.
-- **Prover** — the whole collection unconditionally (id, slogan, formal
-  statement). It may cite any entry by `id` in `cited_references` and
-  rely on it without proving it, exactly like a proved lemma (a cited lemma
-  goes in `cited_lemmas` instead, by its id).
-- **Verifier** — only the formal statements of the results the proof
-  actually cites, merged with the cited DAG lemmas into one set. The rest
-  of the collection is withheld on purpose: a proof that leans on a result
-  it never cited must read as an unjustified leap, and the verifier is
-  told that citing a reference is legitimate while proving it inline is
-  not.
+`lock` takes only what cannot invalidate a certificate. `update` first lists
+the lemmas citing each edited or removed axiom: an axiom's statement is part
+of the Merkle hash of every lemma citing it, so editing one sends those
+lemmas back to verification (`proofs verify DIR --uncertified`), and
+removing one suspends them until it is restored. A removed id is retired,
+keeping its hash, so it can never come back with a different statement.
+Both commands refuse a list over the size budget (about 6,000 tokens,
+`axioms.BUDGET_TOKENS`), since every call below carries all of it. Commit
+`axioms.toml` and `axioms.lock` together.
 
-Two properties of the parser keep citations valid as the collection grows —
-which is what makes a shared, committed file safe to keep re-parsing:
+How the run uses them:
 
-- **Reference ids are stable across re-parses.** `ref_N` numbers are
-  assigned by the tool, never by the model; a result whose formal statement
-  matches an existing entry keeps its id, so a lemma that cites `ref_3` in
-  its `cited_references` still means the same thing after the maintainer
-  adds a chapter to `references/` and re-parses.
-- **Entries are never deleted.** A re-parse is a union: entries from a
-  previous `references.md` whose statements were not re-derived this run are
-  kept, so a flaky parse of one file cannot silently delete a result another
-  user's proof cites. An empty `references/` directory never touches an
-  existing `references.md`. There is no clear mode: to reset the collection,
-  delete or rewrite `references.md` (lemmas that cited its entries will warn
-  about the dangling ids) — deleting it and re-running `proofs parse` is the
-  cleanest way to start over. Note that a cited reference's formal
-  statement is part of the citing lemma's Merkle hash, so changing an
-  entry's statement invalidates the certificates of every lemma that cites
-  it.
+- **Planner, prover and reviser** see every axiom in full (id, slogan,
+  statement) on every call. The list is small by construction, and an axiom
+  must be pushed rather than searched for.
+- **Prover** cites an axiom by its id in `cited_axioms`, exactly as it
+  cites a proved lemma in `cited_lemmas`. A citation of an id that is in
+  neither is sent back as feedback.
+- **Verifiers** see only the statements of the axioms and lemmas the proof
+  cites; anything else the proof leans on reads as an unjustified leap.
 
-A run without `references/` or `references.md` runs with no references
-section in any prompt, which is also the failure mode for a corrupt
-`references.md` (it warns once and is ignored).
+A conjecture with no `axioms.toml`, or one holding only comments, runs with
+no axioms section in any prompt.
+
+The `references/` directory beside `conjecture.md` is separate: each
+machine's own source material (notes, papers, conversations), gitignored
+and never cited. It is reserved for the library, background the agents will
+be able to search but not cite.
 
 ### Comments (private hints to the planner)
 
@@ -1782,8 +1803,8 @@ concrete version of it — but treat them as suggestions, not instructions,
 since a comment may be mistaken or stale. In a parallel run the steering
 planner reads the comments the same way, turning a viable one into one of
 its priorities; the note telling it how is added to its prompt only when
-there is a `comments.md` (and the note on the references only when it is
-shown references).
+there is a `comments.md` (and the note on the axioms only when it is
+shown axioms).
 
 The file is gitignored: each user keeps their own `comments.md`, and
 comments are never committed or shared. A clone you pull therefore carries
@@ -1793,5 +1814,5 @@ by a `<user_id>` in the name. The planner is the only agent that sees it
 (the prover, verifiers and reviser are deliberately left to judge the
 mathematics on its own), and a conjecture directory without a `comments.md`
 runs with no comments section in the planner's prompt, the same way the
-reference blocks degrade. The run banner announces the file when it
+axiom blocks are left out when there are no axioms. The run banner announces the file when it
 is present.

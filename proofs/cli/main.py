@@ -3,18 +3,19 @@
     proofs config KEY [VALUE]         get or set the user's config, git-style
     proofs init [DIR]                 make DIR (default: .) a proofs workspace
     proofs new NAME                   lay out a blank conjecture, conjectures/NAME/
-    proofs parse DIR                  parse DIR's references/ into references.md
     proofs run DIR                    run the proof loop on DIR
     proofs verify DIR LEMMA_ID        verify one lemma [--full]
     proofs repair path_to_refutation  repair the lemma a refutation file names
     proofs prune DIR                  remove refuted lemmas [--with-dependents]
-    proofs migrate [DIR]              convert a format-1 workspace to streams
+    proofs migrate [DIR]              convert an older workspace to the current format
     proofs status DIR LEMMA_ID        a lemma's closure: hashes, certificates
     proofs export DIR [LEMMA_ID] [--user USER_ID] -o OUT_DIR [-n NAME] --format latex|html|png [--theme THEME] [--suspended]
                                     write the DAG as LaTeX, an interactive graph or an image
     proofs limits DIR                 show the code limits in effect, and their sources
     proofs tools lock DIR             write DIR's tools.lock from its flake (maintainer)
     proofs tools check DIR            check DIR's declared tools and the sandbox
+    proofs axioms lock DIR            pin DIR's new axioms in axioms.lock (maintainer)
+    proofs axioms update DIR          also pin edited or removed axioms [--yes]
 
 A workspace is the directory proofs init marks with a .proofs file, found
 by walking up from the current directory (workspace.find_root); main()
@@ -30,9 +31,9 @@ outside a workspace; a bare NAME, and proofs new, need one.
 This module validates the arguments and hands each command to its entry
 point, where the command's own docstring says what it does:
 
-  * parse and run forward to parsing.run() and startup.main() with DIR as
-    --conjecture, and pass anything after DIR (--model, --mode,
-    --max-iterations, --parallel, ...) through unchanged.
+  * run forwards to startup.main() with DIR as --conjecture, and passes
+    anything after DIR (--model, --mode, --max-iterations, --parallel, ...)
+    through unchanged.
   * verify (loops/verify.py) runs the three verifier checks on a lemma
     that is already in the DAG: a rejection writes a refutation file
     (refutations.py), an acceptance a certificate (certificates.py), and
@@ -62,9 +63,9 @@ point, where the command's own docstring says what it does:
     marker and writes or updates the proofs block of DIR/.gitignore. It
     is safe to re-run, and refuses a DIR inside another workspace.
   * new creates conjectures/NAME/ under the workspace root with an empty
-    references/ directory, an empty conjecture.md and comments.md, and a
-    references.md holding the empty collection []. It refuses a NAME that
-    is already there.
+    references/ directory, an empty conjecture.md and comments.md, and an
+    axioms.toml holding only a comment on its format. It refuses a NAME
+    that is already there.
 
 None of the commands run git: users share a conjecture's files by
 committing, pushing and pulling them by hand. Every run writes streams of
@@ -95,7 +96,8 @@ from .. import llm
 from ..core import migrate, prune, startup, status, streams
 from ..export import command as export_command
 from ..loops import repair, verify
-from ..references import parsing as parsing_mod
+from ..axioms import AxiomsError
+from ..axioms import command as axioms_cmd
 from ..tools.run_code import codetools, sandbox
 from ..tools.run_code import setup as code_setup
 from ..tools.run_code import limits as limits_mod
@@ -231,10 +233,9 @@ def build_parser() -> argparse.ArgumentParser:
              "workspace root.",
         description=(
             "Create conjectures/NAME/, relative to the workspace root, with "
-            "empty references/, dags/ and "
-            "certificates/ directories, an empty conjecture.md and "
-            "comments.md, and a references.md holding the empty collection "
-            "[]. An existing NAME is refused. Write the statement into "
+            "an empty references/ directory, an empty conjecture.md and "
+            "comments.md, and an axioms.toml holding only a comment on its "
+            "format. An existing NAME is refused. Write the statement into "
             "conjecture.md before proofs run."
         ),
     )
@@ -243,21 +244,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="The conjecture's directory name, e.g. standard_d.",
     )
     p.set_defaults(func=_cmd_new, parser=p)
-
-    p = sub.add_parser(
-        "parse",
-        help="Parse DIR's references/ directory into references.md.",
-        description=(
-            "Parse the conjecture's references/ directory into "
-            "references.md. Anything after DIR is passed to the parser "
-            "unchanged (--model, --host, --ctx-budget, ...)."
-        ),
-    )
-    p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
-    # Everything after DIR: the parser's own flags, validated by its own
-    # parser (so their help and errors are the parser's, not ours).
-    p.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
-    p.set_defaults(func=_cmd_parse, parser=p)
 
     p = sub.add_parser(
         "run",
@@ -302,6 +288,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=("lock", "check"))
     p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
     p.set_defaults(func=_cmd_tools, parser=p)
+
+    p = sub.add_parser(
+        "axioms",
+        help="Pin DIR's axioms.toml in axioms.lock.",
+        description=(
+            "lock: pin new axioms (and retired ids restored with the "
+            "statement they had) in axioms.lock; it refuses edited or "
+            "removed axioms. update: also pin edited and removed axioms, "
+            "after listing the lemmas that cite each one. Both refuse a "
+            "retired id with a new statement, and a list over the size "
+            "budget. The conjecture's maintainer runs this, and commits "
+            "axioms.toml and axioms.lock together."
+        ),
+    )
+    p.add_argument("action", choices=("lock", "update"))
+    p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
+    p.add_argument("--yes", action="store_true",
+                   help="update: accept edited and removed axioms without asking.")
+    p.set_defaults(func=_cmd_axioms, parser=p)
 
     p = sub.add_parser(
         "verify",
@@ -606,7 +611,7 @@ def _cmd_new(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             workspace.NotInWorkspace) as e:
         parser.error(str(e))
     print(
-        f"Created {root}/: conjecture.md, comments.md, references.md, "
+        f"Created {root}/: conjecture.md, comments.md, axioms.toml, "
         f"references/.\n"
         f"Write the statement into {root / workspace.CONJECTURE_FILENAME}, "
         f"then: proofs run {root}"
@@ -616,18 +621,10 @@ def _cmd_new(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
 def _require_workspace_for_name(
     dir_arg: str, root: Optional[Path], parser: argparse.ArgumentParser
 ) -> None:
-    """A bare NAME needs a workspace to look in. Checked before run and
-    parse hand off, so the error comes before their backend probe."""
+    """A bare NAME needs a workspace to look in. Checked before run
+    hands off, so the error comes before their backend probe."""
     if root is None and workspace.is_bare_name(dir_arg):
         parser.error(str(workspace.NotInWorkspace()))
-
-
-def _cmd_parse(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    _require_workspace_for_name(args.dir, args.workspace_root, parser)
-    parsing_mod.run(
-        argv=["--conjecture", args.dir, *args.rest], prog="proofs parse",
-        root=args.workspace_root,
-    )
 
 
 def _cmd_run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -783,6 +780,15 @@ def _cmd_limits(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     sys.exit(1 if errors else 0)
 
 
+def _cmd_axioms(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    root = _require_conjecture_dir(
+        args.dir, args.user_id, args.workspace_root, parser
+    )
+    if args.yes and args.action != "update":
+        parser.error("--yes is for update")
+    sys.exit(axioms_cmd.run(args.action, root, yes=args.yes))
+
+
 def _cmd_tools(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = _require_conjecture_dir(
         args.dir, args.user_id, args.workspace_root, parser
@@ -890,6 +896,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     except streams.StreamError as e:
         # A stream that cannot be read — a git conflict left in it, a line
         # that is not a record — stops every command, named by file and line.
+        args.parser.error(str(e))
+    except AxiomsError as e:
+        # axioms.toml unreadable, or edited without proofs axioms lock or
+        # update: no command reads a DAG over axioms nobody pinned.
         args.parser.error(str(e))
     except llm.QuotaExhausted as e:
         # A model's quota used up, with nothing to fall back to

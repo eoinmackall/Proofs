@@ -7,7 +7,7 @@ directory to the first one with the marker (find_root()), the way git finds
 
 Layout:
 
-    .proofs                        <- the marker: "format = 2"
+    .proofs                        <- the marker: "format = 3"
     .proofs-local.json             <- gitignored: this machine's code limits (limits.py), run
                                       settings (settings.py) and model routes (llm/routing.py),
                                       written by init
@@ -20,8 +20,9 @@ Layout:
         computations/<user_id>/<run_id>/000001.jsonl  <- committed: each run's code executions (computations.py)
         checkpoints/<user_id>/<run_id>/  <- gitignored: each run's checkpoint and lock (checkpoint.py)
         refutations/               <- committed: one file per rejection, created on first write
-        references/                <- maintainer-local inputs for proofs parse (gitignored)
-        references.md              <- committed: strict-JSON refs, proofs parse's output
+        references/                <- gitignored: this machine's source material for the library
+        axioms.toml                <- committed: the results proofs may cite unproved (proofs/axioms)
+        axioms.lock                <- committed with it: what proofs axioms lock/update pinned
         comments.md                <- optional, gitignored: this user's notes, passed to the planner
         prover.md                  <- optional per-conjecture prompt override
         flake.nix, flake.lock      <- optional, committed: the maintainer's code tools
@@ -57,14 +58,13 @@ Three decisions worth flagging, all changeable:
     conjecture that needs, say, a prover primed for Brauer groups can have one
     without forking the defaults.
 
-  * references/ (input) and references.md (output) have different owners.
-    The input directory is the conjecture's maintainer's local working copy
-    of the source material — gitignored, never committed. The output,
-    references.md, is the committed reference collection: the maintainer
-    writes it with proofs parse and commits it with the conjecture, and every
-    other user pulls it and never regenerates it. The proving loop only ever
-    reads references.md; a result a user needs that is missing is requested
-    from the maintainer, who parses it in (see parsing.py).
+  * Axioms and references are different things. axioms.toml is the short,
+    hand-written list of results a proof may cite without proving: the
+    maintainer writes it, pins it with proofs axioms lock (or update), and
+    commits it with axioms.lock; every command refuses a DAG whose
+    axioms.toml disagrees with its lock. references/ is each machine's own
+    source material — notes, papers, conversations — gitignored and never
+    cited: background the agents may read, not results they may invoke.
 """
 
 from __future__ import annotations
@@ -76,25 +76,25 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import settings
+from .. import axioms as axioms_mod
 from ..tools.run_code import limits
 
 CONJECTURES_ROOT = "conjectures"
 # The marker file at a workspace's root, and the layout version it records.
 MARKER_FILENAME = ".proofs"
-# 2: append-only streams (core/streams.py). A format-1 workspace — one file
-# per user and kind — is refused until proofs migrate converts it.
-WORKSPACE_FORMAT = 2
+# 2: append-only streams (core/streams.py). 3: axioms (axioms.toml) in place
+# of references.md, cited as cited_axioms. An older workspace is refused
+# until proofs migrate converts it.
+WORKSPACE_FORMAT = 3
 CONJECTURE_FILENAME = "conjecture.md"
 # The runs' lemma streams (see the module docstring).
 DAGS_DIRNAME = "dags"
-# The maintainer's input: a directory of .tex/.md/plain-text files to parse
-# (local, gitignored — the raw sources are never committed). Its output:
-# references.md, a strict-JSON array of
-# { id, slogan, "formal statement", reference } objects the maintainer
-# commits with the conjecture; the run feeds it to the planner, the prover
-# and the verifiers, and only ever reads it.
+# Each machine's source material (local, gitignored — never committed):
+# notes, papers and conversations the agents may read as background.
 REFERENCES_DIRNAME = "references"
-REFERENCES_FILENAME = "references.md"
+# The axioms and their lock (proofs/axioms), committed.
+AXIOMS_FILENAME = axioms_mod.AXIOMS_FILENAME
+AXIOMS_LOCK_FILENAME = axioms_mod.LOCK_FILENAME
 # Free-form operator notes on possible approaches to a proof or
 # counterexample. Read once per run and handed to the planner verbatim on
 # every iteration; the planner is the only agent that sees it, and a
@@ -156,10 +156,8 @@ GITIGNORE_RULES = """\
 # Managed by proofs init: re-running it replaces everything between these
 # markers, so put your own rules outside them.
 #
-# Reference input material is the conjecture maintainer's local working
-# copy: the maintainer points `proofs parse` at it, and the parsed output
-# (references.md, beside the directory) is what gets committed with the
-# conjecture. Other users pull references.md; they never see the inputs.
+# Source material is each machine's own: background the agents may read,
+# never cited, never committed. (The axioms, axioms.toml, are committed.)
 conjectures/*/references/
 # Each user's private notes for the planner: never committed or shared,
 # so every user keeps their own (README, "Comments").
@@ -174,7 +172,7 @@ conjectures/*/dags/*/*/*.tmp
 conjectures/*/certificates/*/*/*.tmp
 conjectures/*/computations/*/*/*.tmp
 conjectures/*/refutations/.*.tmp
-conjectures/*/references.md.*.tmp
+conjectures/*/axioms.lock.*.tmp
 # Code tools (codetools.py, execution.py): every execution's script and
 # log, and the per-machine limits and settings — the machine's, never the
 # conjecture's. .proofs-local.json, unanchored, covers the workspace's and
@@ -290,8 +288,9 @@ class RunPaths:
     root: Path                  # conjectures/algebra_example
     conjecture: Path            # conjectures/algebra_example/conjecture.md
     dags_dir: Path              # conjectures/algebra_example/dags/ (every run's lemma stream)
-    references_dir: Path        # conjectures/algebra_example/references/ (input)
-    references: Path            # conjectures/algebra_example/references.md
+    references_dir: Path        # conjectures/algebra_example/references/ (source material)
+    axioms: Path                # conjectures/algebra_example/axioms.toml
+    axioms_lock: Path           # conjectures/algebra_example/axioms.lock
     comments: Path              # conjectures/algebra_example/comments.md (optional, gitignored, per user)
     prompts: Dict[str, Path]    # "prover.md" -> resolved path
     overridden_prompts: List[str]
@@ -311,9 +310,9 @@ def create(name: str, project_root: Optional[Path]) -> Path:
     proofs new. project_root is the workspace root (find_root()); None, no
     workspace, raises NotInWorkspace.
 
-    The input directory references/ and the files: conjecture.md and comments.md empty, references.md the
-    empty collection "[]" — load_references() reads the file as a strict
-    JSON array, so a zero-byte file would warn on every run. An existing
+    The source directory references/ and the files: conjecture.md and
+    comments.md empty, axioms.toml holding only a comment on its format (no
+    axioms, so no lock is needed yet). An existing
     directory is refused, never filled in: it may hold someone's work.
     Returns the new conjecture directory.
     """
@@ -331,7 +330,7 @@ def create(name: str, project_root: Optional[Path]) -> Path:
     (root / REFERENCES_DIRNAME).mkdir()
     (root / CONJECTURE_FILENAME).write_text("", encoding="utf-8")
     (root / COMMENTS_FILENAME).write_text("", encoding="utf-8")
-    (root / REFERENCES_FILENAME).write_text("[]\n", encoding="utf-8")
+    (root / AXIOMS_FILENAME).write_text(axioms_mod.TEMPLATE, encoding="utf-8")
     return root
 
 
@@ -427,13 +426,19 @@ def resolve(
     # "conjecture is empty" — true but misleading. Checking here means a typo
     # in the directory name says so.
     workspace_root = find_root(root)
-    if (workspace_root is not None and marker_format(workspace_root) < WORKSPACE_FORMAT) \
-            or _has_format1_files(root):
+    found = marker_format(workspace_root) if workspace_root is not None else WORKSPACE_FORMAT
+    if _has_format1_files(root):
+        found = 1
+    if found < WORKSPACE_FORMAT:
         where = workspace_root or root.parent.parent
+        what = {1: "format 1 (one file per user)",
+                2: "format 2 (references.md, cited as cited_references)"}.get(
+                    found, f"format {found}")
         raise OldFormat(
-            f"{root} is laid out in format 1 (one file per user); run "
-            f"proofs migrate {where} to convert the workspace (commit your "
-            f"work first, so the change can be reviewed)"
+            f"{root} is laid out in {what}; stop any run on it, then run "
+            f"proofs migrate {where} to convert the workspace to format "
+            f"{WORKSPACE_FORMAT} (commit your work first, so the change can "
+            f"be reviewed)"
         )
 
     dags_dir = root / DAGS_DIRNAME
@@ -451,7 +456,8 @@ def resolve(
 
     return RunPaths(root=root, conjecture=conjecture, dags_dir=dags_dir,
                     references_dir=root / REFERENCES_DIRNAME,
-                    references=root / REFERENCES_FILENAME,
+                    axioms=root / AXIOMS_FILENAME,
+                    axioms_lock=root / AXIOMS_LOCK_FILENAME,
                     comments=root / COMMENTS_FILENAME,
                     prompts=prompts, overridden_prompts=overridden)
 
@@ -477,22 +483,14 @@ def describe(paths: RunPaths) -> str:
     if paths.references_dir.is_dir():
         n_files = sum(1 for p in paths.references_dir.iterdir() if p.is_file())
         lines.append(
-            f"  references={paths.references_dir.name}/ ({n_files} file(s) for "
-            f"proofs parse)"
+            f"  references={paths.references_dir.name}/ ({n_files} source file(s))"
         )
-    if paths.references.is_file():
+    if paths.axioms.is_file():
         try:
-            entries = json.loads(paths.references.read_text(encoding="utf-8"))
-            n = len(entries) if isinstance(entries, list) else -1
-        except (OSError, json.JSONDecodeError):
-            n = -1
-        if n < 0:
-            lines.append(
-                f"  references={paths.references.name} is not valid JSON; "
-                f"the loop will ignore it"
-            )
-        else:
-            lines.append(f"  references={paths.references.name} ({n} entries)")
+            n = len(axioms_mod.read(paths.axioms))
+            lines.append(f"  axioms={paths.axioms.name} ({n} axiom(s))")
+        except axioms_mod.AxiomsError as e:
+            lines.append(f"  axioms: {e}")
     comments = paths.comments
     if comments.is_file() and comments.read_text(encoding="utf-8").strip():
         lines.append(

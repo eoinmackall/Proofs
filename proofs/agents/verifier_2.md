@@ -20,7 +20,7 @@ Logical soundness:
   an error of the prover you are checking.
 - Whether the conclusion actually matches the exact statement of the target
   lemma (not a weaker or slightly different claim).
-- Whether the conclusion of any cited reference actually matches the exact
+- Whether the conclusion of any cited axiom actually matches the exact
   statement of the target lemma (not a weaker or slightly different claim).
 
 Accept if the proof both validates the lemma statement and would satisfy a careful referee.

@@ -11,7 +11,7 @@ A lemma is a record in the dags/ stream of the run that proved it
      "statement": "...",
      "proof": "...",
      "cited_lemmas": ["<lemma id>", ...],
-     "cited_references": ["<reference id>", ...],
+     "cited_axioms": ["<axiom id>", ...],
      "code": [{"hash", "lang", "produced_output"}, ...],
      "proved_at": "<ISO 8601 UTC>",
      "model": "<the model that wrote the proof>"}     when known
@@ -69,12 +69,12 @@ import json
 import os
 import secrets
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from ..loops.json_repair import _FENCE_RE
 from ..loops.reasoning import VERIFIER_ROLE, _recorded_model
 from ..tools.run_code import computations
 from ..workspace import config
+from .. import axioms as axioms_mod
 from . import audits, certificates, citations, merkle, refutations, resolution, streams, suspension
 
 DIR_NAME = "dags"
@@ -82,7 +82,7 @@ LEMMA = "lemma"
 REPROOF = "reproof"
 
 # What a lemma version keeps in memory besides its statement and citations.
-_KEPT = ("statement", "cited_lemmas", "cited_references", "code", "proved_at")
+_KEPT = ("statement", "cited_lemmas", "cited_axioms", "code", "proved_at")
 
 
 def load_file(filepath: Any) -> str:
@@ -137,7 +137,7 @@ def _version(record: Dict[str, Any], path: Path, line: int, prover: str,
     only when something needs it (version_of)."""
     node = {k: record.get(k) for k in _KEPT}
     node["cited_lemmas"] = merkle.ids(record.get("cited_lemmas"))
-    node["cited_references"] = merkle.ids(record.get("cited_references"))
+    node["cited_axioms"] = merkle.ids(record.get("cited_axioms"))
     node["code"] = merkle.code_entries(record)
     node["statement"] = str(record.get("statement") or "")
     node["statement_hash"] = merkle.normalized_hash(node["statement"])
@@ -180,7 +180,7 @@ def _leaves(versions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def _resolve(
     versions: Dict[str, List[Dict[str, Any]]],
-    references: List[Dict[str, Any]],
+    axioms: List[Dict[str, Any]],
     certs: List[Dict[str, Any]],
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, List[str]], Dict[str, List[str]],
            Dict[str, List[Dict[str, Any]]]]:
@@ -216,7 +216,7 @@ def _resolve(
     ranked: Dict[str, List[Dict[str, Any]]] = {}
     if not agreeing:
         return lemmas, forked, conflicts, ranked
-    tree = merkle.Merkle(lemmas, references, clean=True)
+    tree = merkle.Merkle(lemmas, axioms, clean=True)
     certs_of: Dict[str, List[Dict[str, Any]]] = {}
     for c in certs:
         if c.get("lemma_id") in agreeing:
@@ -234,13 +234,13 @@ def _resolve(
 
 def _settle(lemmas: Dict[str, Dict[str, Any]],
             ranked: Dict[str, List[Dict[str, Any]]],
-            references: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+            axioms: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
     """Every lemma's hash (Merkle.all), after moving each agreeing fork
     whose chosen version has none (a citation cycle) on to its next
     version, until each has a hash or no version is left to try. Another
     cycle pass follows each round of moves; without a cycle there is one
     pass and no round."""
-    tree = merkle.Merkle(lemmas, references, clean=True)
+    tree = merkle.Merkle(lemmas, axioms, clean=True)
     hashes = tree.all()
     tried = {lid: 0 for lid in ranked}
     while True:
@@ -262,7 +262,7 @@ class Dag:
 
     lemmas maps each lemma id to its current version (see _version);
     hashes each id to its Merkle hash (None for a lemma of a citation
-    cycle); references is references.md; certificates every certificate
+    cycle); axioms is axioms.toml; certificates every certificate
     record, and refutations every refutation file as (path, record). The
     suspension is computed from them (suspension()), and so is who cites
     each lemma (cited_by_map()). warnings are what the load found worth
@@ -277,7 +277,7 @@ class Dag:
         self,
         lemmas: Dict[str, Dict[str, Any]],
         hashes: Dict[str, Optional[str]],
-        references: List[Dict[str, Any]],
+        axioms: List[Dict[str, Any]],
         certificate_lines: List[Dict[str, Any]],
         refutation_files: List[Tuple[Path, Dict[str, Any]]],
         root: Path,
@@ -287,7 +287,7 @@ class Dag:
     ) -> None:
         self.lemmas = lemmas
         self.hashes = hashes
-        self.references = references
+        self.axioms = axioms
         self.certificates = certificate_lines
         self.refutations = refutation_files
         self.root = root
@@ -309,14 +309,25 @@ class Dag:
     @classmethod
     def load(cls, ctx) -> "Dag":
         """Read every run's dags/ and certificates/ streams, the
-        refutations and references.md, resolve each lemma's current
+        refutations and axioms.toml, resolve each lemma's current
         version, and hash every lemma."""
-        root = Path(ctx.paths.conjecture_root)
+        return cls.from_files(Path(ctx.paths.conjecture_root), load_axioms(ctx))
+
+    @classmethod
+    def from_files(cls, root: Path, axioms: List[Dict[str, Any]],
+                   edit: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+                   ) -> "Dag":
+        """The DAG of the streams under root over the axioms given (load()
+        reads them from axioms.toml). edit, when given, is applied to every
+        lemma record as it is read: proofs migrate builds the DAG a format-2
+        workspace had, to check its own result against it."""
         versions: Dict[str, List[Dict[str, Any]]] = {}
         files: Dict[Path, str] = {}
         for user_id, run_id, path, line, rec in streams.records(root / DIR_NAME):
             if rec.get("type") not in (LEMMA, REPROOF):
                 continue
+            if edit is not None:
+                rec = edit(rec)
             lid = str(rec.get("id") or "").strip()
             if not lid:
                 raise streams.StreamError(path, line, "a lemma record with no id")
@@ -324,12 +335,11 @@ class Dag:
                 files[path] = _relative(path, root)
             versions.setdefault(lid, []).append(
                 _version(rec, path, line, user_id, run_id, root, files[path]))
-        references = load_references(ctx)
         certs = certificates.load_all(root)
         refs = refutations.load_all(root)
 
-        lemmas, forked, conflicts, ranked = _resolve(versions, references, certs)
-        hashes = _settle(lemmas, ranked, references)
+        lemmas, forked, conflicts, ranked = _resolve(versions, axioms, certs)
+        hashes = _settle(lemmas, ranked, axioms)
         # One line however many forks there are, naming one of them, with
         # where its versions are, for the person who has to settle it.
         warnings = []
@@ -341,7 +351,7 @@ class Dag:
                 f"version of each is deleted by hand (e.g. {first}: "
                 + ", ".join(conflicts[first]) + ")."
             )
-        dag = cls(lemmas, hashes, references, certs, refs, root, warnings,
+        dag = cls(lemmas, hashes, axioms, certs, refs, root, warnings,
                   forked, conflicts)
         for cert in certs:
             lid = cert.get("lemma_id")
@@ -366,7 +376,7 @@ class Dag:
         unchanged; when they change it is the caller's, for the new
         lemmas, or built when first asked for."""
         fields = dict(
-            lemmas=self.lemmas, hashes=self.hashes, references=self.references,
+            lemmas=self.lemmas, hashes=self.hashes, axioms=self.axioms,
             certificate_lines=self.certificates,
             refutation_files=self.refutations, root=self.root,
             warnings=self.warnings, forked=self.forked, conflicts=self.conflicts,
@@ -433,7 +443,7 @@ class Dag:
 
     def hash_of(self, lemma_id: str, node: Dict[str, Any]) -> str:
         """The hash node would have under lemma_id, over this DAG and its
-        references: a proof the command holds (its proof is in node), as
+        axioms: a proof the command holds (its proof is in node), as
         the verifiers checked it or as it is about to be committed.
 
         No cycle check beyond what it cites directly: a new lemma is cited
@@ -451,7 +461,7 @@ class Dag:
 
     def _merkle(self) -> "merkle.Merkle":
         if self._tree is None:
-            self._tree = merkle.Merkle(self.lemmas, self.references, clean=True)
+            self._tree = merkle.Merkle(self.lemmas, self.axioms, clean=True)
         return self._tree
 
     def refutations_for(self, lemma_id: str) -> List[Tuple[Path, Dict[str, Any]]]:
@@ -524,7 +534,7 @@ class Dag:
         old = lemmas.get(lid)
         lemmas[lid] = node
         hashes = dict(self.hashes)
-        tree = merkle.Merkle(lemmas, self.references, clean=True)
+        tree = merkle.Merkle(lemmas, self.axioms, clean=True)
         cited = node["cited_lemmas"]
         if lid in cited or any(c in lemmas and hashes.get(c) is None for c in cited):
             hashes[lid] = None
@@ -716,7 +726,7 @@ def _record(ctx, kind: str, lemma_id: str, node: Dict[str, Any]) -> Dict[str, An
         "statement": merkle.normalize(node["statement"]),
         "proof": merkle.normalize(node["proof"]),
         "cited_lemmas": [str(c) for c in node.get("cited_lemmas", [])],
-        "cited_references": list(node.get("cited_references", [])),
+        "cited_axioms": list(node.get("cited_axioms", [])),
         "code": [
             {"hash": e["hash"], "lang": e["lang"],
              "produced_output": e.get("produced_output")}
@@ -873,7 +883,7 @@ def suspension_kinds(dag: "Dag") -> Dict[str, Set[str]]:
       cycle        on a citation cycle, so it has no hash and no
                    certificate can be valid for it
       dangling     cites a lemma id no stream holds (pruned, or not
-                   pulled) or a reference id references.md lacks: its hash
+                   pulled) or an axiom id axioms.toml lacks: its hash
                    covers a statement that is not there
       refuted      a refutation counts against it: proofs repair
       uncertified  no valid certificate, and nothing else of its own:
@@ -892,7 +902,7 @@ def suspension_kinds(dag: "Dag") -> Dict[str, Set[str]]:
         str(c.get("lemma_id") or "") for c in dag.certificates
         if certificates.is_valid(c, dag.hashes.get(str(c.get("lemma_id") or "")))
     }
-    ref_ids = {str(r.get("id")) for r in dag.references}
+    axiom_ids = {str(a.get("id")) for a in dag.axioms}
     for lid in susp.suspended:
         node = dag.lemmas[lid]
         if lid in dag.conflicts:
@@ -900,8 +910,8 @@ def suspension_kinds(dag: "Dag") -> Dict[str, Set[str]]:
         elif dag.hashes.get(lid) is None:
             kinds["cycle"].add(lid)
         elif any(c not in dag.lemmas for c in node.get("cited_lemmas") or []) \
-                or any(str(r) not in ref_ids
-                       for r in node.get("cited_references") or []):
+                or any(str(a) not in axiom_ids
+                       for a in node.get("cited_axioms") or []):
             kinds["dangling"].add(lid)
         elif lid in susp.refuted:
             kinds["refuted"].add(lid)
@@ -926,7 +936,7 @@ def describe_suspension(dag: "Dag", name: str) -> str:
             ("refuted", "refuted (proofs repair)"),
             ("uncertified", f"uncertified (proofs verify {name} --uncertified)"),
             ("cites", "only citing a suspended lemma"),
-            ("dangling", "citing a lemma or reference that is not there "
+            ("dangling", "citing a lemma or axiom that is not there "
                          "(pull, or proofs prune --with-dependents)"),
             ("conflict", "forked with different statements (delete all but "
                          "one version by hand)"),
@@ -1085,39 +1095,8 @@ def _post_order(lemmas: Dict[str, Dict[str, Any]], roots: Iterable[str],
     return out
 
 
-def load_references(ctx) -> List[Dict[str, Any]]:
-    """Load references.md — proofs parse's output (parsing.py).
-
-    A strict JSON array of { id, slogan, "formal statement", reference } objects.
-    The file is the conjecture's committed reference
-    collection (see parsing.py): the maintainer parses it and
-    commits it, every other user pulls it, and this module only ever reads
-    it — a missing or corrupt file is never repaired here.
-    A missing file returns [], and every call site degrades to prompts
-    with no references section. A corrupt file warns and returns [] too —
-    the right fix is for the maintainer to re-run proofs parse, not to
-    hand the loop a subset. Ids (ref_N) are assigned by parsing.py,
-    never here, so a prover that cites one is citing a name the file vouches
-    for.
-    """
-    if not ctx.paths.references_file or not os.path.exists(ctx.paths.references_file):
-        return []
-    try:
-        with open(ctx.paths.references_file, "r", encoding="utf-8") as f:
-            text = f.read().strip()
-        if text.startswith("```"):
-            text = _FENCE_RE.sub("", text).strip()
-        data = json.loads(text)
-    except (OSError, json.JSONDecodeError) as e:
-        ctx.ui.log(f"{ctx.paths.references_file} is not valid JSON ({e}); ignoring it. "
-            f"Re-run proofs parse if you expected references here.")
-        return []
-    if not isinstance(data, list):
-        ctx.ui.log(f"{ctx.paths.references_file} is not a JSON array; ignoring it.")
-        return []
-    return [
-        r for r in data
-        if isinstance(r, dict) and str(r.get("id") or "").strip()
-    ]
-
-
+def load_axioms(ctx) -> List[Dict[str, Any]]:
+    """The conjecture's axioms (axioms.toml), checked against axioms.lock
+    (proofs/axioms): an axiom edited without proofs axioms lock or update
+    raises AxiomsError, which stops the command. No file is no axioms."""
+    return axioms_mod.load(Path(ctx.paths.conjecture_root))

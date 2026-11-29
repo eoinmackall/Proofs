@@ -64,7 +64,7 @@ def _review_one(ctx, dag: Dag, check: Check, checkpoint: Callable[[], None],
 
             try:
                 return review_stored(
-                    ctx, dag, dag.references, lid, conjecture, verifier_sys, verbose, on_file,
+                    ctx, dag, dag.axioms, lid, conjecture, verifier_sys, verbose, on_file,
                     accepted=[v["agent"] for v in kept], on_verdict=progress,
                     should_stop=interrupted,
                 )

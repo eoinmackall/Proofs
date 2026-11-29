@@ -1,5 +1,5 @@
 """Prompt assembly: the lemma window, the agents' views of the DAG and the
-references, and fitting a prompt into the context window.
+axioms, and fitting a prompt into the context window.
 """
 
 from __future__ import annotations
@@ -28,17 +28,6 @@ from .reasoning import (
 # planner tokens and, in manual mode, attention; five is about as many
 # candidates as can be compared without re-reading the conjecture.
 PLANNER_CANDIDATES = 5
-
-
-# How many parsed references (references.md) the planner and the reviser are
-# shown at all. The rule is deliberately blunt: below the limit each of them
-# gets an id + slogan per result, so they can build on a named theorem rather
-# than re-prove it from scratch; at or above it, none. A shortlist of hundreds
-# of slogans costs more in tokens and attention than it returns, and the
-# prover sees the full collection regardless, so a named result the planner
-# misses is one proving round away, not lost. A strategy for large
-# collections is deliberately not built yet.
-PLANNER_REFERENCE_LIMIT = 100
 
 
 def agent_tools(
@@ -124,25 +113,25 @@ def _index_note(hidden: int) -> str:
             "a cited_lemmas list names.")
 
 
-def _entry(dag: Any, lemma_id: str, with_references: bool = False) -> Dict[str, Any]:
+def _entry(dag: Any, lemma_id: str, with_axioms: bool = False) -> Dict[str, Any]:
     """A lemma as the window shows it: its id, its statement and the ids of
-    the lemmas it cites; with_references, the references it cites too."""
+    the lemmas it cites; with_axioms, the axioms it cites too."""
     node = dag.lemmas[lemma_id]
     entry: Dict[str, Any] = {
         "id": lemma_id,
         "statement": str(node.get("statement", "")),
         "cited_lemmas": list(node.get("cited_lemmas", [])),
     }
-    if with_references:
-        entry["cited_references"] = list(node.get("cited_references", []))
+    if with_axioms:
+        entry["cited_axioms"] = list(node.get("cited_axioms", []))
     return entry
 
 
 def _view(ctx, dag: Any, suspended: Optional[Collection[str]],
-          with_references: bool) -> Dict[str, Any]:
+          with_axioms: bool) -> Dict[str, Any]:
     shown, hidden = lemma_window(ctx, dag, suspended)
     view: Dict[str, Any] = {
-        "proved_lemmas": [_entry(dag, lid, with_references) for lid in shown]
+        "proved_lemmas": [_entry(dag, lid, with_axioms) for lid in shown]
     }
     if hidden:
         view["note"] = _index_note(hidden)
@@ -155,13 +144,13 @@ def planner_dag_view(
     """What the planning agents (and the reviser) see of the DAG: the
     statements and the citation structure, never the proofs. Each lemma
     is listed by its id with its statement, the ids it cites and the
-    references it cites.
+    axioms it cites.
 
     The suspended lemmas are not in the view: a refuted or uncertified
     lemma is not a proved lemma, and the planner must not be told it is
     one (see suspension.py). Only the lemma window is listed; the rest of
     the proved lemmas are found with the tools."""
-    return _view(ctx, dag, suspended, with_references=True)
+    return _view(ctx, dag, suspended, with_axioms=True)
 
 
 def prover_context(
@@ -177,19 +166,19 @@ def prover_context(
     a lemma that is not to be built on, and a proof that cites one would
     inherit its suspension (see suspension.py). Only the lemma window is
     listed; the rest of the proved lemmas are found with the tools."""
-    return _view(ctx, dag, suspended, with_references=False)
+    return _view(ctx, dag, suspended, with_axioms=False)
 
 
 def verifier_context(
     dag: Any,
     cited_lemmas: List[str],
-    cited_references: List[str],
-    references: List[Dict[str, Any]],
+    cited_axioms: List[str],
+    axioms: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Statements of exactly the results the prover claims to have used,
-    keyed by id: lemmas and references in one set, statements only.
+    keyed by id: lemmas and axioms in one set, statements only.
 
-    Deliberately not the whole DAG or the whole reference collection: the
+    Deliberately not the whole DAG or every axiom: the
     verifier agents are asked to reject the use of results not in the
     provided set, which only bites if the set is the prover's declared
     citations — a proof leaning on a result it never declared then reads as
@@ -198,11 +187,11 @@ def verifier_context(
     for lid in cited_lemmas:
         if lid in dag.lemmas:
             statements[lid] = {"statement": str(dag.lemmas[lid].get("statement", ""))}
-    ref_by_id = {str(r.get("id") or ""): r for r in references}
-    for rid in cited_references:
-        ref = ref_by_id.get(rid)
-        if ref is not None:
-            statements[rid] = {"statement": str(ref.get("formal statement", ""))}
+    axiom_by_id = {str(a.get("id") or ""): a for a in axioms}
+    for aid in cited_axioms:
+        axiom = axiom_by_id.get(aid)
+        if axiom is not None:
+            statements[aid] = {"statement": str(axiom.get("statement", ""))}
     return {"cited_results": statements}
 
 
@@ -252,7 +241,7 @@ def _fit_prompt(
     the prompt leaves only the reserve, and returns "too_large", unsent,
     if it leaves less than COMPACT_MIN_ROOM. In that case the parts of the
     prompt are logged by size (`parts` names the call site's fixed pieces
-    — the conjecture, the references block, the lemma or proof being
+    — the conjecture, the axioms block, the lemma or proof being
     worked on), since then something other than the window is too large.
     """
     # The window and the chars/token estimate of the model role is routed
@@ -423,77 +412,48 @@ def select_lemma(ctx, usable: List[Dict[str, Any]], verbose: bool) -> Dict[str, 
     return chosen
 
 
-def _build_reference_blocks(
+def _build_axiom_blocks(
     ctx,
     verbose: bool,
 ) -> Tuple[List[Dict[str, Any]], str, str, str]:
-    """The reference context the prompts carry, built once per run.
+    """The axioms as the prompts carry them, built once per run:
+    (axioms, the prover's block, the planner's, the reviser's).
 
-    The prover gets the full collection unconditionally — it is the tool
-    that cites — so it is rendered once here and reused on every attempt.
+    Every one of them sees every axiom in full, on every call: the list is
+    short by construction (proofs axioms caps it, axioms.BUDGET_TOKENS),
+    and an axiom must be pushed, not left to be searched for — a model
+    trained before a result was proved would never think to look it up.
     The serial run and the parallel threads share these strings; they are
     read-only once built.
     """
-    references = ctx.dag.references
-    prover_refs = [
-        {
-            "id": r["id"],
-            "slogan": r.get("slogan", ""),
-            "formal statement": r.get("formal statement", ""),
-        }
-        for r in references
-    ]
-    reference_block = (
-        "\n\nKnown references (theorem-level results from the parsed "
-        "collection; you may cite any of them in cited_references by id "
-        "without proving them yourself):\n"
-        + json.dumps(prover_refs, indent=2)
-        if prover_refs
-        else ""
+    axioms = ctx.dag.axioms
+    if not axioms:
+        return axioms, "", "", ""
+    listed = json.dumps(
+        [{"id": a["id"], "slogan": a.get("slogan", ""),
+          "statement": a.get("statement", "")} for a in axioms],
+        indent=2, ensure_ascii=False)
+    axiom_block = (
+        "\n\nAxioms (established results you may cite in cited_axioms by "
+        "id without proving them):\n" + listed
     )
-    # The planner and the reviser share one short view of the collection:
-    # below PLANNER_REFERENCE_LIMIT they get an id + slogan per result, at or
-    # above it none. See the limit's comment for why a blunt rule beats a
-    # graded one here.
-    short_refs = [
-        {
-            "id": r["id"],
-            "slogan": r.get("slogan", ""),
-        }
-        for r in references
-    ]
-    if references:
-        if len(references) < PLANNER_REFERENCE_LIMIT:
-            planner_ref_block = (
-                "\n\nKnown references (named theorem-level results the prover "
-                "may cite by id; the prover sees their full statements):\n"
-                + json.dumps(short_refs, indent=2)
-            )
-            reviser_ref_block = (
-                "\n\nKnown references (named theorem-level results from the "
-                "parsed collection; treat them as established):\n"
-                + json.dumps(short_refs, indent=2)
-            )
-        else:
-            planner_ref_block = ""
-            reviser_ref_block = ""
-            ctx.ui.log(
-                f"{len(references)} references parsed; that is at or "
-                f"above the planner limit ({PLANNER_REFERENCE_LIMIT}), so the "
-                f"planner and the reviser get none. The prover sees them all."
-            )
-    else:
-        planner_ref_block = ""
-        reviser_ref_block = ""
-    return references, reference_block, planner_ref_block, reviser_ref_block
+    planner_axiom_block = (
+        "\n\nAxioms (established results the prover may cite by id "
+        "without proving them):\n" + listed
+    )
+    reviser_axiom_block = (
+        "\n\nAxioms (established results the prover may cite by id; treat "
+        "them as proved):\n" + listed
+    )
+    return axioms, axiom_block, planner_axiom_block, reviser_axiom_block
 
 
 def _build_comments_block(ctx) -> str:
     """comments.md, if the operator left one: free-form notes on possible
     approaches to a proof or counterexample, handed to the planner verbatim
     on every iteration. The planner is the only agent that reads it, and an
-    absent file degrades to the pre-comments prompt, the way the reference
-    blocks do."""
+    absent file degrades to the pre-comments prompt, the way no axioms
+    leaves out the axiom blocks."""
     comments = load_file(ctx.paths.comments_file)
     return (
         "\n\nHuman comments (the operator's notes on possible approaches to a "

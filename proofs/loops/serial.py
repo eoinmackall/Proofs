@@ -23,7 +23,7 @@ from .manual import _operator_citation_check, _verify_operator_proof, choose
 from .json_repair import parse_json_or_none
 from .mode import check_mode_toggle
 from .prompts import (
-    _build_comments_block, _build_reference_blocks, _fit_prompt, agent_tools,
+    _build_comments_block, _build_axiom_blocks, _fit_prompt, agent_tools,
     log_candidates, planner_candidates, planner_dag_view, rejected_block,
     replan_note, select_lemma,
 )
@@ -111,10 +111,10 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
         ctx.ui.log(f"Missing or empty prompt files: {', '.join(empty)}. Aborting.", verbose)
         return ctx.dag
 
-    references, reference_block, planner_ref_block, reviser_ref_block = (
-        _build_reference_blocks(ctx, verbose)
+    axioms, axiom_block, planner_axiom_block, reviser_axiom_block = (
+        _build_axiom_blocks(ctx, verbose)
     )
-    ref_ids = {str(r["id"]) for r in references}
+    axiom_ids = {str(a["id"]) for a in axioms}
     comments_block = _build_comments_block(ctx)
 
     # Checkpoint restore: the DAG is the files as they stood at startup plus
@@ -208,19 +208,20 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
 
         # Citations that no longer resolve dangle every proof that used
         # them, and the verifier would reject those for good reason: a lemma
-        # id no stream holds (pruned, or not pulled), or a reference id
-        # references.md no longer has (a re-parse dropped it). Counted, not
+        # id no stream holds (pruned, or not pulled), or an axiom id
+        # axioms.toml no longer has (retired by proofs axioms update).
+        # Counted, not
         # listed (there may be thousands), and told again only when the
         # count grows.
         dangling = {
             key for key, node in dag.lemmas.items()
             if any(d not in dag.lemmas for d in node.get("cited_lemmas", []))
-            or any(d not in ref_ids for d in node.get("cited_references", []))
+            or any(d not in axiom_ids for d in node.get("cited_axioms", []))
         }
         if len(dangling) > len(warned_dangling):
             warned_dangling = dangling
             ctx.ui.log(
-                f"{len(dangling):,} lemma(s) cite a lemma or reference that "
+                f"{len(dangling):,} lemma(s) cite a lemma or axiom that "
                 f"is not there; verification of one will see a citation "
                 f"with no statement behind it."
             )
@@ -294,7 +295,7 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
                     return (
                         f"Conjecture:\n{conjecture}\n\n"
                         f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
-                        f"{planner_ref_block}{comments_block}\n\n"
+                        f"{planner_axiom_block}{comments_block}\n\n"
                         f"{rejected_block(ctx, rejected_lemmas)}"
                         + (f"\n\n{operator_note}" if operator_note else ""),
                         agent_tools(ctx, "planner", dag, suspended),
@@ -304,7 +305,7 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
                     "planner", planner_sys, build_planner, verbose,
                     parts={
                         "the conjecture": conjecture,
-                        "the references block": planner_ref_block,
+                        "the axioms block": planner_axiom_block,
                         "the comments": comments_block,
                         "the rejected lemmas": rejected_block(ctx, rejected_lemmas),
                     },
@@ -377,7 +378,7 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
             # --mode auto honest as a control.
             next_lemma: Optional[Dict[str, Any]] = None
             if ctx.run.mode == "manual":
-                check = _operator_citation_check(dag, ref_ids, suspended)
+                check = _operator_citation_check(dag, axiom_ids, suspended)
                 choice = choose(
                     ctx,
                     shortlist, lambda: new_lemma_id(ctx), ctx.run.hotkey, summary,
@@ -390,7 +391,7 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
                 while choice.action == "own_proof":
                     verified = _verify_operator_proof(
                         ctx,
-                        choice, dag, references, ref_ids, suspended,
+                        choice, dag, axioms, axiom_ids, suspended,
                         conjecture, verifier_sys, verbose,
                     )
                     if verified is not None:
@@ -490,11 +491,11 @@ def run_loop(ctx, verbose: bool = True) -> Dict[str, Any]:
                 conjecture=conjecture,
                 prover_sys=prover_sys,
                 reviser_sys=reviser_sys,
-                reference_block=reference_block,
-                reviser_ref_block=reviser_ref_block,
-                references=references,
+                axiom_block=axiom_block,
+                reviser_axiom_block=reviser_axiom_block,
+                axioms=axioms,
                 verifier_sys=verifier_sys,
-                ref_ids=ref_ids,
+                axiom_ids=axiom_ids,
                 initial=in_flight if resuming else None,
                 fresh_target=None if resuming else next_lemma,
                 on_round=lambda state: _serial_on_round(

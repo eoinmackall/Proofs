@@ -66,7 +66,7 @@ draws one again. An in-flight record is one loop's lemma:
                                       step the loop resumes at
     proof                             the prover's parsed output for this
                                       round (proof, cited_lemmas,
-                                      cited_references, code_runs: script
+                                      cited_axioms, code_runs: script
                                       ids), written
                                       as soon as the prover returns
     prover_model                      the model that wrote proof, which the

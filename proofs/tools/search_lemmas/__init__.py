@@ -59,7 +59,7 @@ def lemma_search(
             "id": lid,
             "statement": str(node.get("statement", "")),
             "cited_lemmas": list(node.get("cited_lemmas", [])),
-            "cited_references": list(node.get("cited_references", [])),
+            "cited_axioms": list(node.get("cited_axioms", [])),
         }
 
     def handler(args: Dict[str, Any], budget: Optional[int] = None) -> str:

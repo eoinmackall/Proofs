@@ -25,7 +25,7 @@ no two runs — ever write the same file.
 
 Validity is not stored, it is checked: a certificate is valid only while its
 hash matches the lemma's current Merkle hash (merkle.py), recomputed from
-the DAG and references.md as they stand. The hash covers what the verifiers
+the DAG and axioms.toml as they stand. The hash covers what the verifiers
 were shown — the lemma's statement and proof and the statements of
 everything it cites — so a change to any of those breaks the match, and the
 certificate is known not to cover the proof any more. A certificate that

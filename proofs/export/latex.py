@@ -17,9 +17,8 @@ in a heading is escaped, since an id is an identifier, not math. A lemma's
 citations are listed under it: a cited lemma that is in the document is
 cross-referenced to its section, one the document does not hold (another
 user's lemma in a single-user export, or a dangling citation) is shown by
-its id, and the references the document's lemmas cite are collected in a
-References section at the end, each with its slogan, formal statement and
-source.
+its id, and the axioms the document's lemmas cite are collected in an
+Axioms section at the end, each with its slogan, statement and source.
 
 The output file is written into the directory the caller names with
 -o/--out, created if it is not there yet — the document is the user's
@@ -34,7 +33,7 @@ file: the document is a function of the files, so nothing in an older one
 is worth preserving.
 
 This module renders from the data its caller hands it — an ordered list of
-lemma ids, their nodes with their proofs, the reference collection — and
+lemma ids, their nodes with their proofs, the axioms — and
 writes one file; export/command.py's export_entry loads the DAG.
 """
 
@@ -77,9 +76,9 @@ _TEX_SPECIALS = str.maketrans(
 
 
 def tex_escape(text: Any) -> str:
-    """An identifier (a user_id, a lemma_id, a reference id) made safe for
+    """An identifier (a user_id, a lemma_id, an axiom id) made safe for
     LaTeX text mode: the ten special characters spelled out. Math-bearing
-    content (statements, proofs, formal statements) never goes through
+    content (statements, proofs, axiom statements) never goes through
     this — see the module docstring."""
     return str(text).translate(_TEX_SPECIALS)
 
@@ -105,15 +104,15 @@ def name_for(
 
 
 def _citations(node: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
-    """A node's citations: the cited lemma ids and the cited reference ids,
+    """A node's citations: the cited lemma ids and the cited axiom ids,
     duplicates collapsed, the record's order kept."""
     lemma_ids: List[str] = []
-    refs: List[str] = []
-    for field, out in (("cited_lemmas", lemma_ids), ("cited_references", refs)):
+    axiom_ids: List[str] = []
+    for field, out in (("cited_lemmas", lemma_ids), ("cited_axioms", axiom_ids)):
         for entry in node.get(field, []):
             if isinstance(entry, str) and entry.strip() and entry not in out:
                 out.append(entry)
-    return lemma_ids, refs
+    return lemma_ids, axiom_ids
 
 
 def render(
@@ -122,7 +121,7 @@ def render(
     scope: str,
     order: Sequence[str],
     lemmas: Mapping[Any, Mapping[str, Any]],
-    references: Optional[Sequence[Mapping[str, Any]]] = None,
+    axioms: Optional[Sequence[Mapping[str, Any]]] = None,
     conjecture: str = "",
     date: Optional[str] = None,
     computations: Optional[Mapping[str, Mapping[str, Any]]] = None,
@@ -143,7 +142,7 @@ def render(
     and "Lemma 2" when they are its dependencies. lemmas maps each lemma
     id in order to its node, proof included; a citation of a lemma outside
     the document (another user's, in a single-user export) is shown by its
-    id. references is the reference collection (references.md's objects).
+    id. axioms is the conjecture's axioms (axioms.toml's, as loaded).
     An id in order that lemmas does not hold is skipped rather than
     rendered empty. suspended maps each suspended lemma in order (only
     exported with --suspended) to why it is suspended: its heading is
@@ -181,7 +180,7 @@ def render(
             body.append(proof)
             body.append("\\end{proof}")
             body.append("")
-        cited_ids, cited_refs = _citations(node)
+        cited_ids, cited_axiom_ids = _citations(node)
         cites: List[str] = []
         for cited in cited_ids:
             if cited in position:
@@ -189,7 +188,7 @@ def render(
             else:
                 cites.append(f"\\texttt{{{tex_escape(cited)}}}")
         cites.extend(
-            f"reference \\texttt{{{tex_escape(rid)}}}" for rid in cited_refs
+            f"axiom \\texttt{{{tex_escape(aid)}}}" for aid in cited_axiom_ids
         )
         if cites:
             body.append("\\textit{Cites:} " + ", ".join(cites) + ".")
@@ -207,24 +206,24 @@ def render(
             )
         body.append("")
 
-    # The References section: the references the document's lemmas cite,
-    # in first-citation order, each with its slogan, formal statement and
-    # source. An id references.md does not hold is listed anyway, marked
-    # as such: the document should not pretend a citation resolves.
-    refs_by_id: Dict[str, Mapping[str, Any]] = {}
-    for ref in references or []:
-        if isinstance(ref, Mapping):
-            rid = str(ref.get("id") or "").strip()
-            if rid:
-                refs_by_id[rid] = ref
-    cited_ref_ids: List[str] = []
+    # The Axioms section: the axioms the document's lemmas cite, in
+    # first-citation order, each with its slogan, statement and source. An
+    # id axioms.toml does not hold is listed anyway, marked as such: the
+    # document should not pretend a citation resolves.
+    axioms_by_id: Dict[str, Mapping[str, Any]] = {}
+    for axiom in axioms or []:
+        if isinstance(axiom, Mapping):
+            aid = str(axiom.get("id") or "").strip()
+            if aid:
+                axioms_by_id[aid] = axiom
+    cited_axioms: List[str] = []
     for lid in order:
         node = lemmas.get(lid)
         if not isinstance(node, Mapping):
             continue
-        for rid in _citations(node)[1]:
-            if rid not in cited_ref_ids:
-                cited_ref_ids.append(rid)
+        for aid in _citations(node)[1]:
+            if aid not in cited_axioms:
+                cited_axioms.append(aid)
 
     doc: List[str] = [
         "\\documentclass[11pt]{article}",
@@ -260,23 +259,23 @@ def render(
     if body:
         doc.append("")
         doc.extend(body)
-    if cited_ref_ids:
+    if cited_axioms:
         doc.append("")
-        doc.append("\\section*{References}")
+        doc.append("\\section*{Axioms}")
         doc.append("\\begin{description}")
-        for rid in cited_ref_ids:
-            doc.append(f"\\item[\\texttt{{{tex_escape(rid)}}}]")
-            ref = refs_by_id.get(rid)
-            if ref is None:
-                doc.append("(not in references.md)")
+        for aid in cited_axioms:
+            doc.append(f"\\item[\\texttt{{{tex_escape(aid)}}}]")
+            axiom = axioms_by_id.get(aid)
+            if axiom is None:
+                doc.append("(not in axioms.toml)")
                 continue
-            slogan = str(ref.get("slogan") or "").strip()
-            formal = str(ref.get("formal statement") or "").strip()
-            source = str(ref.get("reference") or "").strip()
+            slogan = str(axiom.get("slogan") or "").strip()
+            statement = str(axiom.get("statement") or "").strip()
+            source = str(axiom.get("source") or "").strip()
             if slogan:
                 doc.append(f"\\textit{{{slogan}}}")
-            if formal:
-                doc.append(formal)
+            if statement:
+                doc.append(statement)
             if source:
                 doc.append(f"\\textit{{(source: {tex_escape(source)})}}")
         doc.append("\\end{description}")

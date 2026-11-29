@@ -104,7 +104,6 @@ def export_entry(
         parser.error(str(e))
     ctx.paths.conjecture_root = str(paths.root)
     ctx.paths.dags_dir = str(paths.dags_dir)
-    ctx.paths.references_file = str(paths.references)
     ctx.ui.log(workspace.describe(paths))
     dag = ctx.dag
     lemmas = dag.lemmas
@@ -173,7 +172,7 @@ def export_entry(
         scope=scope,
         order=order,
         lemmas={lid: {**lemmas[lid], "proof": proofs[lid]} for lid in order},
-        references=dag.references,
+        axioms=dag.axioms,
         computations=code_shown,
         suspended=suspended,
     )

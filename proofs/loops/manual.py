@@ -30,24 +30,24 @@ from .verifiers import _run_verifier, with_verifier_failover
 
 def _operator_citation_check(
     dag: Any,
-    ref_ids: Set[str],
+    axiom_ids: Set[str],
     suspended: Set[str],
 ) -> Callable[[List[Any], List[Any]], Optional[str]]:
     """The menu's check_citations (see menu): the operator's
     citations, run through the prover's check, and the reason they cannot
-    be used — an unknown or suspended lemma, a reference the collection
+    be used — an unknown or suspended lemma, an axiom axioms.toml
     does not hold — or None when every one resolves."""
 
-    def check(raw_lemmas: List[Any], raw_refs: List[Any]) -> Optional[str]:
+    def check(raw_lemmas: List[Any], raw_axioms: List[Any]) -> Optional[str]:
         _l, _r, unmatched = check_citations(
-            raw_lemmas, raw_refs, dag, ref_ids, suspended
+            raw_lemmas, raw_axioms, dag, axiom_ids, suspended
         )
         if not unmatched:
             return None
         why = {
             "lemma": "no such lemma in the DAG",
             "suspended": "suspended — refuted, uncertified, or standing on one that is",
-            "reference": "no such lemma or reference",
+            "axiom": "no such lemma or axiom",
             "other": "not a citation",
         }
         return "cannot cite " + "; ".join(
@@ -61,8 +61,8 @@ def _verify_operator_proof(
     ctx,
     choice: Choice,
     dag: Any,
-    references: List[Dict[str, Any]],
-    ref_ids: Set[str],
+    axioms: List[Dict[str, Any]],
+    axiom_ids: Set[str],
     suspended: Set[str],
     conjecture: str,
     verifier_sys: Dict[str, str],
@@ -87,8 +87,8 @@ def _verify_operator_proof(
     if not lemma_id or not statement or not proof:
         ctx.ui.log("  That lemma has no usable id, statement or proof.", verbose)
         return None
-    cited_lemmas, cited_refs, unmatched = check_citations(
-        choice.cited_lemmas, choice.cited_references, dag, ref_ids, suspended
+    cited_lemmas, cited_axiom_ids, unmatched = check_citations(
+        choice.cited_lemmas, choice.cited_axioms, dag, axiom_ids, suspended
     )
     if unmatched:
         ctx.ui.log(
@@ -103,9 +103,9 @@ def _verify_operator_proof(
         f"Verifying your proof of {lemma_id} ({len(proof)} chars"
         + (
             ", cites: " + ", ".join(
-                str(d) for d in [*cited_lemmas, *cited_refs]
+                str(d) for d in [*cited_lemmas, *cited_axiom_ids]
             )
-            if cited_lemmas or cited_refs else ", no citations"
+            if cited_lemmas or cited_axiom_ids else ", no citations"
         )
         + ").",
         verbose,
@@ -113,9 +113,9 @@ def _verify_operator_proof(
     verifier_user = (
         f"Conjecture:\n{conjecture}\n\n"
         f"Cited results (statements of exactly the lemmas and "
-        f"references the proof declares it used; nothing else is "
+        f"axioms the proof declares it used; nothing else is "
         f"available to it):\n"
-        f"{json.dumps(verifier_context(dag, cited_lemmas, cited_refs, references), indent=2)}\n\n"
+        f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
         f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
         f"Proposed proof:\n{proof}"
     )
@@ -168,7 +168,7 @@ def _verify_operator_proof(
         "statement": statement,
         "proof": proof,
         "cited_lemmas": list(cited_lemmas),
-        "cited_references": list(cited_refs),
+        "cited_axioms": list(cited_axiom_ids),
         "_verifier_model": verifier_model,
     }
     return lemma_id, node, _verified_hash(dag, node)
@@ -189,7 +189,7 @@ class Choice:
 
     action is one of:
         "own_proof" - the operator proves `lemma` themselves: `proof` is
-                      their proof and `cited_lemmas` / `cited_references`
+                      their proof and `cited_lemmas` / `cited_axioms`
                       its citations, in the prover's raw shapes, already
                       checked by the menu's check_citations when it was
                       given one. The caller puts the proof through the
@@ -208,7 +208,7 @@ class Choice:
     notes: List[str] = field(default_factory=list)
     proof: Optional[str] = None
     cited_lemmas: List[Any] = field(default_factory=list)
-    cited_references: List[Any] = field(default_factory=list)
+    cited_axioms: List[Any] = field(default_factory=list)
 
 
 _MENU = (
@@ -227,9 +227,9 @@ _MENU = (
 _PICK_RE = re.compile(r"(p?)(\d+)(p?)$")
 
 
-# check_citations: given the raw cited_lemmas and cited_references, the
-# reason they cannot be used (an unknown or suspended lemma, a reference the
-# collection does not hold), or None when every citation resolves.
+# check_citations: given the raw cited_lemmas and cited_axioms, the
+# reason they cannot be used (an unknown or suspended lemma, an axiom
+# axioms.toml does not hold), or None when every citation resolves.
 CitationCheck = Callable[[List[Any], List[Any]], Optional[str]]
 
 
@@ -336,7 +336,7 @@ def _own_proof(
 
     The proof is read with read_block (paste it, or type it; Enter
     submits). A pasted JSON object with a "proof" field — the prover's own
-    output shape — is taken whole, its cited_lemmas and cited_references
+    output shape — is taken whole, its cited_lemmas and cited_axioms
     with it. Otherwise the citations are asked for on one line (see
     parse_citations). Citations that do not parse, or that check_citations
     finds do not resolve, are reported and asked for again; the proof is
@@ -369,7 +369,7 @@ def _own_proof(
             cited = None  # ask for them on the line instead
     while cited is None:
         line = ask(
-            "  cites (lemma and reference ids, comma-separated; or the "
+            "  cites (lemma and axiom ids, comma-separated; or the "
             "prover's JSON; empty for none): "
         )
         if line is None or line == "q":
@@ -387,22 +387,22 @@ def _own_proof(
         cited = attempt
     return Choice(
         "own_proof", lemma=lemma, proof=proof.strip(),
-        cited_lemmas=cited[0], cited_references=cited[1],
+        cited_lemmas=cited[0], cited_axioms=cited[1],
     )
 
 
-# An id as the files spell one: a user_id, a lemma_id or a reference id.
+# An id as the files spell one: a user_id, a lemma_id or an axiom id.
 _ID_RE = re.compile(r"[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*$")
 
 
 def parse_citations(text: str) -> Tuple[List[Any], List[Any]]:
-    """The operator's citations line as (cited_lemmas, cited_references),
+    """The operator's citations line as (cited_lemmas, cited_axioms),
     in the prover's raw shapes.
 
     Either the prover's JSON — an object with "cited_lemmas" and
-    "cited_references" lists of ids, or a bare list of ids — or the short
+    "cited_axioms" lists of ids, or a bare list of ids — or the short
     form: ids separated by commas or spaces, a lemma's id (it has slashes,
-    user/run/n) and a reference's alike. An empty line is no citations.
+    user/run/n) and an axiom's alike. An empty line is no citations.
     Anything else raises ValueError saying what is wrong; nothing is
     guessed. Whether the ids name results that exist, and which kind, is
     check_citations' to say (see menu()).
@@ -428,20 +428,20 @@ def parse_citations(text: str) -> Tuple[List[Any], List[Any]]:
 
 def _citations_from_json(raw: Any) -> Tuple[List[Any], List[Any]]:
     """Citations in the prover's JSON shapes, checked for shape only: an
-    object with list-valued "cited_lemmas" / "cited_references" (either may
+    object with list-valued "cited_lemmas" / "cited_axioms" (either may
     be missing), or a list of ids."""
     if isinstance(raw, dict):
-        unknown = set(raw) - {"cited_lemmas", "cited_references", "proof"}
+        unknown = set(raw) - {"cited_lemmas", "cited_axioms", "proof"}
         if unknown:
             raise ValueError(
                 f"unexpected key(s) {', '.join(sorted(unknown))}; the "
-                f"citations are cited_lemmas and cited_references"
+                f"citations are cited_lemmas and cited_axioms"
             )
         lemmas = raw.get("cited_lemmas", [])
-        refs = raw.get("cited_references", [])
-        if not isinstance(lemmas, list) or not isinstance(refs, list):
-            raise ValueError("cited_lemmas and cited_references must be lists")
-        entries = [*lemmas, *refs]
+        axioms = raw.get("cited_axioms", [])
+        if not isinstance(lemmas, list) or not isinstance(axioms, list):
+            raise ValueError("cited_lemmas and cited_axioms must be lists")
+        entries = [*lemmas, *axioms]
     elif isinstance(raw, list):
         entries = raw
     else:
