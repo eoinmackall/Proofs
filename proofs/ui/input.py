@@ -120,7 +120,10 @@ class HotKey:
             ready, _, _ = select.select([sys.stdin], [], [], timeout)
             if not ready:
                 return ""
-            return os.read(sys.stdin.fileno(), 1).decode(errors="ignore")
+            data = os.read(sys.stdin.fileno(), 1)
+            if not data:    # end of input (the terminal hung up): ready
+                raise EOFError  # at once, for ever, with nothing to read
+            return data.decode(errors="ignore")
         if _HAVE_MSVCRT:  # pragma: no cover - Windows
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -138,8 +141,8 @@ class HotKey:
             self._idle.clear()
             try:
                 ch = self._read_key(0.2)
-            except (OSError, ValueError):
-                # stdin closed under us; nothing useful left to watch.
+            except (OSError, ValueError, EOFError):
+                # stdin closed or hung up under us; nothing left to watch.
                 break
             if ch and ch.lower() in self.keys and not self._pressed.is_set():
                 self._pressed.set()
@@ -294,7 +297,14 @@ def read_block(prompt: str) -> Optional[str]:
         sys.stdout.write(_PASTE_ON)
         sys.stdout.flush()
         while True:
-            chunk = decoder.decode(os.read(fd, 4096))
+            data = os.read(fd, 4096)
+            if not data:
+                # End of input: the terminal hung up (an SSH session that
+                # dropped). Read again, it would answer nothing at once,
+                # for ever; this is a Ctrl-D.
+                sys.stdout.write("\n")
+                return None
+            chunk = decoder.decode(data)
             text = pending + chunk
             pending = ""
             i = 0

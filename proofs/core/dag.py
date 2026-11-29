@@ -84,6 +84,13 @@ REPROOF = "reproof"
 # What a lemma version keeps in memory besides its statement and citations.
 _KEPT = ("statement", "cited_lemmas", "cited_axioms", "code", "proved_at")
 
+# Dag.proofs, when a proof is no longer where the DAG read it.
+_CHANGED = (
+    "the proof of {} is not in this file as it was when this command "
+    "started: the file has changed since (a proofs prune, or a git pull). "
+    "Nothing was checked against it; run the command again"
+)
+
 
 def load_file(filepath: Any) -> str:
     """Read prompt or markdown file contents. Accepts str or Path."""
@@ -473,20 +480,36 @@ class Dag:
 
     def proofs(self, lemma_ids: Iterable[str]) -> Dict[str, str]:
         """The proofs of the lemmas' current versions, read back from their
-        stream files, each file read once."""
+        stream files, each file read once.
+
+        Each proof is checked against the hash the DAG holds for it: the
+        files may have changed since the DAG was read (a proofs prune, a git
+        pull), and a proof that is not the one hashed must never be shown
+        to a verifier, whose verdict is recorded against that hash. A record
+        moved within its file (a prune compacted the file) is found by its
+        id and proof hash; one no longer in the file at all stops the
+        command (StreamError)."""
+        lemma_ids = list(lemma_ids)
         by_file: Dict[str, List[str]] = {}
         for lid in lemma_ids:
             by_file.setdefault(self.lemmas[lid]["file"], []).append(lid)
         out: Dict[str, str] = {}
         for rel, lids in by_file.items():
-            _header, recs = streams.read_file(self.root / rel)
-            wanted = {(lid, self.lemmas[lid]["line"]) for lid in lids}
-            for n, rec in recs:
+            path = self.root / rel
+            if not path.is_file():
+                raise streams.StreamError(path, 0, _CHANGED.format(lids[0]))
+            _header, recs = streams.read_file(path)
+            want = {lid: self.lemmas[lid]["proof_hash"] for lid in lids}
+            for _n, rec in recs:
                 lid = str(rec.get("id") or "")
-                if (lid, n) in wanted:
-                    out[lid] = str(rec.get("proof") or "")
-        for lid in lemma_ids:
-            out.setdefault(lid, "")
+                if lid in want and lid not in out:
+                    text = str(rec.get("proof") or "")
+                    if merkle.normalized_hash(text) == want[lid]:
+                        out[lid] = text
+            for lid in lids:
+                if lid not in out:
+                    raise streams.StreamError(
+                        path, self.lemmas[lid]["line"], _CHANGED.format(lid))
         return out
 
     def proof(self, lemma_id: str) -> str:
@@ -948,24 +971,10 @@ def describe_suspension(dag: "Dag", name: str) -> str:
             f"the prover: " + "; ".join(parts) + ".")
 
 
-def _warn_suspended(
-    ctx,
-    susp: "suspension.Suspension",
-    verbose: bool,
-    shown: Optional[Dict[str, Any]] = None,
-) -> None:
+def _warn_suspended(ctx, verbose: bool) -> None:
     """The run's warning for the suspended lemmas (see suspension.py): one
-    line of counts by kind (describe_suspension), never a line per lemma.
-    With shown (a dict the caller keeps for the run), told again only when
-    the counts change."""
-    if shown is not None and shown.get("susp") is susp:
-        return
+    line of counts by kind (describe_suspension), never a line per lemma."""
     line = describe_suspension(ctx.dag, Path(ctx.paths.conjecture_root).name)
-    if shown is not None:
-        shown["susp"] = susp
-        if shown.get("line") == line:
-            return
-        shown["line"] = line
     if line:
         ctx.ui.log(line, verbose)
 
@@ -1003,7 +1012,7 @@ def _committed_in_run(dag: "Dag", in_flight: Optional[Dict[str, Any]]) -> Option
     return lid if lid in dag.lemmas else None
 
 
-def _committed_uncertified(ctx, dag: "Dag", susp: "suspension.Suspension",
+def _committed_uncertified(dag: "Dag", susp: "suspension.Suspension",
                            in_flight: Dict[str, Any]) -> Optional[str]:
     """The id of the lemma a checkpoint's in-flight lemma was committed as,
     when it was committed but never certified (the run stopped between the

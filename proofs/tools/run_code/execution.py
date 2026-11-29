@@ -55,7 +55,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
 from . import codetools, limits as limits_mod, sandbox
 
@@ -347,7 +347,6 @@ class Runner:
         scratch_dir: Path,
         user_id: str,
         backend: Optional["sandbox.Backend"],
-        log: Callable[[str], None] = lambda _m: None,
         slots: Optional[int] = None,
     ):
         # Keyed by language, the name an agent passes to run_code.
@@ -357,7 +356,6 @@ class Runner:
         self.scratch_dir = scratch_dir
         self.user_id = user_id
         self.backend = backend        # None: unsandboxed (--unsandboxed-code)
-        self.log = log
         # At most this many scripts at once: the machine-wide slots the
         # process holds (setup_code), so a loop's verifiers running in
         # parallel queue for its one slot rather than overcommit it.

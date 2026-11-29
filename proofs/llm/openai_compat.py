@@ -224,7 +224,7 @@ class OpenAICompatibleBackend(Backend):
         an explicit backend wins over the probe, and a mismatch is flagged in
         describe() rather than silently obeyed.
         """
-        prof = Profile(name=self.model, backend=self.backend)
+        prof = Profile(name=self.model)
 
         try:
             r = requests.get(f"{self.root}/props", timeout=30,
@@ -529,7 +529,6 @@ class OpenAICompatibleBackend(Backend):
             thinking=msg.get("reasoning_content") or msg.get("reasoning") or "",
             truncated=choice.get("finish_reason") == "length",
             usage=body.get("usage") or {},
-            model=str(body.get("model") or ""),
             reasoning_field=({reasoning_key: msg[reasoning_key]}
                              if reasoning_key else {}),
         )

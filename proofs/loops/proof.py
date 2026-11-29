@@ -5,7 +5,6 @@ prover -> verifiers -> reviser.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 from pathlib import Path
@@ -20,7 +19,7 @@ from ..validity.citations import check_citations, scan_citations
 from ..validity.steps import role_of, verifier_steps
 from ..workspace import settings as settings_mod
 from . import citation_checks, strategies
-from .json_repair import parse_json_or_none
+from .json_repair import parse_failure, parse_json_or_none
 from .prompts import (
     _fit_prompt, agent_tools, computations_block, planner_dag_view,
     prover_context, verifier_context,
@@ -335,8 +334,9 @@ def _proof_loop(
         # lists are separate: lemma ids, and axiom ids. We parse that
         # JSON locally
         # rather than via a second model call, so the proof text can never
-        # be abridged or paraphrased; if the model ignored the format, its
-        # content is taken verbatim as the proof.
+        # be abridged or paraphrased; a reply that does not parse is sent
+        # back with what was wrong (the round is spent), never taken as
+        # the proof.
         if restoring:
             ctx.ui.log(
                 f"Resuming {lemma_id} at its {saved['stage']} step, with "
@@ -603,20 +603,43 @@ def _proof_loop(
                 )
             break
 
-        proof = proof_text
         cited_lemmas: List[str] = []
         cited_axiom_ids: List[str] = []
         prover_res = parse_json_or_none(proof_text, expect=("proof",))
-        raw_cited_lemmas: Any = None
-        raw_cited_axioms: Any = None
-        raw_code_runs: Any = None
-        if prover_res is not None:
-            candidate = prover_res.get("proof")
-            if isinstance(candidate, str) and candidate.strip():
-                proof = candidate.strip()
-            raw_cited_lemmas = prover_res.get("cited_lemmas")
-            raw_cited_axioms = prover_res.get("cited_axioms")
-            raw_code_runs = prover_res.get("code_runs")
+        if prover_res is None:
+            # A reply that cannot be read as the prover's JSON object is
+            # never taken as the proof itself: the verifiers would be shown
+            # the JSON, wrapper and all, and the DAG would store it. It is
+            # sent back with what was wrong, and the round is spent, as for
+            # a reply with no proof.
+            why = parse_failure(proof_text, ("proof",))
+            if restoring:
+                _restore_failed(ctx, in_flight_state,
+                                f"its saved reply cannot be read ({why})", verbose)
+                continue
+            ctx.ui.log(f"Prover's reply for {lemma_id} could not be read as "
+                       f"its JSON object ({why}); sent back.", verbose)
+            feedback = [
+                f"Your previous reply could not be read as the JSON object "
+                f"your instructions ask for: {why}. Reply with exactly that "
+                f"object and nothing else (no markdown fences, no text "
+                f"before or after it). Inside its strings, write every "
+                f'double quote as \\" and every backslash as \\\\ '
+                f"(LaTeX \\frac becomes \\\\frac)."
+            ]
+            attempt_notes.append(
+                f"Prover attempt {attempt}: the reply was not readable as "
+                f"the JSON object asked for ({why})."
+            )
+            attempt += 1
+            continue
+        candidate = prover_res.get("proof")
+        # An object without a usable proof is a reply with no proof (below),
+        # never the object's own text taken as one.
+        proof = candidate.strip() if isinstance(candidate, str) else ""
+        raw_cited_lemmas: Any = prover_res.get("cited_lemmas")
+        raw_cited_axioms: Any = prover_res.get("cited_axioms")
+        raw_code_runs: Any = prover_res.get("code_runs")
 
         if not proof and restoring:
             _restore_failed(ctx, in_flight_state, "it holds no proof", verbose)

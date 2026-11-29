@@ -100,8 +100,17 @@ class Found:
     @property
     def prefix(self) -> Path:
         """The directory the tool is installed under: the parent of its
-        bin/ — what a sandbox must expose for the tool to run."""
-        return Path(self.path).parent.parent
+        bin/ — what a sandbox must expose for the tool to run. When that
+        parent is / or $HOME (or above it) — an executable in ~/bin, or a
+        Sage built from source and run as ~/sage/sage — the executable's
+        own directory instead: exposing the parent would expose everything
+        under it to the scripts (sandbox.check_mounts)."""
+        exe_dir = Path(self.path).parent
+        parent = exe_dir.parent
+        home = Path.home().resolve()
+        if parent == Path(parent.anchor) or home == parent or parent in home.parents:
+            return exe_dir
+        return parent
 
     def fingerprint(self) -> Dict[str, str]:
         return {"name": self.spec.name, "version": self.version, "path": self.path}

@@ -434,14 +434,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "migrate",
-        help="Convert a format-1 workspace (one file per user) to streams.",
+        help="Convert a format-2 workspace (references.md) to format 3 (axioms).",
         description=(
-            "Rewrite every conjecture's format-1 files — dags/<user>_dag.json, "
-            "certificates/<user>.jsonl, refutations, runs/ and code/ — as "
-            "streams, one run per user, and mark the workspace format 2. Lemma "
-            "ids become <user>/<run>/<old id>; proofs are not touched; valid "
-            "certificates and counting refutations are re-issued under the new "
-            "hash. Commit first, then review and commit the result."
+            "Rewrite every format-2 conjecture's references.md as axioms.toml "
+            "(the cited references become axioms; the rest move to "
+            "references/migrated_references.md), rename every lemma record's "
+            "cited_references to cited_axioms, and mark the workspace format 3. "
+            "Every lemma hash, certificate and refutation is unchanged. A "
+            "format-1 workspace needs proofs as of commit 3a912fd first. Commit first, then "
+            "review and commit the result."
         ),
     )
     p.add_argument(
@@ -531,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
 # can do anything with them.
 # ----------------------------------------------------------------------------
 def _require_conjecture_dir(
-    dir_arg: str, user_id: str, root: Optional[Path],
+    dir_arg: str, root: Optional[Path],
     parser: argparse.ArgumentParser,
 ) -> Path:
     """DIR must be a conjecture directory; resolve it for its root path.
@@ -542,7 +543,7 @@ def _require_conjecture_dir(
     without one.
     """
     try:
-        return workspace.resolve(dir_arg, user_id, root).root
+        return workspace.resolve(dir_arg, root).root
     except workspace.ConjectureNotFound as e:
         parser.error(str(e))
 
@@ -669,7 +670,7 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
                      "it no LEMMA_ID and no --full")
     if not args.uncertified and not args.lemma_id:
         parser.error("name the LEMMA_ID to verify, or give --uncertified")
-    root = _require_conjecture_dir(args.dir, args.user_id, args.workspace_root, parser)
+    root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     if args.run_code and args.tools is None:
         parser.error("--run-code runs the lemma's scripts, so it needs --tools")
     # --tools: check the tools and re-launch inside the sandbox (tools/run_code/setup.py).
@@ -749,7 +750,7 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
 
 
 def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    root = _require_conjecture_dir(args.path, args.user_id, args.workspace_root, parser)
+    root = _require_conjecture_dir(args.path, args.workspace_root, parser)
     code = code_setup.setup_code(args, parser, args.workspace_root,
                                  conjecture=str(root))
     rc = repair.repair_all_entry(
@@ -776,7 +777,7 @@ def _cmd_prune(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     # Forwarded resolved: prune_entry resolves its dir again, and an
     # absolute path needs no workspace root to do it.
     root = _require_conjecture_dir(
-        args.dir, args.user_id, args.workspace_root, parser
+        args.dir, args.workspace_root, parser
     )
     rc = prune.prune_entry(
         dir=str(root),
@@ -793,7 +794,7 @@ def _cmd_migrate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
 
 def _cmd_limits(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = _require_conjecture_dir(
-        args.dir, args.user_id, args.workspace_root, parser
+        args.dir, args.workspace_root, parser
     )
     try:
         lim = limits_mod.resolve(workspace.find_root(root), root)
@@ -810,7 +811,7 @@ def _cmd_limits(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
 
 def _cmd_axioms(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = _require_conjecture_dir(
-        args.dir, args.user_id, args.workspace_root, parser
+        args.dir, args.workspace_root, parser
     )
     if args.yes and args.action != "update":
         parser.error("--yes is for update")
@@ -825,7 +826,7 @@ def _cmd_library(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
 
 def _cmd_tools(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = _require_conjecture_dir(
-        args.dir, args.user_id, args.workspace_root, parser
+        args.dir, args.workspace_root, parser
     )
     if args.action == "lock":
         try:
@@ -861,7 +862,7 @@ def _cmd_tools(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
 
 
 def _cmd_status(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    root = _require_conjecture_dir(args.dir, args.user_id, args.workspace_root, parser)
+    root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     rc = status.status_entry(
         lemma_id=args.lemma_id,
         root=str(root),
@@ -887,7 +888,7 @@ def _cmd_export(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
             f"--theme {args.theme} is for --format png; the page's Theme "
             f"(--theme proofs) follows the viewer's OS setting to light or "
             f"dark on its own")
-    root = _require_conjecture_dir(args.dir, args.user_id, args.workspace_root, parser)
+    root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     rc = export_command.export_entry(
         lemma_id=args.lemma_id,
         owner=args.user,

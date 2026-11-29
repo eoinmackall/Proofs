@@ -111,7 +111,7 @@ def setup_code(
     verifiers = min(max(1, getattr(args, "parallel_verifiers", 1)), 4)
     try:
         user = config.ensure_user_id()
-        paths = workspace.resolve(conjecture or args.conjecture, user, root)
+        paths = workspace.resolve(conjecture or args.conjecture, root)
         lock = codetools.load_lock(paths.root)
         names = codetools.requested(args.tools, lock, paths.root)
         found = {n: codetools.find(n, lock, paths.root) for n in names}
@@ -125,13 +125,13 @@ def setup_code(
             codetools.ToolError, limits_mod.LimitsError,
             settings_mod.SettingsError) as e:
         parser.error(str(e))
-        return
     errors, warnings = limits_mod.check(lim, overcommit=args.code_overcommit)
     if errors:
         parser.error("\n".join(errors))
     backend: Optional["sandbox.Backend"] = None
     if not args.unsandboxed_code:
         try:
+            sandbox.check_mounts(found.values(), workspace_root)
             outer = sandbox.check().outer
         except sandbox.SandboxError as e:
             parser.error(str(e))

@@ -118,8 +118,9 @@ runs as a fallback. The underlying tension there — on llama.cpp, reasoning
 silently voids the grammar — is handled inside `proofs/llm/openai_compat.py`, which
 disables reasoning for exactly the calls that carry a schema.
 
-The prover is never extracted: a reply that does not parse is taken as the
-proof text, verbatim. Every other agent's (the planner's, the generator's,
+The prover is never extracted: a reply that does not parse as its JSON
+object is sent back to it with what was wrong (the round is spent), never
+taken as the proof. Every other agent's (the planner's, the generator's,
 the verifiers', the reviser's, the librarian's) goes
 to extraction when its reply does not parse. The parse
 (`proofs/loops/json_repair.py`) is forgiving where models commonly slip:
@@ -482,7 +483,7 @@ One command, twelve subcommands:
 | `proofs repair path_to_refutation` | a refutation file | Repairs the lemma the refutation names. |
 | `proofs repair --all DIR` | a conjecture | Repairs every refuted lemma, cited lemmas first, each at most once. |
 | `proofs prune DIR [--with-dependents]` | a conjecture directory | Removes every lemma whose refutation still counts, with its certificates and refutation files (and, with `--with-dependents`, everything citing it); compacts repaired lemmas to their current version and drops certificates that match no current hash; and clears scratch no run needs. See [Pruning](#pruning). |
-| `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts an older workspace to format 3: format 1 (one file per user and kind) to streams, and format 2 (`references.md`) to axioms. See [Migrating an older workspace](#migrating-an-older-workspace). |
+| `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts a format-2 workspace (`references.md`) to format 3 (axioms). A format-1 workspace needs proofs as of commit `3a912fd` first. See [Migrating an older workspace](#migrating-an-older-workspace). |
 | `proofs status DIR LEMMA_ID` | a conjecture, a lemma id | Lists the lemma's citation closure: each lemma's hash, stream file, valid certificates with how many times each was issued, and suspension; then whether the conjecture is settled. |
 | `proofs limits DIR` | a conjecture directory | Prints the [code limits](#limits) in effect on this machine and where each comes from. |
 | `proofs tools lock\|check DIR` | a conjecture directory | `lock`: the maintainer's tool — writes `tools.lock` from the conjecture's `flake.nix`. `check`: whether each declared tool is on PATH at its version, and whether the sandbox starts. See [Code tools](#code-tools-sage-python). |
@@ -1407,7 +1408,7 @@ proofs/
     suspension.py      # which lemmas are not to be built on, computed from the files
     resolution.py      # whether the conjecture is settled, computed from the files
     prune.py, status.py  # proofs prune, proofs status
-    migrate.py         # proofs migrate: format-1 workspaces to streams
+    migrate.py         # proofs migrate: the command (format 2 to 3)
     migrate_axioms.py  # proofs migrate: format 2's references.md to axioms (format 3)
     locking.py         # the run lock
   workspace/
@@ -1553,7 +1554,7 @@ Every command refuses a workspace in an older format and says to run
 on it first (a run live on this machine stops the migration before anything
 is written), commit your work, migrate, then review the result (`git
 status`) and commit it. A stopped run resumes from its checkpoint as
-before. Each step below runs only where it is needed.
+before. The conversion below runs on each conjecture that needs it.
 
 #### Format 2 to 3: references to axioms
 
@@ -1580,31 +1581,13 @@ Format 2 kept the citable results in `references.md`, written by the old
   version, hashes, forks, suspensions); after the rewrite it is read back and checked again before
   `references.md` is deleted.
 
-#### Format 1 to 2: per-user files to streams
+#### Format 1
 
-Format 1 kept one file per user and kind: `dags/<user_id>_dag.json`,
-`certificates/<user_id>.jsonl`, `runs/<user_id>.jsonl` and
-`code/<user_id>/`, with lemmas identified by the pair (user, lemma id).
-
-- Each user becomes one run per conjecture, with a run id derived from the
-  user id, so everyone who migrates the same files gets the same files, and
-  an interrupted migration picks up where it stopped when run again.
-- A lemma's new id ends in its old one: `lemma_56` in Spark's file becomes
-  `Spark/<run_id>/lemma_56`. Statements and proofs are copied untouched, so
-  a proof's "by lemma_56 (Spark)" still reads onto the cited lemma's id;
-  citations are rewritten to the new ids.
-- A certificate that was valid is issued again under the new hash, which
-  covers the same statement, proof and cited statements the verifier
-  accepted. It keeps its verifier, model, date and count, in the verifier's
-  run. A certificate that was not valid is dropped.
-- A refutation that still counted is written again with the new id and
-  hash and the stream file of the version it rejects; one that no longer
-  counted is dropped.
-- `runs/` becomes each user's computation stream, counts kept, and
-  `code/<user_id>/` moves to `code/<user_id>/<run_id>/`.
-- The old files, old checkpoints, locks and temp files are deleted, and
-  the format 2 to 3 step follows. At the end the marker goes to
-  `format = 3`, and the `.gitignore` block is rewritten.
+Format 1 (one file per user and kind: `dags/<user_id>_dag.json`,
+`certificates/<user_id>.jsonl`, `runs/`) is no longer converted by this
+version: every command refuses it, and so does `proofs migrate`. Convert
+the workspace with proofs as of commit `3a912fd` first (`git checkout 3a912fd`; its `proofs migrate` takes format 1
+to 3), then use this version.
 
 ### Conjectures and the shared DAG
 

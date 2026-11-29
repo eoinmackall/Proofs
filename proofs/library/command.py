@@ -34,6 +34,7 @@ command here touches the DAG, and nothing it writes is committed.
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -178,8 +179,10 @@ def _kept_sources(root: Path, disk: Dict[str, Path]) -> Dict[str, Tuple[str, str
     """{name: (text, suffix)} of the sources the current index keeps whose
     file is gone: what build cuts again from the index's copy. Read straight
     from its files table, so an index of another version (which build is
-    there to replace) gives up its sources too; empty when there is none to
-    read."""
+    there to replace) gives up its sources too; empty when there is no
+    index. An index that is there but cannot be read (locked by another
+    process, damaged) raises LibraryError: it may hold the only copy of a
+    source, so build replaces nothing it could not read."""
     path = index_path(root)
     if not path.is_file():
         return {}
@@ -189,8 +192,12 @@ def _kept_sources(root: Path, disk: Dict[str, Path]) -> Dict[str, Tuple[str, str
             rows = conn.execute("SELECT path, text, suffix FROM files").fetchall()
         finally:
             conn.close()
-    except sqlite3.Error:
-        return {}
+    except sqlite3.Error as e:
+        raise LibraryError(
+            f"cannot read the existing index {path} ({e}), which may hold the "
+            f"only copy of sources whose files are gone; nothing was changed. "
+            f"Try again once nothing else has it open — or, to discard it, "
+            f"delete it and build again") from e
     return {n: (text, suffix) for n, text, suffix in rows if n not in disk}
 
 
@@ -201,13 +208,18 @@ def update(ctx: Context, root: Path, system: Optional[str], verbose: bool,
     files, skipped = sources(root)
     disk = {source_name(root, p): p for p in files}
     carried: Dict[str, Tuple[str, str]] = {}
+    target = index_path(root)
+    building = target
     if rebuild:
+        # Built beside the index and swapped in only once complete: the
+        # sources the index keeps with their file gone exist nowhere else,
+        # so an interrupted build must leave the old index whole.
         carried = _kept_sources(root, disk)
-        path = index_path(root)
-        for p in (path, path.with_name(path.name + "-journal")):
+        building = target.with_name(target.name + ".building")
+        for p in (building, building.with_name(building.name + "-journal")):
             if p.exists():
                 p.unlink()
-    conn = open_index(root, create=True)
+    conn = open_index(root, create=True, path=building)
     try:
         have = indexed(conn)
         for p in skipped:
@@ -233,6 +245,16 @@ def update(ctx: Context, root: Path, system: Optional[str], verbose: bool,
                     _index_source(ctx, conn, name, stored_text(conn, name), s.suffix,
                                   system, verbose)
                     done += 1
+        if rebuild:
+            conn.commit()
+            conn.close()
+            os.replace(building, target)
+            # The old index's journal, if a write to it was interrupted,
+            # would be rolled back into the new file on its next open.
+            old_journal = target.with_name(target.name + "-journal")
+            if old_journal.exists():
+                old_journal.unlink()
+            conn = open_index(root, create=True)
         kept = [n for n in indexed(conn) if n not in disk]
         total, missing = count(conn), missing_context(conn)
         n_sources = len(indexed(conn))
@@ -354,7 +376,7 @@ def run(action: str, dir_arg: str, rest: List[str], root: Optional[Path],
 
     try:
         conjecture = workspace.conjecture_dir(dir_arg, root)
-        workspace.resolve(dir_arg, user_id, root)   # refuses an older format
+        workspace.resolve(dir_arg, root)   # refuses an older format
     except workspace.ConjectureNotFound as e:
         ap.error(str(e))
         return 2
@@ -377,7 +399,7 @@ def run(action: str, dir_arg: str, rest: List[str], root: Optional[Path],
             except (settings_mod.SettingsError, llm.RoutingError, llm.ProbeError) as e:
                 ap.error(f"{e} (or pass --no-context to index without a model)")
                 return 2
-            paths = workspace.resolve(dir_arg, user_id, root)
+            paths = workspace.resolve(dir_arg, root)
             system = load_file(paths.prompts["library.md"])
             if not system:
                 ap.error(f"prompt file {paths.prompts['library.md']} is missing or empty")

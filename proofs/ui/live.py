@@ -159,7 +159,7 @@ class _Block:
         now = time.monotonic()
         head = ui.header_fields()
         parts = []
-        for key in ("conjecture", "model", "run", "iteration"):
+        for key in ("conjecture", "model", "run"):
             if head.get(key):
                 parts.append(f"{key} {head[key]}")
         parts.append(f"up {_elapsed(now - ui.started)}")

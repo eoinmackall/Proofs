@@ -22,7 +22,11 @@ Prune is the one writer that rewrites a stream (streams.rewrite), and it
 never touches a stream a live run is appending to: a run whose lock is held
 on this machine (core/checkpoint.py) is skipped, and so is any lemma with a
 record in one of its streams — it is neither removed nor compacted. The next prune, once the run has ended,
-finishes the job. A run on another machine holds no lock here; if it
+finishes the job. Every other run on this machine has its lock held by the
+prune from before it reads the DAG until it is done (_Runs), so none can
+resume part-way through and append to a stream the prune planned from; a
+proofs run started meanwhile starts a fresh run, and --resume of a held
+run is refused as running. A run on another machine holds no lock here; if it
 appends to a stream this prune rewrote, git reports a conflict in that
 file, resolved by hand (keep every record line both sides have).
 
@@ -36,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
@@ -56,6 +61,67 @@ def live_runs(root: Path) -> Set[Tuple[str, str]]:
         if locking.is_held(directory / RUN_LOCK_FILENAME):
             out.add((user_id, run_id))
     return out
+
+
+class _Runs:
+    """Which runs prune must leave alone, fixed for the whole prune.
+
+    Prune takes the run lock of every run on this machine that is not
+    running (hold) before it reads anything, and keeps them until it is
+    done: none of those runs can resume and append while the prune plans
+    and rewrites, so what it read is what it rewrites. The runs whose lock
+    it could not take (or could not try: a file it cannot open, or too
+    many open) are live, and left alone.
+
+    It also notes which runs have streams at all (known), before the DAG
+    is read. A run that appears after that is one whose records the prune
+    never read — a new run, started and perhaps already finished while the
+    prune worked — and is live too, whatever its lock says now: rewritten
+    from a snapshot without its lemmas, its certificates would read as
+    stale and be deleted. A run with no directory under checkpoints/ here
+    (another machine's, pulled) has no lock, and is not live."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.held: Dict[Tuple[str, str], int] = {}
+        self.running: Set[Tuple[str, str]] = set()
+        # Runs whose lock could not even be tried (an OSError: permissions,
+        # or too many files open at once): left alone like a live run.
+        self.untried: List[str] = []
+        self.known: Set[Tuple[str, str]] = {
+            (u, r) for base in (root / DAGS_DIRNAME, certificates.dir_for(root))
+            for u, r, _d in streams.run_dirs(base)
+        }
+        for user_id, run_id, directory in streams.run_dirs(root / CHECKPOINTS_DIRNAME):
+            try:
+                fd = locking.hold(directory / RUN_LOCK_FILENAME)
+            except OSError as e:
+                self.untried.append(f"{user_id}/{run_id} ({e.strerror or e})")
+                fd = None
+            if fd is None:
+                self.running.add((user_id, run_id))
+            else:
+                self.held[(user_id, run_id)] = fd
+
+    def live(self, user_id: str, run_id: str) -> bool:
+        """Whether the run's streams are off limits: running, or never read."""
+        key = (user_id, run_id)
+        return key not in self.known or key in self.running
+
+    def busy(self, user_id: str, run_id: str) -> bool:
+        """Whether the run's local directories (its scratch, its directory
+        under checkpoints/) may be in use: not held here, and running —
+        when the prune started, or now (one started since)."""
+        key = (user_id, run_id)
+        if key in self.held:
+            return False
+        return key in self.running or locking.is_held(
+            self.root / CHECKPOINTS_DIRNAME / user_id / run_id / RUN_LOCK_FILENAME)
+
+    def release(self) -> None:
+        for fd in self.held.values():
+            os.close(fd)
+        self.held.clear()
 
 
 def _pending_check_ids(root: Path) -> Set[str]:
@@ -94,13 +160,13 @@ def _needed_scratch(checkpoint: Path) -> Set[str]:
     return out
 
 
-def _clear_scratch(root: Path, live: Set[Tuple[str, str]]) -> Tuple[int, int]:
+def _clear_scratch(root: Path, runs: _Runs) -> Tuple[int, int]:
     """Remove the scratch a run no longer needs (see the module
     docstring). Returns (code directories removed, run directories
     removed)."""
     removed_dirs = removed_runs = 0
     for user_id, run_id, directory in streams.run_dirs(root / workspace.SCRATCH_DIRNAME):
-        if (user_id, run_id) in live:
+        if runs.busy(user_id, run_id):
             continue
         keep = _needed_scratch(
             root / CHECKPOINTS_DIRNAME / user_id / run_id / CHECKPOINT_FILENAME)
@@ -119,31 +185,48 @@ def _clear_scratch(root: Path, live: Set[Tuple[str, str]]) -> Tuple[int, int]:
     return removed_dirs, removed_runs
 
 
-def _clear_runs(root: Path, live: Set[Tuple[str, str]]) -> int:
+def _clear_runs(root: Path, runs: _Runs) -> int:
     """Remove the run directories under checkpoints/ that hold nothing to
     resume — no checkpoint (a verify or repair, or a settled run) — and no
     live run. Returns how many went."""
     removed = 0
     for user_id, run_id, directory in streams.run_dirs(root / CHECKPOINTS_DIRNAME):
-        if (user_id, run_id) in live or (directory / CHECKPOINT_FILENAME).exists():
+        if (directory / CHECKPOINT_FILENAME).exists() or runs.busy(user_id, run_id):
             continue
         shutil.rmtree(directory, ignore_errors=True)
         removed += 1
     return removed
 
 
-def _rewrite(base: Path, live: Set[Tuple[str, str]], edit) -> int:
+def _rewrite(base: Path, runs: _Runs, edit) -> int:
     """Rewrite every stream under base that is not a live run's through
     edit(path, line, record) (see streams.rewrite). Returns how many records
     went."""
     removed = 0
     for user_id, run_id, directory in streams.run_dirs(base):
-        if (user_id, run_id) in live:
+        if runs.live(user_id, run_id):
             continue
         for path in streams.stream_files(directory):
             removed += streams.rewrite(
                 path, lambda line, rec, path=path: edit(path, line, rec))
     return removed
+
+
+def _dependents_through(dag: Any, start: Set[str], kept: Set[str]) -> Tuple[Set[str], Set[str]]:
+    """(the lemmas standing on start, directly or transitively, through no
+    lemma of kept; the lemmas of kept the walk reached and stopped at)."""
+    cited_by = dag.cited_by_map()
+    found: Set[str] = set()
+    blocked: Set[str] = set()
+    queue = list(start)
+    while queue:
+        for dep in cited_by.get(queue.pop(), ()):
+            if dep in kept:
+                blocked.add(dep)
+            elif dep not in found and dep not in start:
+                found.add(dep)
+                queue.append(dep)
+    return found, blocked
 
 
 def prune_entry(
@@ -158,16 +241,25 @@ def prune_entry(
     (including a no-op), 1 when a file could not be read or rewritten."""
     ctx = Context(user=user_id)
     try:
-        paths = workspace.resolve(dir, user_id)
+        paths = workspace.resolve(dir)
     except workspace.ConjectureNotFound as e:
         parser.error(str(e))
     ctx.paths.conjecture_root = str(paths.root)
-    ctx.paths.dags_dir = str(paths.dags_dir)
     ctx.ui.log(workspace.describe(paths))
     root = Path(paths.root)
+    # Before the DAG is read: the runs held here cannot append while the
+    # prune works from what it read (see _Runs).
+    try:
+        runs = _Runs(root)
+    except OSError as e:
+        ctx.ui.log(f"Could not read the runs under {root}: {e}")
+        return 1
+    if runs.untried:
+        ctx.ui.log(f"Could not take the lock of {len(runs.untried):,} run(s) on this "
+                   f"machine (e.g. {runs.untried[0]}); their streams are left "
+                   f"alone, as a running run's are.")
     try:
         dag = ctx.dag
-        live = live_runs(root)
 
         refuted = {
             lid for lid in dag.lemmas
@@ -177,21 +269,6 @@ def prune_entry(
             )
         }
         protected = _pending_check_ids(root)
-        wanted = set(refuted)
-        if with_dependents:
-            # A lemma citing one an earlier prune removed (an id no stream
-            # holds) depends on a removed lemma all the same.
-            gone = {
-                c for node in dag.lemmas.values()
-                for c in node.get("cited_lemmas", []) if c not in dag.lemmas
-            }
-            wanted |= dependents(dag, refuted | gone)
-        # A lemma whose versions state different things is a person's to
-        # settle: prune leaves it, and its certificates and refutations,
-        # alone.
-        conflicted = set(dag.conflicts)
-        wanted -= conflicted
-        wanted -= {r['lemma_id'] for _, r in dag.refutations if r.get('check_id') in protected}
 
         def certified(lid: str) -> bool:
             h = dag.hashes.get(lid)
@@ -209,10 +286,30 @@ def prune_entry(
                 continue
             lid = str(rec.get("id") or "")
             record_count[lid] = record_count.get(lid, 0) + 1
-            if (u, r) in live:
+            if runs.live(u, r):
                 live_ids.add(lid)
-        in_live = wanted & live_ids
-        remove = wanted - in_live
+        # Lemmas this prune leaves whatever else holds of them: one whose
+        # versions state different things (a person's to settle; its
+        # certificates and refutations are left too), one a citation check
+        # in a checkpoint is still deciding, and one in a live run's stream.
+        conflicted = set(dag.conflicts)
+        pending = {r['lemma_id'] for _, r in dag.refutations if r.get('check_id') in protected}
+        kept = conflicted | pending | live_ids
+        remove = refuted - kept
+        held = refuted & kept
+        if with_dependents:
+            # A lemma citing one an earlier prune removed (an id no stream
+            # holds) depends on a removed lemma all the same. Only what
+            # stands on a lemma that goes is removed: a kept lemma keeps
+            # the lemmas citing it, and the walk does not pass through it.
+            gone = {
+                c for node in dag.lemmas.values()
+                for c in node.get("cited_lemmas", []) if c not in dag.lemmas
+            }
+            deps, blocked = _dependents_through(dag, remove | gone, kept)
+            remove |= deps
+            held |= blocked
+        in_live = held & live_ids
         # What compaction rewrites: every lemma kept with more than its one
         # record, or whose one record is a reproof (its original gone) —
         # but a fork only once the version it keeps is certified.
@@ -250,7 +347,7 @@ def prune_entry(
             out["type"] = LEMMA
             return out
 
-        lemma_records = _rewrite(root / DAGS_DIRNAME, live, edit_lemma)
+        lemma_records = _rewrite(root / DAGS_DIRNAME, runs, edit_lemma)
         # A certificate stays only while its hash is its lemma's current
         # hash: one of a removed lemma, of a lemma no stream holds, or of a
         # proof no longer current goes. Of the duplicates that stay (same
@@ -267,7 +364,7 @@ def prune_entry(
         stale_certs = 0
         for order, (u, r, path, line, rec) in enumerate(
                 streams.records(certificates.dir_for(root))):
-            if (u, r) in live or rec.get('check_id') in protected or rec.get("type") != certificates.TYPE \
+            if runs.live(u, r) or rec.get('check_id') in protected or rec.get("type") != certificates.TYPE \
                     or rec.get("lemma_id") in conflicted:
                 continue
             if not current_cert(rec):
@@ -275,24 +372,39 @@ def prune_entry(
                 continue
             groups.setdefault(certificates.key(rec), []).append(
                 (str(rec.get("date") or ""), order, path.resolve(), line, rec))
-        totals: Dict[Tuple[Path, int], int] = {}
+        # Merging takes two passes, duplicates deleted first and the total
+        # written after: the files are rewritten one at a time, and a prune
+        # stopped between them must not leave the total beside the
+        # duplicates it counts, for the next prune to count them again. Cut
+        # off this way round, a count can only come out low — the lemma is
+        # rechecked more often (citation_checks.selected), never less. The
+        # record keeping the total is found again by its file and content:
+        # the first pass moves its line.
+        totals: Dict[Path, List[Tuple[Dict[str, Any], int]]] = {}
         duplicates: Set[Tuple[Path, int]] = set()
         for members in groups.values():
             first, *rest = sorted(members, key=lambda m: m[:2])
-            totals[(first[2], first[3])] = sum(certificates.count(m[4]) for m in members)
+            if rest:
+                totals.setdefault(first[2], []).append(
+                    (first[4], sum(certificates.count(m[4]) for m in members)))
             duplicates |= {(m[2], m[3]) for m in rest}
 
-        def edit_cert(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        def drop_cert(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             if (rec.get("type") != certificates.TYPE or rec.get("lemma_id") in conflicted
                     or rec.get('check_id') in protected):
                 return rec
-            where = (path.resolve(), line)
-            if not current_cert(rec) or where in duplicates:
+            if not current_cert(rec) or (path.resolve(), line) in duplicates:
                 return None
-            n = totals.get(where, 1)
-            return {**rec, "count": n} if n != certificates.count(rec) else rec
+            return rec
 
-        _rewrite(certificates.dir_for(root), live, edit_cert)
+        def count_cert(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            for first, total in totals.get(path.resolve(), ()):
+                if rec == first and total != certificates.count(rec):
+                    return {**rec, "count": total}
+            return rec
+
+        _rewrite(certificates.dir_for(root), runs, drop_cert)
+        _rewrite(certificates.dir_for(root), runs, count_cert)
         # A refutation goes with its lemma, and once it no longer counts
         # while the lemma's current version is certified: the proof it
         # rejected is not the one in the files any more.
@@ -308,11 +420,13 @@ def prune_entry(
                     and certified(lid)):
                 refutations.delete(path)
                 stale_refutations += 1
-        scratch_dirs, scratch_runs = _clear_scratch(root, live)
-        _clear_runs(root, live)
+        scratch_dirs, scratch_runs = _clear_scratch(root, runs)
+        _clear_runs(root, runs)
     except (OSError, streams.StreamError) as e:
         ctx.ui.log(f"Could not read or rewrite the conjecture's files: {e}")
         return 1
+    finally:
+        runs.release()
 
     # Counts, never lists of ids: a prune can touch tens of thousands of
     # lemmas. A fork left alone is the one case a person must act on, so

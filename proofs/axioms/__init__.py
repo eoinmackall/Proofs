@@ -52,7 +52,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional
 
 from ..core import merkle
 
@@ -329,13 +329,3 @@ def load(conjecture_root: Path) -> List[Dict[str, str]]:
     raise AxiomsError(
         f"{path} does not match {lock_path.name} ({'; '.join(what)}); {fix}.")
 
-
-def citing(lemmas: Mapping[str, Mapping[str, Any]], ids: List[str]) -> Dict[str, List[str]]:
-    """{axiom id: the lemmas citing it directly}, for the ids given."""
-    wanted = set(ids)
-    out: Dict[str, List[str]] = {aid: [] for aid in ids}
-    for lid, node in lemmas.items():
-        for aid in node.get("cited_axioms") or []:
-            if aid in wanted:
-                out[aid].append(lid)
-    return {aid: sorted(v) for aid, v in out.items()}

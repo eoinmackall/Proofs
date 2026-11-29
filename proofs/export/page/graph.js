@@ -555,7 +555,7 @@
     s = s
       .replace(/\\(?:noindent|medskip|smallskip|bigskip|qedhere|par|newline|indent|hfill|qquad|quad)\b/g, " ")
       .replace(/\\(?:ldots|dots)\b/g, "…")
-      .replace(/\\([&#_{}])/g, "$1").replace(/\\&amp;/g, "&amp;")
+      .replace(/\\([&#_{}])/g, "$1")
       .replace(/---/g, "—").replace(/--/g, "–")
       .replace(/&#39;&#39;/g, "”")
       .replace(/~/g, "&nbsp;")

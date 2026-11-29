@@ -356,7 +356,7 @@ def main(
     # emits a user_id; this is the one that goes in (see config.py).
     try:
         ctx.user = config.ensure_user_id()
-        paths = workspace.resolve(args.conjecture, ctx.user, root)
+        paths = workspace.resolve(args.conjecture, root)
     except config.UserConfigError as e:
         parser.error(str(e))
         return  # unreachable; parser.error exits, but keeps type checkers calm
@@ -388,7 +388,7 @@ def main(
         ctx.ui.log(f"warning: {warning}", err=True)
     # Build the initial suspension cache. A citation recheck can later
     # refute a stored lemma and invalidate this cache for the new snapshot.
-    _warn_suspended(ctx, dag.suspension(), args.verbose)
+    _warn_suspended(ctx, args.verbose)
 
     # The listener puts the terminal in cbreak mode, so it has to be stopped on
     # every exit path — including a traceback — or the shell you return to has
@@ -417,6 +417,8 @@ def main(
     ctx.ui.start()
     try:
         run_parallel(ctx, args.parallel, verbose=args.verbose)
+        if ctx.run.failed:
+            sys.exit(1)
     except llm.ContextLengthError as e:
         _fail_context_length(ctx, e)
         sys.exit(1)

@@ -514,7 +514,7 @@ def _verify_session(
     ctx.settings.parallel_verifiers = parallel
     ctx.user = user_id
     try:
-        paths = workspace.resolve(conjecture_dir, user_id)
+        paths = workspace.resolve(conjecture_dir)
     except workspace.ConjectureNotFound as e:
         parser.error(str(e))
     ctx.paths = Paths.from_run_paths(paths)

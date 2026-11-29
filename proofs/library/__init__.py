@@ -150,11 +150,13 @@ class Source:
     indexed_at: str
 
 
-def open_index(conjecture_root: Path, create: bool = False) -> sqlite3.Connection:
+def open_index(conjecture_root: Path, create: bool = False,
+               path: Optional[Path] = None) -> sqlite3.Connection:
     """The index's connection: read-only unless create, which makes the
     file and its tables when they are not there. LibraryError when there is
-    no index (and not create), or it was built by another version."""
-    path = index_path(conjecture_root)
+    no index (and not create), or it was built by another version. path:
+    another file than the index (a build writes beside it, then swaps)."""
+    path = path or index_path(conjecture_root)
     try:
         if create:
             path.parent.mkdir(parents=True, exist_ok=True)

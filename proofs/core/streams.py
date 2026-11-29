@@ -45,6 +45,17 @@ HEADER = "header"
 _FILE_RE = re.compile(r"[0-9a-f]{6}\.jsonl\Z")
 _CONFLICT_RE = re.compile(r"(<{7}|={7}|>{7})( |$)")
 
+# A file whose last line has no newline was cut off part-way through an
+# append (a crash, a power cut, a full disk): every append writes its record
+# and the newline in one write. Reading and appending both stop on it, so
+# the partial record is never mistaken for one and nothing is written after
+# it; a person deletes it.
+_CUT_OFF = (
+    "the last line was cut off part-way through a write (a crash, a power "
+    "cut or a full disk while a run was appending). Check that it is an "
+    "incomplete record, delete that line, then run again"
+)
+
 
 class StreamError(Exception):
     """A stream file that cannot be read as records: names the file and
@@ -91,7 +102,8 @@ def _lines(path: Path) -> Iterator[Tuple[int, Dict[str, Any]]]:
         raise StreamError(path, 0, f"cannot be read: {e}") from e
     # Records end in \n and nothing else: splitlines() would also break a
     # record at U+0085, U+2028 or U+2029, which JSON keeps raw in a string.
-    for n, line in enumerate(text.split("\n"), 1):
+    lines = text.split("\n")
+    for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         if _CONFLICT_RE.match(line):
@@ -103,6 +115,8 @@ def _lines(path: Path) -> Iterator[Tuple[int, Dict[str, Any]]]:
         try:
             obj = _loads(line)
         except ValueError as e:
+            if n == len(lines):     # the last line, with no newline after it
+                raise StreamError(path, n, _CUT_OFF) from None
             raise StreamError(path, n, f"not a JSON record ({e})") from None
         if not isinstance(obj, dict):
             raise StreamError(path, n, "not a JSON object")
@@ -201,6 +215,30 @@ def _dumps(obj: Mapping[str, Any]) -> str:
     return json.dumps(obj, ensure_ascii=False) + "\n"
 
 
+def _missing_newline(path: Path) -> bool:
+    """Whether path ends in a complete record with no newline after it (an
+    editor that strips the last one): the caller writes the newline before
+    its record. A last record cut off part-way raises StreamError (see
+    _CUT_OFF): an append after it would join the new record onto the
+    partial one, and both would be lost."""
+    with open(path, "rb") as f:
+        f.seek(-1, os.SEEK_END)
+        if f.read(1) == b"\n":
+            return False
+        f.seek(0)
+        data = f.read()
+    last = data.rpartition(b"\n")[2]
+    if not last.strip():    # only whitespace after the last record: the
+        return True         # reader skips it as a blank line (_lines)
+    try:
+        complete = isinstance(json.loads(last.decode("utf-8")), dict)
+    except ValueError:      # UnicodeDecodeError is a ValueError
+        complete = False
+    if not complete:
+        raise StreamError(path, data.count(b"\n") + 1, _CUT_OFF)
+    return True
+
+
 class Writer:
     """One run's stream of one kind: appends records, a file at a time.
 
@@ -214,13 +252,6 @@ class Writer:
         self.header = {"type": HEADER, **header}
         self._lock = threading.Lock()
 
-    def records(self) -> List[Dict[str, Any]]:
-        """What this run's stream already holds (a resumed run)."""
-        out: List[Dict[str, Any]] = []
-        for path in stream_files(self.directory):
-            out.extend(rec for _n, rec in read_file(path)[1])
-        return out
-
     def append(self, record: Mapping[str, Any]) -> Path:
         """Append one record; returns the file it went to."""
         data = _dumps(record)
@@ -230,12 +261,15 @@ class Writer:
             files = stream_files(self.directory)
             path = files[-1] if files else self.directory / file_name(1)
             current = path.stat().st_size if path.exists() else 0
+            newline = bool(current) and _missing_newline(path)
             if current and current + size > MAX_FILE_BYTES:
                 path = self.directory / file_name(int(path.stem, 16) + 1)
-                current = 0
+                current, newline = 0, False
             with open(path, "a", encoding="utf-8") as f:
                 if current == 0:
                     f.write(_dumps(self.header))
+                if newline:
+                    f.write("\n")
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())

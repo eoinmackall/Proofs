@@ -96,9 +96,8 @@ DAGS_DIRNAME = "dags"
 # Each machine's source material (local, gitignored — never committed):
 # notes, papers and conversations the agents may read as background.
 REFERENCES_DIRNAME = "references"
-# The axioms and their lock (proofs/axioms), committed.
+# The axioms (proofs/axioms, which also names their lock), committed.
 AXIOMS_FILENAME = axioms_mod.AXIOMS_FILENAME
-AXIOMS_LOCK_FILENAME = axioms_mod.LOCK_FILENAME
 # Free-form operator notes on possible approaches to a proof or
 # counterexample. Read once per run and handed to the planner verbatim on
 # every iteration; the planner is the only agent that sees it, and a
@@ -165,7 +164,6 @@ conjectures/*/library/
 # Each user's private notes for the planner: never committed or shared,
 # so every user keeps their own (README, "Comments").
 conjectures/*/comments.md
-.comments
 # Each run's checkpoint and lock (core/checkpoint.py): local to the machine.
 conjectures/*/checkpoints/
 # The temp files a crashed rewrite can leave behind: proofs prune rewrites
@@ -216,7 +214,8 @@ def marker_format(root: Path) -> int:
 
 
 class OldFormat(ConjectureNotFound):
-    """A conjecture still in format 1: proofs migrate converts it."""
+    """A conjecture in an older format: proofs migrate converts format 2;
+    format 1 needs proofs as of commit 3a912fd, the last to convert it."""
 
 
 def _in_git_repo(path: Path) -> bool:
@@ -293,7 +292,6 @@ class RunPaths:
     dags_dir: Path              # conjectures/algebra_example/dags/ (every run's lemma stream)
     references_dir: Path        # conjectures/algebra_example/references/ (source material)
     axioms: Path                # conjectures/algebra_example/axioms.toml
-    axioms_lock: Path           # conjectures/algebra_example/axioms.lock
     comments: Path              # conjectures/algebra_example/comments.md (optional, gitignored, per user)
     prompts: Dict[str, Path]    # "prover.md" -> resolved path
     overridden_prompts: List[str]
@@ -401,10 +399,9 @@ def conjecture_dir(name: str, project_root: Optional[Path] = None) -> Path:
 
 def resolve(
     name: str,
-    user_id: str,
     project_root: Optional[Path] = None,
 ) -> RunPaths:
-    """Turn a conjecture name and the run's user into every path the run needs.
+    """Turn a conjecture name into every path the run needs.
 
     `name` is accepted in whichever form is convenient:
         algebra_example
@@ -430,18 +427,20 @@ def resolve(
     # in the directory name says so.
     workspace_root = find_root(root)
     found = marker_format(workspace_root) if workspace_root is not None else WORKSPACE_FORMAT
-    if _has_format1_files(root):
+    if has_format1_files(root):
         found = 1
     if found < WORKSPACE_FORMAT:
         where = workspace_root or root.parent.parent
         what = {1: "format 1 (one file per user)",
                 2: "format 2 (references.md, cited as cited_references)"}.get(
                     found, f"format {found}")
+        how = (f"convert it with proofs as of commit 3a912fd (git checkout 3a912fd; proofs migrate {where}), then "
+               f"run this version's proofs migrate {where}" if found == 1 else
+               f"run proofs migrate {where}")
         raise OldFormat(
-            f"{root} is laid out in {what}; stop any run on it, then run "
-            f"proofs migrate {where} to convert the workspace to format "
-            f"{WORKSPACE_FORMAT} (commit your work first, so the change can "
-            f"be reviewed)"
+            f"{root} is laid out in {what}; stop any run on it, then {how} "
+            f"to convert the workspace to format {WORKSPACE_FORMAT} (commit "
+            f"your work first, so the change can be reviewed)"
         )
 
     dags_dir = root / DAGS_DIRNAME
@@ -460,14 +459,13 @@ def resolve(
     return RunPaths(root=root, conjecture=conjecture, dags_dir=dags_dir,
                     references_dir=root / REFERENCES_DIRNAME,
                     axioms=root / AXIOMS_FILENAME,
-                    axioms_lock=root / AXIOMS_LOCK_FILENAME,
                     comments=root / COMMENTS_FILENAME,
                     prompts=prompts, overridden_prompts=overridden)
 
 
-def _has_format1_files(root: Path) -> bool:
-    """Whether a conjecture still holds format 1's per-user files (the
-    cheap check; core.migrate.old_files finds every one)."""
+def has_format1_files(root: Path) -> bool:
+    """Whether a conjecture still holds format 1's per-user files, which
+    no command reads and proofs migrate no longer converts."""
     return (any((root / DAGS_DIRNAME).glob("*_dag.json"))
             or any(p.is_file() for p in (root / "certificates").glob("*.jsonl"))
             or any((root / "runs").glob("*.jsonl")))

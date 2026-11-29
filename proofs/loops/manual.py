@@ -431,7 +431,15 @@ def _citations_from_json(raw: Any) -> Tuple[List[Any], List[Any]]:
     object with list-valued "cited_lemmas" / "cited_axioms" (either may
     be missing), or a list of ids."""
     if isinstance(raw, dict):
-        unknown = set(raw) - {"cited_lemmas", "cited_axioms", "proof"}
+        # The prover's whole reply pastes too: its lemma_id says nothing
+        # the menu does not already know. Its code_runs cannot come along —
+        # the scripts ran in the prover's directory, not here.
+        if raw.get("code_runs"):
+            raise ValueError(
+                "code_runs: a proof written here cannot cite script runs; "
+                "leave them out, or send the lemma to the prover (Np)")
+        unknown = set(raw) - {"cited_lemmas", "cited_axioms", "proof",
+                              "lemma_id", "code_runs"}
         if unknown:
             raise ValueError(
                 f"unexpected key(s) {', '.join(sorted(unknown))}; the "

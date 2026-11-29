@@ -152,6 +152,35 @@ def _translate(rec: Dict[str, Any], versions: Dict[str, str]) -> Dict[str, Any]:
     return out
 
 
+def _as_format2(rec: Dict[str, Any], back: Dict[str, str]) -> Dict[str, Any]:
+    """A lemma record as format 2 wrote it, whether or not an interrupted
+    migration translated it (_translate): its key renamed for the DAG's
+    reader, and a supersedes naming a format-3 hash named by format 2's."""
+    out = _rename(rec)
+    sup = out.get("supersedes")
+    if isinstance(sup, str) and sup in back:
+        out = {**out, "supersedes": back[sup]}
+    return out
+
+
+def _free_path(directory: Path, name: str, text: str) -> Path:
+    """Where to write text as name in directory without losing anything:
+    name itself when it is not there or already holds text (a re-run),
+    else the first name-2, name-3, ... that is free or holds text."""
+    stem, suffix = os.path.splitext(name)
+    n = 1
+    while True:
+        path = directory / (name if n == 1 else f"{stem}-{n}{suffix}")
+        if not path.exists():
+            return path
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return path
+        except (OSError, UnicodeDecodeError):
+            pass
+        n += 1
+
+
 def read_legacy(root: Path) -> Optional[List[Dict[str, Any]]]:
     """references.md's entries, None when there is no file. Strict: a
     file that cannot be read stops the migration, since the hashes the
@@ -290,11 +319,20 @@ def migrate_conjecture(root: Path) -> AxiomsReport:
         old_axioms = axioms_mod.load(root)
     else:
         old_axioms = _as_axioms(legacy)
+    versions = _version_map(root)
+    # A migration interrupted part-way has translated some files already:
+    # their records cite under the new key (which _rename and
+    # _format2_version_hash both take), and a reproof among them names the
+    # version it supersedes by its format-3 hash. Read back through this
+    # map, every record reads as format 2 wrote it, so the DAG before is
+    # the one format 2 had, and the migration picks up where it stopped.
+    # (A format-3 hash is never a format-2 one: the key names differ.)
+    back = {v3: v2 for v2, v3 in versions.items()}
     with _format2_hashing():
-        before_dag = Dag.from_files(root, old_axioms, edit=_rename)
+        before_dag = Dag.from_files(root, old_axioms,
+                                    edit=lambda rec: _as_format2(rec, back))
     before = _fingerprint(before_dag)
     loose = _unresolved_citers(before_dag)
-    versions = _version_map(root)
 
     # --- the axioms: what some lemma version cites ----------------------------
     cited: Set[str] = set()
@@ -338,8 +376,17 @@ def migrate_conjecture(root: Path) -> AxiomsReport:
         _write(toml_path, toml_text)
         _write(lock_path, axioms_mod.lock_text(lock))
         if moved:
-            _write(root / workspace.REFERENCES_DIRNAME / MIGRATED_FILENAME,
-                   _migrated_text(moved))
+            # references/ is this machine's and not in git: a file already
+            # there under this name (hand-written, or another migration's)
+            # is never overwritten.
+            text = _migrated_text(moved)
+            dest = _free_path(root / workspace.REFERENCES_DIRNAME, MIGRATED_FILENAME, text)
+            _write(dest, text)
+            if dest.name != MIGRATED_FILENAME:
+                report.notes.append(
+                    f"{workspace.REFERENCES_DIRNAME}/{MIGRATED_FILENAME} already held "
+                    f"something else, left as it was; the uncited references "
+                    f"went to {workspace.REFERENCES_DIRNAME}/{dest.name}")
         tokens = axioms_mod.estimate_tokens(new_axioms)
         if tokens > axioms_mod.BUDGET_TOKENS:
             report.notes.append(

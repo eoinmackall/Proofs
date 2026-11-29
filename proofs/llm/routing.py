@@ -405,11 +405,6 @@ class Models:
                                f"command (it connects {', '.join(self._used)})")
         return m
 
-    def for_stage(self, stage: str, role: str) -> Model:
-        """The model a stage of role's call goes to: the stage's own route,
-        else the role's model."""
-        return self._stages.get(stage) or self.for_role(role)
-
     def stage_route(self, stage: str) -> Optional[Model]:
         """The stage's own route, None when it follows its role."""
         return self._stages.get(stage)

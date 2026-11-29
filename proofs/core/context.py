@@ -47,7 +47,6 @@ class Paths:
 
     conjecture_root: str = ""
     conjecture_file: str = ""
-    dags_dir: str = ""
     checkpoint_file: str = ""
     comments_file: str = ""
     prompt_paths: Dict[str, str] = field(default_factory=dict)
@@ -58,7 +57,6 @@ class Paths:
         return cls(
             conjecture_root=str(paths.root),
             conjecture_file=str(paths.conjecture),
-            dags_dir=str(paths.dags_dir),
             checkpoint_file=checkpoint_file,
             comments_file=str(paths.comments),
             prompt_paths={name: str(p) for name, p in paths.prompts.items()},
@@ -95,6 +93,10 @@ class RunState:
 
     # "auto" or "manual"; the hotkey and the menu retarget it mid-run.
     mode: str = "auto"
+    # Set when the run stopped on something a re-run must fix first (a
+    # spent quota, a mis-sized context window, a file that cannot be
+    # written): proofs run then exits 1 once the checkpoint is saved.
+    failed: bool = False
     # The mode toggle (ui.input.HotKey); a listener that never fires
     # until proofs run starts one.
     hotkey: Any = field(default_factory=_null_hotkey)
@@ -107,9 +109,6 @@ class RunState:
     commits_in_progress: int = 0
     sigint_pending: bool = False
     deferred_interrupt: Any = None
-    # The open run (core.checkpoint.Run): it holds the run's lock for as
-    # long as the process lives.
-    handle: Any = None
     # The in-memory DAG (core.dag.Dag), loaded on first use: the state the
     # command started from, plus its own commits. Here rather than on the
     # Context so every thread's copy shares it.

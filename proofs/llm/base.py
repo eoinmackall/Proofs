@@ -13,8 +13,8 @@ a small surface:
                                           server yet, or only the request
     backend.count_tokens(messages, tools) a prompt's exact size, counted by
                                           the server; None where it cannot
-    backend.estimate_tokens(text)         a prompt's size, from the running
-    backend.chars_per_token()             chars/token estimate chat() keeps
+    backend.chars_per_token()             the running chars/token estimate
+                                          chat() keeps, for sizing a prompt
 
 Everything that differs between servers — which endpoint, which fields a
 request may carry, how thinking is switched off, how a server says a
@@ -69,9 +69,8 @@ class Profile:
     # why the server cannot serve this model at all (unreachable, a wrong
     # base URL, a key rejected or missing, an unknown model): every call
     # would fail the same way, so llm.connect stops the command on it.
-    # backend is what --backend asked for, probed_llama_cpp what the /props
-    # probe found, is_llama_cpp the two reconciled — chat() reads only that.
-    backend: str = "auto"
+    # probed_llama_cpp is what the /props probe found, is_llama_cpp that
+    # reconciled with --backend — chat() reads only that.
     probed_llama_cpp: bool = False
     is_llama_cpp: bool = False
     key_verified: bool = False
@@ -181,10 +180,6 @@ class Reply:
     # for a tool-call turn to carry back to a server that needs to see it
     # again (reason()).
     reasoning_field: Dict[str, Any] = field(default_factory=dict)
-    # The reply's own "model" field: on a hosted API, the model that
-    # actually answered (often with a version suffix the request did not
-    # carry). A llama-server puts its --alias here, whatever was requested.
-    model: str = ""
 
 
 class ToolsUnsupported(RuntimeError):
@@ -275,17 +270,7 @@ class Backend(abc.ABC):
         OpenAI-style field) make, chat template included: what a call's
         generation budget is sized from (loops/reasoning.py,
         _prompt_tokens). None when the server offers no count, or this one
-        failed: the caller estimates instead (estimate_tokens). A backend
+        failed: the caller estimates instead (reasoning._estimate_tokens). A backend
         that counts also folds each count into the running estimate
         (note_usage), so what is still estimated converges on the truth."""
         return None
-
-    def estimate_tokens(self, text: str) -> int:
-        """Rough size in tokens of a chunk of prompt text.
-
-        Char count over the running chars/token estimate rather than a
-        fixed divisor: the ratio is calibrated from the calls this run has
-        already made, so a LaTeX-dense prompt on a dense tokenizer is sized
-        as it actually is. Floored at one token: a prompt, however short, is
-        not free."""
-        return max(1, int(len(str(text)) / max(self._chars_per_token, 1.0)))

@@ -41,6 +41,11 @@ def _raise_interrupt() -> None:
     raise KeyboardInterrupt
 
 
+def _exit_interrupted() -> None:
+    """The exit an interrupt deferred past a write in proofs run does."""
+    sys.exit(130)
+
+
 def _on_sigint_repair(ctx, signum, frame) -> None:
     """Ctrl-C during proofs repair: a KeyboardInterrupt, as with no
     handler at all, except that one landing while a re-proved lemma is
@@ -82,10 +87,25 @@ def _on_sigint(ctx, signum, frame) -> None:
         ctx.ui.log("\nForced exit.", err=True)
         os._exit(130)
     if ctx.run.parallel is None:
-        # Interrupted before the loops started: nothing has happened since
-        # the checkpoint (if any) was last written.
-        ctx.ui.log("\nInterrupted before the run's loops started; nothing "
-                   "new to checkpoint.", err=True)
+        # No loops running: before they start, or after they have ended,
+        # when the main thread may be writing the citation checks they left
+        # (recover_checks, in a commit section). A write in progress is
+        # finished first, then the exit (_commit_section replays it): cut
+        # off, it could leave a certificate without the refutation it
+        # dismisses. What it wrote is found again on resume, by check id.
+        with ctx.run.commit_cond:
+            busy = ctx.run.commits_in_progress > 0
+            if busy:
+                ctx.run.sigint_pending = True
+                ctx.run.deferred_interrupt = _exit_interrupted
+        if busy:
+            ctx.ui.log("\nInterrupted — finishing the write in progress "
+                       "first (Ctrl-C again to force)...", err=True)
+            return
+        # Nothing is being written: what is on disk is the last checkpoint
+        # and every record that landed.
+        ctx.ui.log("\nInterrupted with no loop running; nothing new to "
+                   "checkpoint.", err=True)
         sys.exit(130)
     # The shared state is the checkpoint. Ask every thread to stop at its
     # next boundary, let any commit in progress finish (its lemma and its

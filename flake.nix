@@ -38,7 +38,7 @@
         # `nix run .` (or `nix run <flake-url>`) works without cloning.
         proofs = pkgs.stdenvNoCC.mkDerivation {
           pname = "proofs";
-          version = "0.2.0";
+          version = "0.3.0";
           src = proofsSrc;
           dontBuild = true;
           installPhase = ''

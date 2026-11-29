@@ -53,11 +53,11 @@ def rejected_block(ctx, rejected: List[Dict[str, str]]) -> str:
     """The reject list as the planning agents read it: the statements only."""
     statements = [e["statement"] for e in rejected]
     return (
-        f"Rejected lemmas (the most recent; each went through all "
+        "Rejected lemmas (the most recent; each went through all "
         + ("its" if ctx.settings.max_proof_attempts < 0
            else str(ctx.settings.max_proof_attempts))
-        + f" prover rounds without a proof the verifiers "
-        f"accepted — do not propose these again unchanged):\n"
+        + " prover rounds without a proof the verifiers "
+        "accepted — do not propose these again unchanged):\n"
         + (json.dumps(statements, indent=2) if statements else "(none)")
     )
 
@@ -357,7 +357,6 @@ def render(
 
 def _build_axiom_blocks(
     ctx,
-    verbose: bool,
 ) -> Tuple[List[Dict[str, Any]], str, str, str]:
     """The axioms as the prompts carry them, built once per run:
     (axioms, the prover's block, the planner's, the reviser's).

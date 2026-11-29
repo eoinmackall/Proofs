@@ -93,7 +93,7 @@ class _Repairer:
             if empty:
                 self.parser.error(f"no prompt text for: {', '.join(empty)}")
             axioms, axiom_block, _planner_axiom_block, reviser_axiom_block = (
-                _build_axiom_blocks(ctx, self.verbose)
+                _build_axiom_blocks(ctx)
             )
             self._proof_inputs = {
                 "prover_sys": prover_sys,
@@ -165,7 +165,7 @@ class _Repairer:
         }
 
         def on_proof(
-            proof_lid: str, proof_node: Dict[str, Any],
+            _proof_lid: str, proof_node: Dict[str, Any],
             verified_hash: Optional[str],
         ) -> str:
             with _commit_section(ctx):
@@ -197,8 +197,8 @@ class _Repairer:
                 + ("" if ctx.settings.max_proof_attempts < 0
                    else f" after {ctx.settings.max_proof_attempts} prover round(s)")
                 + "; the stored "
-                f"proof stays, with its refutation counting against "
-                f"it.",
+                "proof stays, with its refutation counting against "
+                "it.",
                 verbose,
             )
             for note in result["attempt_notes"]:

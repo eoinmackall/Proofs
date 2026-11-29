@@ -38,7 +38,7 @@ from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Se
 
 from .. import llm
 from .. import tools as tools_mod
-from ..core import merkle, resolution
+from ..core import merkle, resolution, streams
 from ..core.audits import CitationCommitError
 from ..workspace import settings as settings_mod
 from ..core.checkpoint import (
@@ -83,8 +83,6 @@ def batch_size(ctx_budget: int, loops: int) -> int:
     k = round(4 + 2 * math.log2(max(ctx_budget, 1) / 65536))
     return max(1, min(k, loops))
 
-
-_QUIT = object()  # sentinel: the manual loop asked the run to stop
 
 
 class LemmaBuffer:
@@ -444,7 +442,12 @@ class ParallelState:
         """A worker left its loop. True if it was the last one out."""
         with self.state_lock:
             self.live.pop(loop_id, None)
-            return not self.live
+            last = not self.live
+        # The workers still waiting may now be all that is left: wake them
+        # to ask whether the run can still move (_stuck_locked).
+        with self.cond:
+            self.cond.notify_all()
+        return last
 
     def has_work(self) -> bool:
         """Whether a live worker has work, or can get some without a new
@@ -539,6 +542,9 @@ class ParallelState:
                         claimed = self.buffer._claim_oldest_locked(loop_id, code)
                         if claimed is not None:
                             break
+                    if self._stuck_locked():
+                        self._stop_stuck_locked()
+                        return None
                     if not waited:
                         waited = True
                         on_wait()
@@ -681,6 +687,36 @@ class ParallelState:
         anything (has_work). A run is stopped on this alone."""
         return not self.has_work() and _steering_inputs(self) == inputs
 
+    def _stuck_locked(self) -> bool:
+        """Whether the run can never move again: every live worker is
+        waiting here for a task, and the only one any of them could take is
+        a steering prompt held for being too large (hold_until_changed)
+        whose inputs have not changed — a generator's, or the planner's
+        while there is no plan to steer by. Nothing left running could
+        change those inputs, so the wait would be for ever. Call with cond
+        held; every worker that comes back here asks it, and one leaving
+        its loop wakes the rest to ask (note_loop_exit)."""
+        if not self.hold or self.planning or self.generators:
+            return False
+        with self.state_lock:
+            if self.idle < len(self.live):
+                return False
+        inputs = _steering_inputs(self)
+        held = [name for name, was in self.hold.items()
+                if was == inputs and (name == "generator" or self.plan is None)]
+        return bool(held) and not self.has_work()
+
+    def _stop_stuck_locked(self) -> None:
+        held = "planner's" if "planner" in self.hold and self.plan is None else "lemma generator's"
+        self.ctx.ui.log(
+            f"The {held} prompt does not fit the context window even with no "
+            f"lemmas shown in full, and no loop has work left that could "
+            f"change it. Stopping the run: re-run with a larger budget "
+            f"(--ctx-budget, up to the server's window) or a smaller part.",
+            self.verbose)
+        self.ctx.run.failed = True
+        self._stop_all()
+
     def note_progress(self, loop_id: str) -> None:
         """loop_id completed a task: a lemma settled, a plan installed, a
         batch offered."""
@@ -758,16 +794,6 @@ class ParallelState:
         with self.state_lock:
             pending = self.loops[loop_id]["in_flight"]
             return copy.deepcopy(pending)
-
-    def in_flight_ids(self) -> Set[str]:
-        """The lemmas the loops are holding in flight right now: whether
-        any loop still has work, for the steering tasks' too-large stop."""
-        with self.state_lock:
-            return {
-                d["in_flight"]["lemma_id"]
-                for d in self.loops.values()
-                if d.get("in_flight") is not None
-            }
 
     def in_flight_statements(self) -> Set[str]:
         """The normalized statements the loops are proving right now — each
@@ -1078,6 +1104,7 @@ def _plan_round(
                 "(--ctx-budget, up to the server's window) or a smaller part.",
                 verbose,
             )
+            ctx.run.failed = True
             state.request_stop()
             return False
         ctx.ui.log(
@@ -1121,6 +1148,7 @@ def _plan_round(
            f"; the next plan is due after {every} commit(s)."),
         verbose,
     )
+    return True
 
 
 def _generate_round(
@@ -1207,6 +1235,7 @@ def _generate_round(
                 "(--ctx-budget, up to the server's window) or a smaller part.",
                 verbose,
             )
+            ctx.run.failed = True
             state.request_stop()
             return
         ctx.ui.log(
@@ -1314,6 +1343,11 @@ def _parallel_manual_step(
     committed when the verifiers accept it and not otherwise, and the menu
     comes right back."""
     while True:
+        if not state.running():
+            # Settled (the operator's own proof may have done it) or
+            # stopped while the operator was busy: the run ends here
+            # rather than at another menu.
+            return "quit", None
         dag = ctx.dag
         susp = dag.suspension()
         snapshot = state.buffer.snapshot()
@@ -1492,7 +1526,7 @@ def _parallel_worker(
             # one it started under was already spent — so the resume is
             # checked before the budget: a loop that exhausted its budget
             # still finishes the lemma it died holding.
-            uncertified = _committed_uncertified(ctx, dag_now, susp_now, pending)
+            uncertified = _committed_uncertified(dag_now, susp_now, pending)
             if uncertified is not None:
                 state.set_in_flight(loop_id, None)
                 state.buffer.consume(
@@ -1698,7 +1732,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         return ctx.dag
 
     axioms, axiom_block, planner_axiom_block, reviser_axiom_block = (
-        _build_axiom_blocks(ctx, verbose)
+        _build_axiom_blocks(ctx)
     )
     # The planner and the generator steer by the short view (empty at or
     # above the limit); the prover in each loop gets the full collection through
@@ -1720,7 +1754,10 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
            f"re-planning every {every} commit(s)."),
         verbose,
     )
-    cp = load_checkpoint(ctx, loop_ids, verbose)
+    cp, unresumed = load_checkpoint(ctx, loop_ids, verbose)
+    # Before anything replaces the file: finished checks of rounds this run
+    # will not resume are written now, or they would be lost with it.
+    recover_checks(ctx, unresumed)
     if cp is not None:
         recover_checks(ctx, (slot['in_flight'] for slot in cp['loops'].values()), keep_staged=True)
         dropped = state.apply_checkpoint(cp)
@@ -1749,6 +1786,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         state.write_checkpoint()
     except CitationCheckpointError as e:
         report_checkpoint_stop(ctx, e, verbose)
+        ctx.run.failed = True
         return ctx.dag
     steering = {"planner_sys": planner_sys, "generator_sys": generator_sys,
                 "comments_block": comments_block, "plan_axiom_block": plan_axiom_block}
@@ -1760,6 +1798,9 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     # worker that crashes run.max_loop_restarts times in a row without
     # completing a task is given up for the run.
     write_failed = threading.Event()
+    # The workers that gave up after max_loop_restarts crashes in a row.
+    crashed_out: Set[str] = set()
+    crash_lock = threading.Lock()
 
     def _worker_thread(i: int, lid: str) -> None:
         # Each thread works on its own copy of the context.
@@ -1783,17 +1824,33 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                     # A batch might be partly on disk. Reconcile against a
                     # fresh load, not a worker restart on the old snapshot.
                     write_failed.set()
+                    lctx.run.failed = True
                     state.request_stop()
                     lctx.ui.log(f'{lid}: could not publish citation checks: {e}. Stopping; resume from checkpoint.')
+                    return
+                except streams.StreamError as e:
+                    # A stream file this run cannot append to (a record cut
+                    # off part-way, a conflict marker): every restart would
+                    # fail the same way, after spending its model calls.
+                    # The round stays in the checkpoint, to commit on resume
+                    # once a person has fixed the file. write_failed: the
+                    # shutdown saves the checkpoint without recovering
+                    # checks, which would append to the same broken file.
+                    write_failed.set()
+                    lctx.run.failed = True
+                    lctx.ui.log(f"{lid}: {e}. Stopping the run.")
+                    state.request_stop()
                     return
                 except llm.ContextLengthError as e:
                     # A mis-sized window, not a crash: every restart would
                     # 400 the same way.
+                    lctx.run.failed = True
                     _fail_context_length(lctx, e, stop=state.request_stop)
                     return
                 except llm.QuotaExhausted as e:
                     # A spent quota with nothing to fall back to: every
                     # restart would be refused the same way.
+                    lctx.run.failed = True
                     _fail_quota(lctx, e, stop=state.request_stop)
                     return
                 except Exception as e:
@@ -1815,6 +1872,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                             f"up for this run. Its in-flight round stays in "
                             f"the checkpoint for the next run."
                         )
+                        with crash_lock:
+                            crashed_out.add(lid)
                         return
                     restarts += 1
                     progress_at_start = state.progress_of(lid)
@@ -1850,6 +1909,15 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
             # join().
             lctx.ui.done(lid)
             if state.note_loop_exit(lid):
+                with crash_lock:
+                    all_crashed = len(crashed_out) == len(loop_ids)
+                if all_crashed:
+                    # No worker ended in the ordinary way: the run stopped
+                    # because of its crashes, which proofs run reports by
+                    # its exit status as well as in the log.
+                    lctx.ui.log("Every worker gave up after repeated crashes; "
+                                "stopping the run.")
+                    lctx.run.failed = True
                 state.request_stop()
 
     threads = [
@@ -1879,6 +1947,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
             state.write_checkpoint()
         except CitationCheckpointError as e:
             report_checkpoint_stop(ctx, e, verbose)
+        ctx.run.failed = True
         return ctx.dag
     # A sibling may have received a rejection while the settling loop was
     # asking workers to stop. Never clear that evidence with the checkpoint.
@@ -1903,6 +1972,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         state.write_checkpoint()
     except CitationCheckpointError as e:
         report_checkpoint_stop(ctx, e, verbose)
+        ctx.run.failed = True
         return ctx.dag
     buffer_snapshot = state.buffer.snapshot()
     ctx.ui.log(

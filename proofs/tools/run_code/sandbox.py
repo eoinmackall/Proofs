@@ -198,6 +198,29 @@ def _under(path: Path, root: Path) -> bool:
         return False
 
 
+def _exposes(path: Path, protected: Iterable[Path]) -> bool:
+    """Whether mounting path would show a sandboxed process one of
+    protected: path is one of them, or holds one (/ holds everything)."""
+    return any(_under(q, path) for q in protected)
+
+
+def check_mounts(tools: Iterable[Any], workspace_root: Path) -> None:
+    """SandboxError when a tool's install directory (codetools.Found.prefix)
+    cannot be shown to a script without showing it $HOME or the workspace —
+    the keys under ~/.ssh, the workspace's .env, every conjecture — since
+    everything under a mount is readable. Checked before anything runs."""
+    protected = [Path.home().resolve(), Path(workspace_root).resolve()]
+    for found in tools:
+        prefix = Path(found.prefix).resolve()
+        if _exposes(prefix, protected):
+            raise SandboxError(
+                f"{found.spec.name} is installed under {prefix}, which holds "
+                f"your home directory or this workspace: a sandboxed script "
+                f"could read everything there. Install it somewhere of its "
+                f"own (a Nix shell, or a directory of its own under ~), or "
+                f"pass --unsandboxed-code")
+
+
 def outer_argv(
     exe: str,
     workspace_root: Path,
@@ -220,22 +243,31 @@ def outer_argv(
         argv += ["--tmpfs", str(home)]
     seen = set()
     for p in sorted({Path(p).resolve() for p in readable}):
-        if not p.exists() or not _under(p, home) or _under(p, workspace_root):
+        # $HOME itself (a "" on sys.path run from ~) would undo the tmpfs.
+        if (not p.exists() or not _under(p, home) or p == home
+                or _under(p, workspace_root)):
             continue
         if any(_under(p, s) for s in seen):
             continue
         seen.add(p)
         argv += ["--ro-bind", str(p), str(p)]
+    cwd = Path.cwd().resolve()
+    # Relative paths on the command line are read from the cwd, so a cwd
+    # under $HOME is shown read-only — unless it is $HOME, or holds the
+    # workspace: bwrap creates the directories down to the workspace mount,
+    # so --chdir and a relative path into the workspace work without it,
+    # and binding it would put the whole tree on show. Before the workspace
+    # mount either way: bwrap applies mounts in order, and a read-only
+    # mount of a parent made after it would hide the writable workspace.
+    if (_under(cwd, home) and cwd != home and not _under(cwd, workspace_root)
+            and not _under(workspace_root, cwd)
+            and not any(_under(cwd, s) for s in seen)):
+        argv += ["--ro-bind", str(cwd), str(cwd)]
     argv += ["--bind", str(workspace_root), str(workspace_root)]
     for p in writable:
         p = Path(p).resolve()
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
         argv += ["--bind", str(p), str(p)]
-    cwd = Path.cwd().resolve()
-    if not _under(cwd, workspace_root):
-        # Relative paths on the command line are read from the cwd.
-        if _under(cwd, home) and cwd not in seen:
-            argv += ["--ro-bind", str(cwd), str(cwd)]
     argv += ["--chdir", str(cwd), "--", *command]
     return argv
 
@@ -304,8 +336,13 @@ def inner_argv(
     argv = [exe, "--unshare-all", "--new-session", "--die-with-parent"]
     for p in SYSTEM_RO:
         argv += ["--ro-bind-try", p, p]
+    # Never a mount holding $HOME or the work directory (whose parents are
+    # the workspace): check_mounts refuses such a tool up front, and this
+    # keeps any other path from slipping one through.
+    protected = [Path.home().resolve(), Path(work_dir).resolve()]
     for p in sorted({str(Path(p).resolve()) for p in readable}):
-        if not any(_under(Path(p), Path(s)) for s in SYSTEM_RO):
+        if (not any(_under(Path(p), Path(s)) for s in SYSTEM_RO)
+                and not _exposes(Path(p), protected)):
             argv += ["--ro-bind-try", p, p]
     argv += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
              "--dir", INNER_HOME,
@@ -327,6 +364,10 @@ def macos_profile(work_dir: Path, readable: Iterable[Path]) -> str:
     rule that matches, so each allow after a deny carves its exception."""
     work = Path(work_dir).resolve()
     home = Path.home().resolve()
+    # An allow for a path holding $HOME (or the work directory's parents)
+    # would undo the deny on $HOME below.
+    readable = [p for p in readable
+                if not _exposes(Path(p).resolve(), [home, work])]
     rules = [
         "(version 1)",
         "(allow default)",

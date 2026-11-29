@@ -221,7 +221,7 @@ class AnthropicBackend(Backend):
         capabilities, and a check of the key and the model name. Anything
         but a 200 is fatal (Profile.error): no answer, a 401/403, a 404 —
         every call would fail the same way."""
-        prof = Profile(name=self.model, backend="anthropic")
+        prof = Profile(name=self.model)
         try:
             r = requests.get(f"{self.api}/models/{self.model}",
                              timeout=30, headers=self._headers)
@@ -427,5 +427,4 @@ class AnthropicBackend(Backend):
             # verbatim: its thinking blocks must go back unchanged.
             reasoning_field=({ANTHROPIC_CONTENT_KEY: blocks}
                              if has_thinking else {}),
-            model=str(served or ""),
         )

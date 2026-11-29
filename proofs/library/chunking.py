@@ -57,10 +57,6 @@ class Chunk:
     # short for a passage of its own), in order: the outline lists them too.
     inner: List[List[str]] = field(default_factory=list)
 
-    @property
-    def section(self) -> str:
-        return " > ".join(self.heading)
-
 
 def _is_latex(text: str, suffix: str) -> bool:
     return suffix in (".tex", ".latex") or "\\begin{document}" in text

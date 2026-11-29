@@ -1394,6 +1394,24 @@ def extract(
                     verbose)[0]
 
 
+# Words a server's refusal of a structured-output request is likely to
+# use (OpenAI: "Invalid schema for response_format 'reply': ...").
+_SCHEMA_WORDS = ("response_format", "json_schema", "schema", "additionalproperties")
+
+
+def _prompt_only(messages: List[Dict[str, Any]], schema: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """An extraction's messages in prompt-only mode: no schema on the
+    request, the schema written into the system prompt instead."""
+    return [
+        {
+            "role": "system",
+            "content": messages[0]["content"]
+            + " Respond with ONLY a JSON object matching this schema, "
+            "no fences, no commentary: " + json.dumps(schema),
+        },
+    ] + messages[1:]
+
+
 def _extract(
     ctx, m: "llm.Model", instruction: str, source_text: str,
     schema: Dict[str, Any], role: str, verbose: bool,
@@ -1424,18 +1442,7 @@ def _extract(
         greedy = m.backend.accepts_sampling and not m.greedy_refused
         if greedy:
             options.update(_GREEDY_OPTIONS)
-        call_messages = messages
-        if not use_schema:
-            # Free-form mode: the schema moves from grammar to prompt.
-            call_messages = [
-                {
-                    "role": "system",
-                    "content": system
-                    + " Respond with ONLY a JSON object matching this schema, "
-                    "no fences, no commentary: "
-                    + json.dumps(schema),
-                },
-            ] + messages[1:]
+        call_messages = messages if use_schema else _prompt_only(messages, schema)
         # The extraction is a copy of the source, so it can be as long as the
         # source was; give it whatever this (larger) prompt leaves of the
         # window. That may be less than the source itself — the source plus a
@@ -1448,37 +1455,52 @@ def _extract(
             # think is left as None throughout: whichever server we are on,
             # this stage wants the grammar honoured, and the backend knows
             # what that costs. No new mathematics happens here.
-            try:
-                reply = _chat(
-                    ctx, m,
-                    call_messages,
-                    think=None,
-                    schema=schema if use_schema else None,
-                    options=options,
-                )
-            except requests.HTTPError as e:
-                status = e.response.status_code if e.response is not None else None
-                if not (greedy and status in _REJECTED_STATUSES):
-                    raise
-                # The server refused the request, perhaps for the greedy
-                # fields (a reasoning model that takes no temperature):
-                # sent again without them, in this same attempt, and never
-                # sent to this model again. Greedy sampling is a
-                # nicety; it never costs the extraction.
-                m.greedy_refused = True
-                ctx.ui.log(f"  {role} extraction: {m.label()} refused the "
-                           f"request (HTTP {status}); sending it without the "
-                           f"greedy sampling fields, for the rest of the run.",
-                           verbose)
-                options = {k: v for k, v in options.items()
-                           if k not in _GREEDY_OPTIONS}
-                reply = _chat(
-                    ctx, m,
-                    call_messages,
-                    think=None,
-                    schema=schema if use_schema else None,
-                    options=options,
-                )
+            # A server that refuses the request (400/422) is refusing one
+            # of the two extras on it: the greedy sampling fields (a
+            # reasoning model that takes no temperature) or the schema (a
+            # server whose structured outputs reject it — OpenAI's strict
+            # mode wants every field required). The refusal's text decides
+            # which goes first, the sampling fields when it does not say;
+            # refused again, the other goes too. Each is sent again in this
+            # same attempt and never to this model again: neither is worth
+            # the extraction. Without the schema it is the prompt-only mode
+            # below (the schema written into the prompt).
+            reply = None
+            while reply is None:
+                try:
+                    reply = _chat(
+                        ctx, m,
+                        call_messages,
+                        think=None,
+                        schema=schema if use_schema else None,
+                        options=options,
+                    )
+                except requests.HTTPError as e:
+                    status = e.response.status_code if e.response is not None else None
+                    if status not in _REJECTED_STATUSES:
+                        raise
+                    said = (e.response.text if e.response is not None else "").lower()
+                    names_schema = any(w in said for w in _SCHEMA_WORDS)
+                    if use_schema and (names_schema or not greedy):
+                        use_schema = False
+                        m.schema_mode_broken = True
+                        call_messages = _prompt_only(messages, schema)
+                        options["num_predict"] = _headroom(m, call_messages)
+                        ctx.ui.log(f"  {role} extraction: {m.label()} refused the "
+                                   f"structured-output request (HTTP {status}); "
+                                   f"asking for the JSON in the prompt instead, "
+                                   f"for the rest of the run.", verbose)
+                    elif greedy:
+                        greedy = False
+                        m.greedy_refused = True
+                        options = {k: v for k, v in options.items()
+                                   if k not in _GREEDY_OPTIONS}
+                        ctx.ui.log(f"  {role} extraction: {m.label()} refused the "
+                                   f"request (HTTP {status}); sending it without the "
+                                   f"greedy sampling fields, for the rest of the run.",
+                                   verbose)
+                    else:
+                        raise
             answered = True
             content = reply.content or ""
             if reply.truncated:

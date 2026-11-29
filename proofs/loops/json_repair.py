@@ -87,7 +87,12 @@ def _repair_escapes(text: str) -> str:
         elif nxt == "u" and set(text[i + 2 : i + 6]) <= _HEX and len(text[i + 2 : i + 6]) == 4:
             out.append(text[i : i + 6])  # valid \uXXXX
             i += 6
-        elif nxt in "bfnrtu":
+        elif nxt == "u":
+            # Not \uXXXX (handled above), so never a JSON escape: LaTeX
+            # (\u{a}, \underline) — the backslash is the text's.
+            out.append("\\\\u")
+            i += 2
+        elif nxt in "bfnrt":
             follow = text[i + 2 : i + 3]
             if follow.islower() and follow.isalpha():
                 out.append("\\\\" + nxt)  # \frac, \neq, \to — LaTeX, not control
@@ -217,6 +222,26 @@ def clean_json_text(raw: str, expect: Optional[Iterable[str]] = None) -> str:
     # without the fields it asked for; else the last attempt, so the
     # caller surfaces the real parse error.
     return first_parsed if first_parsed is not None else last
+
+
+def parse_failure(text: str, expect: Iterable[str] = ()) -> str:
+    """Why parse_json_or_none(text, expect) found no answer, as a clause a
+    model can act on: no object, invalid JSON (with where), not an object,
+    or an object without any expected field."""
+    wanted = tuple(expect)
+    if not text or not text.strip():
+        return "the reply was empty"
+    if "{" not in text:
+        return "it contains no JSON object"
+    candidate = clean_json_text(text, wanted)
+    try:
+        obj = _loads(candidate)
+    except json.JSONDecodeError as e:
+        near = candidate[max(0, e.pos - 40): e.pos + 40]
+        return f"it is not valid JSON ({e.msg} at character {e.pos}, near {near!r})"
+    if not isinstance(obj, dict):
+        return "it is JSON, but not an object"
+    return f"its object has no {' or '.join(repr(k) for k in wanted)} field"
 
 
 def parse_json_or_none(

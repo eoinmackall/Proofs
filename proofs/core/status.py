@@ -36,11 +36,10 @@ def status_entry(
     """
     ctx = Context(user=user_id)
     try:
-        paths = workspace.resolve(root, user_id)
+        paths = workspace.resolve(root)
     except workspace.ConjectureNotFound as e:
         parser.error(str(e))
     ctx.paths.conjecture_root = str(paths.root)
-    ctx.paths.dags_dir = str(paths.dags_dir)
     ctx.ui.log(workspace.describe(paths))
     dag = ctx.dag
     for warning in dag.warnings:

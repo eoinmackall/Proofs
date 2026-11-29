@@ -94,7 +94,7 @@ import secrets
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from . import locking
 
@@ -144,7 +144,6 @@ def attach_run(ctx, run: Run, checkpoint: bool = True) -> None:
     and repair), and the scratch directory its code executions write under
     (scratch/<user_id>/<run_id>/)."""
     ctx.run_id = run.id
-    ctx.run.handle = run
     ctx.paths.checkpoint_file = str(run.checkpoint_file) if checkpoint else ""
     if ctx.code.runner is not None:
         ctx.code.runner.scratch_dir = ctx.code.runner.scratch_dir / run.id
@@ -437,30 +436,49 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def _unresumed(raw: Any) -> Optional[Dict[str, Any]]:
+    """An in-flight record this run will not resume, cut down to its
+    finished, unwritten citation checks ({"lemma_id", "abandoned_checks"},
+    as citation_checks.recover_checks takes it), or None when it has none.
+    Its scheduling state may be dropped; a verdict it holds must not be."""
+    if not isinstance(raw, dict):
+        return None
+    lemma_id = str(raw.get("lemma_id") or "")
+    checks = _salvage_checks(raw.get("checks"))
+    return {"lemma_id": lemma_id, "abandoned_checks": checks} if lemma_id and checks else None
+
+
 def load_checkpoint(
     ctx, loop_ids: List[str], verbose: bool = True
-) -> Optional[Dict[str, Any]]:
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """Read and validate the checkpoint (version 2).
 
-    Returns {"loops": {loop_id: {"in_flight", "iterations_used"}},
+    Returns (the checkpoint, the rounds not resumed). The checkpoint is
+    {"loops": {loop_id: {"in_flight", "iterations_used"}},
     "rejected_lemmas", "plan", "buffer"}, or None when there is nothing to
     resume. A checkpoint written by a run with a different set of loops is
     ignored rather than half-applied: per-loop slots are not transferable
-    between runs of different shape.
+    between runs of different shape. The rounds not resumed — every one of
+    an ignored checkpoint's, and any whose record is unusable — come back
+    as their finished, unwritten citation checks (_unresumed), for the
+    caller to write before the file is replaced: a completed rejection is
+    evidence, whatever happens to the run's scheduling.
     """
     data = _read(ctx, verbose)
     if data is None:
-        return None
+        return None, []
     name = os.path.basename(ctx.paths.checkpoint_file)
     if data.get("version") != 2:
         ctx.ui.log(f"Run {ctx.run_id}'s {name} has an unknown version "
                    f"({data.get('version')!r}); ignoring it.", verbose)
-        return None
+        return None, []
     raw_loops = data.get("loops")
     if not isinstance(raw_loops, dict) or set(raw_loops) != set(loop_ids):
         ctx.ui.log(f"Run {ctx.run_id}'s {name} was written by a run with a "
                    f"different set of loops; ignoring it.", verbose)
-        return None
+        unresumed = [_unresumed(f) for f in flights_in(data)]
+        return None, [f for f in unresumed if f is not None]
+    unresumed: List[Dict[str, Any]] = []
     loops: Dict[str, Dict[str, Any]] = {}
     for lid in loop_ids:
         raw = raw_loops.get(lid)
@@ -468,6 +486,9 @@ def load_checkpoint(
             raw = {}
         in_flight = _validate_in_flight(ctx, raw.get("in_flight"))
         if in_flight is None and raw.get("in_flight") is not None:
+            salvaged = _unresumed(raw.get("in_flight"))
+            if salvaged is not None:
+                unresumed.append(salvaged)
             ctx.ui.log(f"{name} has a malformed in-flight record for {lid}; "
                        f"that loop starts fresh.", verbose)
         iterations_used = raw.get("iterations_used", 0)
@@ -496,7 +517,7 @@ def load_checkpoint(
     }
     _reserve_ids(ctx, [lp["in_flight"] for lp in loops.values()],
                  out["rejected_lemmas"], [e["lemma"] for e in buffer])
-    return out
+    return out, unresumed
 
 
 def _atomic_write_checkpoint_file(ctx, data: Dict[str, Any], verbose: bool) -> None:
@@ -518,6 +539,11 @@ def _atomic_write_checkpoint_file(ctx, data: Dict[str, Any], verbose: bool) -> N
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
+            # On disk before the rename: after a power cut, the replace can
+            # otherwise land ahead of the data and leave an empty file — and
+            # a citations-stage checkpoint is the record of what to recover.
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, ctx.paths.checkpoint_file)
     except OSError as e:
         ctx.ui.log(f"Could not write checkpoint {ctx.paths.checkpoint_file}: {e}", verbose)

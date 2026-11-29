@@ -50,6 +50,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
+from . import streams
+
 # The directory beside dags/ and certificates/ that holds the refutation
 # files.
 DIR_NAME = "refutations"
@@ -188,14 +190,18 @@ def record(
 def load(path: Union[str, os.PathLike]) -> Dict[str, Any]:
     """The refutation of one file as a dict.
 
-    Raises ValueError if the file is not a JSON object: a refutation file
-    is small and a broken one is a file to look at, not a record to skip
-    (callers that read many files, like load_all, do the skipping).
+    Raises ValueError if the file is not a JSON object, or has no lemma_id
+    or hash (the two fields whether it counts is decided by): a refutation
+    file is small and a broken one is a file to look at, not a record to
+    skip.
     """
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError(f"{path} is not a refutation file (not a JSON object)")
+    for key in ("lemma_id", "hash"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise ValueError(f"{path} has no {key}")
     return data
 
 
@@ -203,8 +209,10 @@ def load_all(
     conjecture_dir: Union[str, os.PathLike],
 ) -> List[Tuple[Path, Dict[str, Any]]]:
     """Every refutation on disk, as (path, record) pairs, oldest first (by
-    date, then name). A file that cannot be read or parsed is skipped: a
-    refutation that cannot be read cannot count."""
+    date, then name). A file that cannot be read or parsed stops the load
+    (StreamError, naming it), as a stream line does: skipped, a refutation
+    left broken by a git conflict or a hand edit would quietly stop
+    counting, and the lemma it refutes would be built on."""
     directory = dir_for(conjecture_dir)
     if not directory.is_dir():
         return []
@@ -212,8 +220,14 @@ def load_all(
     for path in sorted(directory.glob("*.json")):
         try:
             out.append((path, load(path)))
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as e:
+            line = e.lineno if isinstance(e, json.JSONDecodeError) else 0
+            raise streams.StreamError(
+                path, line,
+                f"not a readable refutation file ({e}); fix it by hand (a "
+                f"git conflict, or an edit), or delete it to dismiss the "
+                f"refutation, then run again",
+            ) from None
     out.sort(key=lambda pr: (str(pr[1].get("date") or ""), pr[0].name))
     return out
 

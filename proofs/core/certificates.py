@@ -46,7 +46,6 @@ from . import streams
 # The directory beside dags/ that holds the certificate streams.
 DIR_NAME = "certificates"
 TYPE = "certificate"
-FIELDS = ("lemma_id", "hash", "verifier", "model", "date")
 
 
 def dir_for(conjecture_dir: Union[str, os.PathLike]) -> Path:
