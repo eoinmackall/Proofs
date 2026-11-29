@@ -62,7 +62,7 @@
             <ul class="nav-sub">
               <li><a href="#pipeline">The Pipeline</a></li>
               <li><a href="#byom">Bring Your Own Model</a></li>
-              <li><a href="#parallel-mode">Parallel Mode</a></li>
+              <li><a href="#workers">Workers</a></li>
               <li><a href="#manual-mode">Manual Mode</a></li>
             </ul>
           </li>
@@ -94,15 +94,18 @@
           Take the <a href="getting-started.html#quickstart">parity conjecture</a>: if an integer’s square is even, the integer is even. A useful lemma would be “the square of an odd integer is odd.” A prover could write the integer as 2<em>k</em> + 1 and expand its square. Once that argument passes review, a later proof can cite the lemma and take its contrapositive instead of repeating the algebra.
         </p>
         <p>
-          Here is one iteration of a serial run. An <em>agent</em> is a role with a particular prompt, not necessarily a different model. The models propose the mathematics; Proofs assigns the IDs, checks that citations exist, and writes the records.
+          Here is how a run with one worker, the default, takes a lemma from plan to graph. An <em>agent</em> is a role with a particular prompt, not necessarily a different model. The models propose the mathematics; Proofs assigns the IDs, checks that citations exist, and writes the records.
         </p>
 
         <ol>
           <li>
-            <strong>Planner (<code>planner.md</code>):</strong> reads the conjecture, a <a href="miscellaneous.html#lemma-window">selection of usable lemmas</a>, and recent unsuccessful attempts. It proposes five possible next steps toward a proof or a counterexample. Each gets an ID now, but none is evidence yet: one candidate cannot assume another candidate is true.
+            <strong>Planner (<code>planner.md</code>):</strong> reads the conjecture, a <a href="miscellaneous.html#lemma-window">selection of usable lemmas</a>, and recent unsuccessful attempts. It writes a strategy toward a proof or a counterexample: a summary and an ordered list of priorities. It plans at startup, every <code>run.replan_every</code> (default <code>5</code>) commits, and when you ask.
           </li>
           <li>
-            <strong>Selection:</strong> in <code>--mode auto</code>, a serial run picks one candidate uniformly at random. Parallel workers take the oldest available candidate from a shared queue. In <a href="#manual-mode">manual mode</a>, you choose from a menu.
+            <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> turns the plan into candidate lemmas in a shared buffer. Each gets an ID now, but none is evidence yet: one candidate cannot assume another candidate is true.
+          </li>
+          <li>
+            <strong>Selection:</strong> in <code>--mode auto</code>, the worker takes the oldest available candidate from the buffer. In <a href="#manual-mode">manual mode</a>, you choose from a menu.
           </li>
           <li>
             <strong>Prover (<code>prover.md</code>):</strong> drafts a proof and lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) it relies on. Proofs checks the citations first. If one is unknown or suspended, the proof goes back to the prover.
@@ -124,7 +127,7 @@
               <li><code>revise_statement</code> — concrete evidence shows the statement is false or badly posed; rewrite it cleanly under the same ID.</li>
               <li><code>new_lemma</code> — try a smaller lemma first, with a new ID and a fresh attempt budget.</li>
             </ul>
-            After <code>run.max_proof_attempts</code> rounds without acceptance (three by default), the planner sees the statement on its reject list and can try a different route. Rejecting a draft is not a disproof of the statement.
+            After <code>run.max_proof_attempts</code> rounds without acceptance (three by default), the planner and the generator see the statement on their reject list and can try a different route. Rejecting a draft is not a disproof of the statement.
           </li>
         </ol>
 
@@ -165,17 +168,17 @@
           </p>
         </div>
 
-        <h2 id="parallel-mode">Parallel Mode (<code>--parallel N</code>)</h2>
+        <h2 id="workers">Workers (<code>--parallel N</code>)</h2>
         <p>
-          Start in serial mode to follow one argument. If your endpoint can serve several requests at once, <code>--parallel N</code> lets workers pursue different lemmas on the same conjecture. An acceptance by one worker becomes available to the others. Planning and generation count toward the same cap of <code>N</code> simultaneous calls; a free worker takes the first task that’s due:
+          A run starts with one worker, which plans, generates and proves in turn: the easiest way to follow one argument. It keeps one candidate in reserve, so a generator call that comes back empty does not hold up proving. If your endpoint can serve several requests at once, <code>--parallel N</code> lets N workers pursue different lemmas on the same conjecture. An acceptance by one worker becomes available to the others. Planning and generation count toward the same cap of <code>N</code> simultaneous calls; a free worker takes the first task that’s due:
         </p>
         <ol>
-          <li><strong>Plan</strong> (<code>parallel_planner.md</code>): writes a strategic summary and ordered priorities at startup, on operator replan, or every <code>run.replan_every</code> (default <code>5</code>) commits—always from scratch from the current DAG and reject list.</li>
-          <li><strong>Generate</strong> (<code>parallel_lemma_generator.md</code>): restocks the shared buffer with up to <code>k</code> fresh candidate lemmas, reserving slots before calling the model so concurrent generators never overflow the buffer.</li>
-          <li><strong>Prove</strong>: claims the oldest unclaimed lemma under lock and runs the exact same proof engine as serial mode.</li>
+          <li><strong>Plan</strong> (<code>planner.md</code>): writes a strategic summary and ordered priorities at startup, on operator replan, or every <code>run.replan_every</code> (default <code>5</code>) commits—always from scratch from the current DAG and reject list.</li>
+          <li><strong>Generate</strong> (<code>lemma_generator.md</code>): restocks the shared buffer with up to <code>k</code> fresh candidate lemmas, reserving slots before calling the model so concurrent generators never overflow the buffer.</li>
+          <li><strong>Prove</strong>: claims the oldest unclaimed lemma under lock and runs the proof engine described above.</li>
         </ol>
 
-        <p>With a <a href="getting-started.html#backends">default model route</a> configured, try two iterations per worker. Otherwise append the same model flags as for a serial run.</p>
+        <p>With a <a href="getting-started.html#backends">default model route</a> configured, try two iterations per worker. Otherwise append your <code>--host</code> and <code>--model</code> flags.</p>
 <pre><code>proofs run parity --parallel 4 --max-iterations 2</code></pre>
 
         <h3>The <code>N+2k</code> Buffer &amp; Coding Loops</h3>
@@ -187,7 +190,7 @@
 
         <h2 id="manual-mode">Manual Mode</h2>
         <p>
-          Use <code>--mode manual</code> when you have a route in mind and don’t want the next step chosen at random. You take over selection, not verification. For instance, if candidate 2 is the odd-square lemma, <code>2p</code> asks the prover to write its proof; <code>2</code> means you will supply the proof yourself. If a verifier rejects your proof, you see the objection and return to the menu; nothing is added.
+          Use <code>--mode manual</code> when you have a route in mind and don’t want the next step chosen for you. You take over selection, not verification. For instance, if candidate 2 is the odd-square lemma, <code>2p</code> asks the prover to write its proof; <code>2</code> means you will supply the proof yourself. If a verifier rejects your proof, you see the objection and return to the menu; nothing is added.
         </p>
         <p>
           In a terminal, press <code>h</code> during a model call to switch modes at the next selection. At the menu, type <code>a</code> to return to automatic selection. Use <code>--hotkey ''</code> to disable the listener. With <code>--parallel 3 --mode manual</code>, only worker 0 pauses for you; the others keep working.
@@ -196,7 +199,7 @@
           <li><code>1</code>–<code>9</code>: prove that candidate yourself—paste or type your proof (bracketed-paste supported; <code>Alt+Enter</code> or <code>Ctrl+J</code> for newlines, <code>Enter</code> submits) and supply citations as comma-separated IDs or prover JSON. Your proof goes through the exact same three verifiers before entering the DAG.</li>
           <li><code>1p</code>–<code>9p</code>: ask the prover to tackle that candidate.</li>
           <li><code>w</code> / <code>wp</code>: write your own lemma statement and either prove it yourself (<code>w</code>) or hand it to the prover (<code>wp</code>).</li>
-          <li><code>r</code>: discard the shortlist and send the planner back with optional notes.</li>
+          <li><code>r</code>: reject the candidates and send the planner back with optional notes.</li>
           <li><code>q</code>: save the checkpoint cleanly and exit.</li>
         </ul>
 

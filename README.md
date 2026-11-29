@@ -2,10 +2,10 @@
 
 A Python program that drives a small team of LLM agents to iteratively prove
 (or refute) a mathematical conjecture. The agents work in a loop —
-**planner → prover → verifier → reviser** — and accumulate a proof
-as a DAG of lemmas. Which planned lemma is proved next is not an agent's
-call: in `--mode auto` it is picked at random (serial) or taken oldest-first
-from a queue (parallel); in `--mode manual` the operator picks at the menu.
+**planner → lemma generator → prover → verifier → reviser** — and accumulate
+a proof as a DAG of lemmas. Which candidate lemma is proved next is not an
+agent's call: in `--mode auto` the oldest candidate in a shared buffer is
+taken; in `--mode manual` the operator picks at the menu.
 
 The system is distributed and coordinated through git. Several people can
 work on one conjecture: every run appends its lemmas to an append-only stream
@@ -18,25 +18,31 @@ refutation against it, or cites a lemma in either state, is *suspended* and
 is not built on until it is verified again. See
 [Sharing a conjecture](#sharing-a-conjecture).
 
-By default the loop is serial: one lemma in flight at a time. `--parallel N`
-runs N workers side by side around one shared DAG, each planning, generating
-candidate lemmas or proving as the run needs, so that no more than N model
-calls are ever in flight — see [Parallel mode](#parallel-mode).
+A run is N workers around one shared DAG (`--parallel N`, 1 by default),
+each planning, generating candidate lemmas or proving as the run needs, so
+that no more than N model calls are ever in flight — see
+[Workers and the buffer](#workers-and-the-buffer).
 
 ## How it works
 
-Each iteration:
+Between lemmas, each worker takes the most urgent task there is: plan,
+generate or prove (see [Workers and the buffer](#workers-and-the-buffer)).
+With the default single worker, that comes to:
 
-1. **Planner** (`planner.md`) reads the conjecture, the lemmas proved so far,
-   and the most recently rejected lemmas, and proposes
-   `PLANNER_CANDIDATES` (5) candidate lemmas, in no particular order, working either
+1. **Planner** (`planner.md`) reads the conjecture, the
+   lemmas proved so far, and the most recently rejected lemmas, and writes a
+   strategy — a summary and an ordered list of priorities — working either
    toward a proof of the conjecture or — where it looks false — toward a
-   concrete counterexample to it. The code gives each candidate its
-   permanent id as it is proposed (see [Sharing a conjecture](#sharing-a-conjecture)),
-   so no two candidates can collide and none is screened out.
-2. **Selection** picks exactly one candidate:
-   - `--mode auto`: one candidate is picked uniformly at random.
-   - `--mode manual`: a menu appears. Type a number and Enter to prove that
+   concrete counterexample to it. It plans at the start, again every
+   `run.replan_every` (5) commits, and whenever the operator asks.
+2. **Lemma generator** (`lemma_generator.md`) turns the
+   plan into candidate lemmas in a shared buffer. The code gives each
+   candidate its permanent id as it is proposed (see
+   [Sharing a conjecture](#sharing-a-conjecture)), so no two candidates can
+   collide and none is screened out.
+3. **Selection** picks exactly one candidate:
+   - `--mode auto`: the oldest candidate in the buffer.
+   - `--mode manual`: a menu appears, listing the buffer. Type a number and Enter to prove that
      lemma yourself: paste or type your proof and its citations, and it
      goes through the same three verifiers as the prover's (see
      [Proving a lemma yourself](#proving-a-lemma-yourself)). Type `Np` to
@@ -44,9 +50,9 @@ Each iteration:
      also write your own lemma (`w` to prove it yourself, `wp` to have it
      proved) or send the planner back. Nothing enters the DAG without
      passing the verifiers.
-3. **Prover** (`prover.md`) writes a complete, rigorous proof of the chosen
+4. **Prover** (`prover.md`) writes a complete, rigorous proof of the chosen
    lemma, citing only lemmas already in the DAG.
-4. **Verifiers** (`verifier_1.md`, `verifier_2.md`, `verifier_3.md`) check it
+5. **Verifiers** (`verifier_1.md`, `verifier_2.md`, `verifier_3.md`) check it
    adversarially — logic *and* arithmetic. Verification is three atomic
    steps, one per agent; a lemma enters your run's stream only after all
    three have accepted it, and the acceptance is recorded as a certificate in
@@ -54,7 +60,7 @@ Each iteration:
    logic and computations, `verifier_2.md` specializes in logic (definitions,
    cited results, the conclusion), and `verifier_3.md` in computations and
    completeness.
-5. **Reviser** (`reviser.md`) handles a reject, judging the lemma's
+6. **Reviser** (`reviser.md`) handles a reject, judging the lemma's
    difficulty from the rejected proof itself (the *last proof*), which it
    sees alongside the lemmas already proved and the axioms. It
    decides
@@ -64,7 +70,8 @@ Each iteration:
    to prove as stated (decompose it into a smaller lemma — a sub-statement
    the last proof left unjustified, under a new id the code draws — and start
    the prover on that with a fresh budget). After `MAX_PROOF_ATTEMPTS` (default 3) prover
-   rounds the lemma is given up and the planner is asked again. When the
+   rounds the lemma is given up and goes on the reject list the planner and
+   the generator read. When the
    prover instead overflows the context window, the same reviser does the
    same job from the partial proof — see
    [When a call hits the context wall](#when-a-call-hits-the-context-wall).
@@ -78,8 +85,7 @@ candidate attempts it by naming which way in its `settles` field:
 - `conjecture_negation`: that the conjecture is false, by an explicit
   counterexample.
 
-The planner (or, in parallel mode, the lemma generator) attempts the
-conjecture by proposing a candidate with `settles` set; at the manual menu,
+The lemma generator attempts the conjecture by proposing a candidate with `settles` set; at the manual menu,
 write a lemma whose statement is just `conjecture` or
 `conjecture_negation`. Its statement
 is always written by the code, not by the model: the verbatim text of
@@ -97,9 +103,8 @@ both conditions:
   cites, all the way down, is certified and unrefuted.
 
 The test is on the statement, so a proof committed under a renamed id
-(`conjecture_2`) counts too. The serial run checks at the top of every
-iteration and once after the last; a parallel run checks at the start and
-on every commit. Either way, a run stops when a DAG it started from — another
+(`conjecture_2`) counts too. A run checks at the start and on every
+commit, and stops when a DAG it started from — another
 user's pulled file among them — settles the conjecture. Editing `conjecture.md`, or a refutation or repair anywhere
 below the settling lemma, reopens the conjecture on its own. A DAG that
 proves both the conjecture and its negation
@@ -114,8 +119,8 @@ silently voids the grammar — is handled inside `proofs/llm/openai_compat.py`, 
 disables reasoning for exactly the calls that carry a schema.
 
 The prover is never extracted: a reply that does not parse is taken as the
-proof text, verbatim. Every other agent's (the planner's, the verifiers',
-the reviser's, the parallel planner's and generator's, the parser's) goes
+proof text, verbatim. Every other agent's (the planner's, the generator's,
+the verifiers', the reviser's, the librarian's) goes
 to extraction when its reply does not parse. The parse
 (`proofs/loops/json_repair.py`) is forgiving where models commonly slip:
 raw newlines inside a JSON string (a long proof), prose or a sentence of
@@ -339,9 +344,9 @@ API key is never in the file: `api_key_env` names the environment variable
 that holds it, and a file holding an `api_key` is refused — a gitignored
 file is still one `git add -f`, backup or tarball away from being shared.
 
-A route maps a role to a model's name: `planner`, `prover`, `verifier_1`,
-`verifier_2`, `verifier_3`, `coding_verifier`, `reviser`, `parser`,
-`parallel_planner` or `parallel_lemma_generator`, or a glob over them
+A route maps a role to a model's name: `planner`, `lemma_generator`,
+`prover`, `verifier_1`, `verifier_2`, `verifier_3`, `coding_verifier`,
+`reviser` or `librarian`, or a glob over them
 (`verifier_*`). `default` serves every role nothing else routes. Two stages
 of a call can be routed apart from its role: `extract`, the extraction that
 copies a reply into JSON, and `compact`, the summarising pass of a call that
@@ -401,7 +406,7 @@ saying so — the checkpoint is safe, and the run resumes where it stopped —
 rather than retrying a call that cannot succeed.
 
 Each model the command uses — the routes of the roles it calls (`proofs
-parse` the parser's, `proofs verify` the verifiers', `proofs repair`
+library update` the librarian's, `proofs verify` the verifiers', `proofs repair`
 those and the prover's and reviser's, `proofs run` every role's), the
 stages' routes and the fallback — is probed once at startup, before any
 work, and any one that fails its check (above), or whose key variable is
@@ -468,6 +473,10 @@ One command, twelve subcommands:
 | `proofs new NAME` | a directory name | Lays out a blank conjecture, `conjectures/NAME/` under the workspace root: an empty `references/` directory, an empty `conjecture.md` and `comments.md`, and an `axioms.toml` holding only a comment on its format. Refuses a `NAME` that already exists. |
 | `proofs run DIR` | `DIR`, then the loop's options | Runs the proof loop on the conjecture. |
 | `proofs axioms lock\|update DIR` | `DIR` (`update`: `--yes`) | The maintainer's tool: pins `axioms.toml` in `axioms.lock`. `lock` takes new axioms only; `update` also edited and removed ones, after listing the lemmas they affect. See [Axioms](#axioms). |
+| `proofs library update\|build DIR` | `DIR`, then `--no-context` or the backend flags | Index `DIR`'s `references/` for `search_library`: what is new or changed (`update`), or everything from an empty index (`build`). See [The library](#the-library). |
+| `proofs library search DIR QUERY` | `DIR`, the query, `-n N`, `--source NAME` | Prints the passages `search_library` would return for `QUERY`. |
+| `proofs library remove DIR NAME...` | `DIR`, source names | Takes sources whose file has been deleted out of the library (a deleted file's source otherwise stays). |
+| `proofs library status DIR` | `DIR` | The index's size, and what has changed in `references/` since it was built. |
 | `proofs verify DIR LEMMA_ID [--full]` | a conjecture, a lemma id | Verifies the lemma; with `--full`, what it cites too, cited lemmas first. With `--tools ... --run-code`, re-executes the lemma's [computations](#code-tools-sage-python) first, after asking. |
 | `proofs verify DIR --uncertified` | a conjecture | Verifies every [suspended](#suspension) lemma that lacks only a certificate, cited lemmas first. |
 | `proofs repair path_to_refutation` | a refutation file | Repairs the lemma the refutation names. |
@@ -630,7 +639,7 @@ server options.
 | `--route ROLE=NAME` | none | Route a role (or a glob over roles, or the `extract`/`compact` stage) to the model `NAME` in `llm.models`, for this command. Repeatable. See [Model routing](#model-routing). |
 | `--api-key KEY` | none | Sent as `Authorization: Bearer <key>`. Needed for a hosted API; leave unset for a plain local llama-server. |
 | `--backend {auto,llamacpp,openai,anthropic}` | `auto` | Which dialect of the OpenAI-compatible endpoint to speak: the full llama.cpp option set (with thinking suppressed for schema calls), or the standard OpenAI set. `auto` takes the probe's answer; `llamacpp` and `openai` force it, for when the probe can't see the real server. `anthropic` speaks the Anthropic Messages API instead, with `--host` defaulting to `https://api.anthropic.com` — see [Backend](#backend). |
-| `--max-iterations N` | `run.max_iterations`, -1 | Loop iterations before the run stops (per loop in a parallel run). `-1` runs until the conjecture is settled or you interrupt it. See [Settings](#settings). |
+| `--max-iterations N` | `run.max_iterations`, -1 | Loop iterations before the run stops (per loop). `-1` runs until the conjecture is settled or you interrupt it. See [Settings](#settings). |
 | `--max-proof-attempts N` | `run.max_proof_attempts`, 3 | Prover rounds per lemma before it is given up. `-1` never gives a lemma up. |
 | `--max-rejected-lemmas N` | `run.max_rejected_lemmas`, 4 | How many of the most recently rejected lemmas — ones that went through every prover round without being proved — the planning agents are shown, by statement only. `0` shows none. |
 | `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which does not take `--max-proof-attempts`). |
@@ -645,8 +654,8 @@ server options.
 | `--unsandboxed-code` | off | Run code without the sandbox (where bubblewrap is unavailable). Scripts then run with your permissions, network and files. |
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
 | `--resume RUN_ID` | off | Continue the given run from its checkpoint. |
-| `--parallel [N]` | off | Run N workers in parallel around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once. Bare `--parallel` is N=1. `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Parallel mode](#parallel-mode). |
-| `--ctx-budget N` | 65536 | The most one call may take, prompt plus generation, in tokens: each loop's share of the server (a parallel run holds up to N × this), and how long a model may think before its trace is compacted. Never sent to the server; each call's `max_tokens` is sized from it. The server's own window (llama.cpp's `-c` per slot, vLLM's `--max-model-len`, SGLang's `--context-length`), where the probe reads it, caps it. Where nothing is read, budgeting above the server's window is caught at once from the server's 400, which names its real limit and the `--ctx-budget` to re-run with. A model in `llm.models` takes a `ctx_budget` field instead (it was `num_ctx`). |
+| `--parallel N` | 1 | Run N workers around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once. `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Workers and the buffer](#workers-and-the-buffer). |
+| `--ctx-budget N` | 65536 | The most one call may take, prompt plus generation, in tokens: each loop's share of the server (a run with `--parallel N` holds up to N × this), and how long a model may think before its trace is compacted. Never sent to the server; each call's `max_tokens` is sized from it. The server's own window (llama.cpp's `-c` per slot, vLLM's `--max-model-len`, SGLang's `--context-length`), where the probe reads it, caps it. Where nothing is read, budgeting above the server's window is caught at once from the server's 400, which names its real limit and the `--ctx-budget` to re-run with. A model in `llm.models` takes a `ctx_budget` field instead (it was `num_ctx`). |
 | `--mode {auto,manual}` | `auto` | Automated selection vs. manual menu at the planning step. |
 | `--hotkey KEY` | `h` | Keystroke that toggles auto/manual mid-run (pass `''` to disable). |
 | `--verbose / --no-verbose` | on | Console logging. |
@@ -670,13 +679,10 @@ built on it yet.
 | `popular` | the lemmas the most unsuspended lemmas cite |
 
 Every other strategy shows `--window-size` lemmas; ties go to the
-more recent. The lemmas are chosen when the planner starts and held until
-it next starts: in a serial run the prover and the reviser are shown the
-planner's choice. The parallel lemma generator chooses again on every call,
-since plans are written only every few commits. In a parallel run each
-loop's prover chooses again when it starts, as a repair's does, and its
-reviser is shown the same lemmas; a serial run's prover chooses for itself
-only under `relevance`, once per lemma. Every lemma shown carries the ids
+more recent. The lemmas are chosen when the planner starts. The lemma
+generator chooses again on every call, since plans are written only every
+few commits. Each loop's prover chooses again when it starts, as a
+repair's does, and its reviser is shown the same lemmas. Every lemma shown carries the ids
 of the lemmas it cites. The prompt therefore holds a bounded number of
 statements however large the DAG grows: of every other proved lemma it says
 only how many there are, and nothing of how the shown ones were chosen.
@@ -703,15 +709,19 @@ Neither returns a suspended lemma, and search leaves out the lemmas the
 prompt already shows in full. When the window holds every lemma, no tool
 is sent.
 
+A third, `search_library`, searches the conjecture's [library](#the-library)
+rather than the DAG, and is offered whenever the library has an index.
+
 Each tool is a plug-in in its own package under `proofs/tools/`
-(`lookup_lemmas/`, `search_lemmas/`, `run_code/`), listed in a registry in
+(`lookup_lemmas/`, `search_lemmas/`, `search_library/`, `run_code/`), listed in a registry in
 `proofs/tools/__init__.py`; for every agent call each one decides whether
 to offer itself. A tool is a name, a JSON Schema for its arguments, a
 handler, a hint (what the prompt tells the model about it) and its own
 round limit (`proofs/tools/base.py`). `reason()` runs the loop — at most
 `tools.max_rounds` (8) rounds per call unless a tool asks for more,
-`tools.max_lookup` (10) lemmas per lookup and `tools.max_search` (5) per
-search (see [Settings](#settings)) —
+`tools.max_lookup` (10) lemmas per lookup, `tools.max_search` (5) per
+search and `tools.max_library` (3) passages per library search (see
+[Settings](#settings)) —
 using native tool calls where the server supports them and a JSON protocol
 otherwise (`--tool-mode`). The tools' hints are added to the
 task only while the tools are offered: once they are closed (rounds spent,
@@ -889,7 +899,7 @@ effect and where each value came from.
 | --- | --- | --- |
 | `code.timeout` | 600 | Seconds one execution may run. |
 | `code.memory` | 8G | Memory one execution may hold, all its processes together. |
-| `code.jobs` | 1 | Code job slots on this machine, shared by every proofs command on it: a serial run, `verify` or `repair` with `--tools` takes one, a parallel run one per [coding loop](#coding-loops). |
+| `code.jobs` | 1 | Code job slots on this machine, shared by every proofs command on it: `verify` or `repair` with `--tools` takes one, `proofs run` one per [coding loop](#coding-loops). |
 | `code.threads` | 1 | Threads one execution is told to use (OpenMP, BLAS, Sage); as many as you pass. |
 | `code.max_tasks` | 32 | Processes and threads one execution may have at once: a guard against a runaway fork. It counts threads, so keep it above `code.threads`. |
 | `code.output_cap` | 1M | Bytes of output one execution may write. |
@@ -971,7 +981,7 @@ in the same file and a merge is only ever additions.
 | `computations/<user_id>/<run_id>/*.jsonl`, `code/<user_id>/<run_id>/` | that run: its code executions, and the scripts its lemmas rest on | yes |
 | `refutations/<user_id>--<run_id>--<hex>--<verifier>--<time>.json` | a stored-proof check (`verify`, `repair`, or a citation recheck); deleted when answered or pruned | yes |
 | `checkpoints/<user_id>/<run_id>/` | that user's runs: the checkpoint and the run's lock | no (gitignored) |
-| `references/`, `comments.md` | each user, locally | no (gitignored) |
+| `references/`, `library/`, `comments.md` | each user, locally (`proofs library update` writes `library/`) | no (gitignored) |
 
 Each command reads every run's streams as one complete DAG, once, when it
 starts — computing every hash, and reading every certificate and refutation
@@ -1207,19 +1217,19 @@ Prune reports counts, not lemma ids, since one prune can touch tens of
 thousands of lemmas: how many it removed and why, compacted, kept for a
 live run or for the next prune, and left alone as forks (naming one).
 
-## Parallel mode
+## Workers and the buffer
 
-`--parallel N` runs N workers concurrently, and N is every model call the
-run makes at once: there is no separate planner or generator thread.
+`proofs run` runs N workers concurrently (`--parallel N`, 1 by default),
+and N is every model call the run makes at once: there is no separate planner or generator thread.
 Between lemmas, each worker takes the most urgent task there is:
 
 1. **plan** — write the shared strategy, when one is due and no other
    worker is writing it;
 2. **generate** — write a batch of candidate lemmas into the buffer, when
    it runs low;
-3. **prove** — claim the oldest lemma in the buffer and run the same engine
-   the serial run uses on it — prover, the three verifiers, reviser — then
-   go back for the next task.
+3. **prove** — claim the oldest lemma in the buffer and run the proof engine
+   on it — prover, the three verifiers, reviser — then go back for the next
+   task.
 
 Every worker reads and writes the same DAG.
 
@@ -1228,24 +1238,26 @@ proofs run conjectures/algebra_example --parallel 2
 proofs run conjectures/algebra_example --parallel 3 --mode manual
 ```
 
-A bare `--parallel` is N=1: one worker that plans, generates and proves in
-turn. The loops never work on the same lemma — the buffer below makes that
+With the default N=1, one worker plans, generates and proves in turn. It
+keeps one candidate in reserve in the buffer, so a generator call that
+comes back empty, and waits for its retry, does not hold up proving. The
+loops never work on the same lemma — the buffer below makes that
 impossible — a worker that has spent its budget stops on its own (the others
 take the planning and generating from there), and the run ends when the
 last worker out stops.
 
 ### Coding loops
 
-With `--tools`, a parallel run takes one **code job slot** per loop that
+With `--tools`, a run takes one **code job slot** per loop that
 may run code. `code.jobs` (see [Limits](#limits)) is the number of slots on
 the machine, shared by every proofs command running on it — a slot is a
 lock file in `$XDG_RUNTIME_DIR/proofs/slots/`, held until the command
 exits — so `--parallel 3` with `code.jobs` 2 and no other run in progress
 gets two **coding loops** (loop-0 and loop-1) and one loop without code,
 whose prover, reviser and verifiers are never offered `run_code`. A
-command that finds every slot taken says so: a parallel run goes on with
-no coding loops; a serial run, `proofs verify` or `proofs repair` with
-`--tools` stops, since its one loop needs one.
+command that finds every slot taken says so: `proofs run` goes on with no
+coding loops; `proofs verify` or `proofs repair` with `--tools` stops,
+since its one loop needs one.
 
 The lemma generator is told how many coding loops there are, and may mark
 a candidate `"computation": true` when proving it needs a computer search
@@ -1264,7 +1276,8 @@ fixed buffer — the possible-lemma list — of **N+2k slots**: room for the N
 claimed lemmas and two batches, one being used up while the next is written.
 k is the most candidates one generator call is asked for, set by the
 context window: 4 at 64K, two more for each doubling and two fewer for each
-halving (2 at 32K, 6 at 128K), at least 1 and at most N. A few candidates
+halving (2 at 32K, 6 at 128K), at least 1 and at most N — so a single
+worker writes one candidate per call, into a buffer of three slots. A few candidates
 per call leave the generator room to think about and search for each one.
 
 A generate task reserves its slots before it calls the model, so generators
@@ -1293,7 +1306,7 @@ draws for it. Every id is drawn once, so two loops never commit under one.
 
 ### The planner and the generator
 
-- **Planner** (`proofs/agents/parallel/parallel_planner.md`) sets direction, not
+- **Planner** (`proofs/agents/planner.md`) sets direction, not
   lemmas: a strategy summary and an ordered list of priorities — which gaps
   in the DAG to close next, and why. A plan is written at the start,
   whenever the operator asks, and once `run.replan_every` (5) lemmas have
@@ -1301,7 +1314,7 @@ draws for it. Every id is drawn once, so two loops never commit under one.
   list, never from the plan before it. The buffer is left as it is: its lemmas were written from
   the old plan, and the loops still take them; no new batch is written while
   a new plan is on its way.
-- **Generator** (`proofs/agents/parallel/parallel_lemma_generator.md`) turns the
+- **Generator** (`proofs/agents/lemma_generator.md`) turns the
   plan into concrete candidate lemmas, k at most per call. It sees the
   conjecture, the plan, the lemma window of the DAG — chosen afresh on every
   call, so it takes in the lemmas proved since the plan (searching and
@@ -1328,9 +1341,10 @@ run.
 ### Manual mode and the hotkey
 
 `--mode manual` takes the place of **loop-0**: the operator sits at loop-0's
-menu while loops 1..N-1 run unattended. The menu shows the shared buffer —
-each lemma marked with the loop that has claimed it — and everything the
-serial menu can do works the same: prove a lemma yourself (the verifiers
+menu while loops 1..N-1 run unattended (with the default single worker,
+loop-0 is the whole run). The menu shows the shared buffer — each lemma
+marked with the loop that has claimed it — and from it you can prove a
+lemma yourself (the verifiers
 check it before it goes into the shared DAG), send one through the proving
 pipeline, write your own, or reject the buffer and send the planner back
 (the menu returns once the new plan is in; a plan another worker was
@@ -1344,14 +1358,13 @@ next time.
 
 ### Checkpointing and resuming
 
-A parallel run writes a **version-2** checkpoint in its run's directory:
+A run writes a **version-2** checkpoint in its run's directory:
 one slot per loop, each holding that loop's iteration budget and its lemma
 in flight (or none) at the step it reached, plus the shared reject list,
 the steering plan and the buffer — the waiting candidates and which loop
-has claimed each. It is written atomically after every step. A serial (v1)
-and a parallel (v2) checkpoint are not interchangeable: a parallel run
-ignores a serial run's checkpoint and the other way round, so `--fresh`
-starts the other kind of run.
+has claimed each. It is written atomically after every step. A version-1
+checkpoint, left by the serial run of earlier versions, is ignored and
+replaced on the next write.
 
 Re-run the same command with the same `--parallel N` to resume: every
 loop's budget continues rather than resets, the saved plan steers the run
@@ -1372,10 +1385,9 @@ out wherever you choose. The repository:
 ```
 proofs/
   agents/              # default agent prompts, installed with the package
-    planner.md  prover.md  verifier_1/2/3.md  reviser.md   # one reviser for rejects and overflows
-    parallel/                                    # parallel-mode prompts
-      parallel_planner.md  parallel_lemma_generator.md
-    parsing.md                                   # the old references parser's prompt (kept for the library)
+    planner.md  lemma_generator.md               # the plan, and candidate lemmas from it
+    prover.md  verifier_1/2/3.md  reviser.md     # one reviser for rejects and overflows
+    library.md                                   # the librarian: context and keywords for library passages
     coding.md                                    # the run_code contract, shown with --tools
     coding_verifier.md                           # the fourth check, for proofs with computations
   cli/
@@ -1383,7 +1395,7 @@ proofs/
     flags.py           # flags shared by run and repair (lemma window, tool mode)
   core/                # the engine: the DAG, its hashes and validity records, the run
     context.py         # the Context every part of a command is handed (no module globals)
-    startup.py         # proofs run: flags, the backend, the run, then the serial or parallel loop
+    startup.py         # proofs run: flags, the backend, the run, then the workers
     streams.py         # the append-only JSONL streams: writing, reading, rewriting (prune)
     dag.py             # building the DAG from every run's streams, committing lemmas to yours
     checkpoint.py      # runs (ids, locks) and their checkpoints
@@ -1411,8 +1423,7 @@ proofs/
     schemas.py         # response schemas
     proof.py           # the proof loop: prover -> verifiers -> reviser
     verifiers.py       # one verification step
-    serial.py          # the serial run
-    parallel.py        # the parallel run: buffer, scheduler, N workers
+    parallel.py        # the run: buffer, scheduler, N workers
     manual.py          # manual mode: the menu, the operator's own proof
     mode.py            # the auto/manual toggle
     verify.py, repair.py  # proofs verify, proofs repair
@@ -1431,6 +1442,7 @@ proofs/
     base.py            # Tool, ToolSet and the two tool-calling protocols
     lookup_lemmas/     # reading a proved lemma by id
     search_lemmas/     # finding proved lemmas by words or citations; index.py, the search index
+    search_library/    # searching the library's passages (never offered to verifiers)
     run_code/
       tool.py          # the run_code tool
       setup.py         # --tools: checking tools and limits, the sandbox relaunch
@@ -1443,8 +1455,11 @@ proofs/
   axioms/
     __init__.py        # axioms.toml and axioms.lock: reading, checking, the budget
     command.py         # proofs axioms lock | update
-  references/
-    parsing.py         # the format-2 references parser, not wired in: the library's starting point
+  library/
+    __init__.py        # the library's index (SQLite FTS5 on disk) and its search
+    chunking.py        # cutting a source into passages
+    contents.py        # library/CONTENTS.md, the generated table of contents
+    command.py         # proofs library update | build | remove | search | status
   export/
     latex.py           # the LaTeX export
     graph.py           # the citation graph's layout: rows, order, sizes, colours
@@ -1476,6 +1491,7 @@ conjectures/
     checkpoints/<user_id>/<run_id>/  # gitignored: each run's checkpoint and lock
     refutations/           # committed: one file per rejection by verify or repair (created on first write)
     references/            # gitignored: this machine's source material (the library, not citable)
+    library/               # gitignored: the library's index (index.sqlite) and its CONTENTS.md
     axioms.toml            # committed: the results proofs may cite without proving
     axioms.lock            # committed with it: what proofs axioms lock/update pinned
     comments.md            # optional, gitignored: this user's private notes for the planner
@@ -1501,7 +1517,7 @@ directory, and is created if it is not there):
   and [run settings](#settings), set to the built-in defaults for you to
   edit, and the [model routes](#model-routing) as blank fields to fill in;
 - it writes the proofs block of `DIR/.gitignore`: the rules that keep each
-  user's local files — `references/`, `comments.md`, checkpoints, lock and
+  user's local files — `references/`, `library/`, `comments.md`, checkpoints, lock and
   temp files, `.env` — out of git. The block sits between
   `# >>> proofs >>>` and `# <<< proofs <<<`; an existing block is replaced
   in place, a `.gitignore` without one has it appended, and lines outside
@@ -1634,10 +1650,10 @@ On a terminal, `proofs run` keeps one compact block at the bottom of the
 screen, redrawn in place. On top are the last three log lines, each with
 the agent that logged it and, in a column of its own, what kind of line it
 is: `tool call`, `accept`, `reject`, `commit`, `compaction`, `warning` or
-`error`, each in its own colour. A message of several lines (a shortlist, a
+`error`, each in its own colour. A message of several lines (a plan, a
 traceback) shows its first line and `...`. Under them is one line about the run (the conjecture, the
 model, the run id, the iteration, how long it has been going) and one row
-per agent — the serial run's loop, or each worker of a parallel run — with
+per agent — each worker of the run — with
 what it is doing (`planner`, `generator`, `prover`, `verifier 2`,
 `reviser`, `waiting for work`, ...), the lemma it is on, the prover
 round, how long it has been at it, and the last thing that happened to it
@@ -1693,11 +1709,13 @@ A saved proof that no longer stands (a citation that stopped resolving, a
 script gone from the scratch directory) sends the round back to the prover
 at no cost to its budget. Only the interrupted call itself is lost.
 
-A bad checkpoint degrades instead of crashing: an unreadable or incoherent
-one is discarded and the run starts fresh; a checkpoint whose in-flight
-lemma is already in the DAG drops only the in-flight part and resumes as a
-normal iteration; one whose iteration stands past `--max-iterations` is
-reported and kept — raise the budget and re-run to continue from it.
+A bad checkpoint degrades instead of crashing: an unreadable one, one of
+another version, or one written with a different `--parallel N` is ignored
+and the run starts fresh from the DAG (the checkpoint is replaced on its
+first write); a malformed in-flight record restarts only that loop; an
+in-flight lemma already in the DAG drops only the in-flight part; and a
+loop whose budget is spent stops at once — raise `--max-iterations` and
+re-run to continue.
 
 ### Settings
 
@@ -1715,16 +1733,17 @@ takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 
 | Key | Default | Flag | Meaning |
 | --- | --- | --- | --- |
-| `run.max_iterations` | -1 | `--max-iterations` | Loop iterations before the run stops; per loop in a parallel run. `-1` runs until the conjecture is settled or the run is interrupted. |
+| `run.max_iterations` | -1 | `--max-iterations` | Loop iterations before the run stops; per loop. `-1` runs until the conjecture is settled or the run is interrupted. |
 | `run.max_proof_attempts` | 3 | `--max-proof-attempts` | Prover rounds one iteration may spend on a lemma. |
 | `run.max_rejected_lemmas` | 4 | `--max-rejected-lemmas` | Rejected lemmas the planning agents are shown. |
-| `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Parallel mode: restarts in a row of a crashed thread before it is given up. |
+| `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Restarts in a row of a crashed thread before it is given up. |
 | `run.citation_recheck_base` | 2 | `--citation-recheck-base` | Direct citation check probability `p^(-d)`; `1` always, `-1` off. |
-| `run.replan_every` | 5 | `--replan-every` | Parallel mode: lemmas committed under a plan before the next is due. `-1` re-plans only when the operator asks. |
+| `run.replan_every` | 5 | `--replan-every` | Lemmas committed under a plan before the next is due. `-1` re-plans only when the operator asks. |
 | `tools.max_rounds` | 8 | `--max-tool-rounds` | Tool rounds one agent call may spend before it must answer. |
 | `tools.code_rounds` | 8 | `--max-code-rounds` | The same, for a call offered `run_code`. |
 | `tools.max_lookup` | 10 | `--max-lookup` | Lemmas one `lookup_lemmas` call may return. |
 | `tools.max_search` | 5 | `--max-search` | Lemmas one `search_lemmas` call may return. |
+| `tools.max_library` | 3 | `--max-library` | Passages one `search_library` call may return. |
 | `llm.max_retries` | 3 | `--max-retries` | Attempts at one model call. |
 | `llm.max_compaction_passes` | 2 | `--max-compaction-passes` | Compaction-and-resume passes one truncated call may get. |
 
@@ -1784,10 +1803,84 @@ How the run uses them:
 A conjecture with no `axioms.toml`, or one holding only comments, runs with
 no axioms section in any prompt.
 
-The `references/` directory beside `conjecture.md` is separate: each
-machine's own source material (notes, papers, conversations), gitignored
-and never cited. It is reserved for the library, background the agents will
-be able to search but not cite.
+The `references/` directory beside `conjecture.md` is separate: the
+[library](#the-library), background the agents can search but never cite.
+
+### The library
+
+The library is a conjecture's source material — papers, lecture notes, long
+LLM conversations, threads copied from MathOverflow — that the agents can
+search as background: definitions, techniques, arguments, examples. Drop
+the files into `references/` (LaTeX, markdown or plain text, at any depth;
+PDFs and images are skipped) and index them:
+
+```sh
+proofs library update algebra_example              # index what is new or changed
+proofs library update algebra_example --no-context # the same, without a model
+proofs library build algebra_example               # start the index over
+proofs library remove algebra_example old-notes.tex  # drop a source whose file is gone
+proofs library search algebra_example "Wedderburn cyclic degree 3"
+proofs library status algebra_example              # size, and what changed since
+```
+
+`update` cuts each source into passages of about 600 tokens, numbered from
+1 in order
+(`proofs/library/chunking.py`): at headings where there are some (markdown
+`#`, LaTeX `\section` and its kin, never inside a code fence), keeping a
+theorem with the proof that follows it, at paragraphs otherwise, and at
+line or sentence ends inside an overlong block such as a conversation turn.
+Unless `--no-context`, the **librarian** model (`proofs/agents/library.md`,
+the `librarian` route) then writes, for each passage, a sentence or two
+placing it in its source and a few search keywords in standard words and
+notation, a few passages per call. That context is what lets a search for
+"Hilbert 90" find a passage that only says "the usual vanishing". The
+index is SQLite's FTS5 over each passage's text, context and section, in
+`library/index.sqlite`, ranked by BM25 with the context counting double.
+
+`update` is incremental: a source is re-indexed only when its contents
+change (or it lacks context and the model is there), and a passage whose
+text is unchanged keeps the context it had, so editing a long file asks the
+librarian only about what changed. Each source is saved as soon as it is
+done; an interrupted update loses only the one it was on.
+
+The index keeps each source's whole text, so **deleting a file from
+`references/` does not remove it from the library**: a large file can be
+indexed and then cleared off the disk. Such a source stays until
+`proofs library remove DIR NAME`, which refuses a source whose file is
+still there (the next update would add it back). `build` cuts every source
+again, from its file or, when the file is gone, from the copy the index
+kept.
+
+**`library/CONTENTS.md`** is the library's table of contents, rewritten by
+`update`, `build` and `remove`: for each source, its passage count, hash,
+when it was indexed, whether its file is still on disk, and its outline:
+each heading (the chunker's path of headings above each passage) with the
+range of passages under it, nested, and each passage under no heading (a
+chat transcript, or text before the first heading) named by the first
+sentence of its context, or its first line without one. It is generated:
+editing it changes nothing. `references/` and `library/` are both
+gitignored: each machine indexes its own sources, and nothing in the
+library is shared or reaches the DAG.
+
+**How the agents use it.** `search_library` is offered to the planner, the
+lemma generator, the prover and the reviser whenever
+the index has passages — never to a verifier, which judges a proof by the
+statements it cites. It has three modes: a `query` searches, everywhere or
+in one `source`; a `source` and `passage` number read passages, `count` of
+them in a row, so an agent can page backward or forward from a result that
+starts or stops mid-argument; a `source` alone returns its outline, as
+`CONTENTS.md` shows it, to find a section's passages. Passages come back
+whole (source, passage number and how many the source has, section,
+context, text), at most `tools.max_library` (3) per call; a search pages on
+with `offset`.
+Its hint, in the prompt only while it is offered, tells the agent that a
+passage is background that may be wrong and is never cited: proofs cite
+proved lemmas and axioms only. The prover and the reviser are told that a
+result they need from a passage must be proved in full where it is used;
+the planning agents, that a result worth having should be proposed as a
+candidate lemma, stated so it stands on its own, so that once proved it
+can be cited. A run notes once when `references/` has changed since the
+last update, or has sources but no index.
 
 ### Comments (private hints to the planner)
 
@@ -1795,14 +1888,11 @@ A conjecture directory may hold a `comments.md` beside its
 `conjecture.md`: free-form notes on possible approaches to a proof or a
 counterexample — routes to try, objects or theorems worth using, or dead
 ends to avoid. No tooling touches it; you just edit it. On every planning
-step the loop hands the file's contents to the planner verbatim as a
-**Human comments** section, and `proofs/agents/planner.md` tells the planner how
-to read it: weigh the suggestions — when a comment points at a viable route
-the state of the proof allows, one of the five candidates should be a
-concrete version of it — but treat them as suggestions, not instructions,
-since a comment may be mistaken or stale. In a parallel run the steering
-planner reads the comments the same way, turning a viable one into one of
-its priorities; the note telling it how is added to its prompt only when
+step the run hands the file's contents to the planner verbatim as a
+**Human comments** section, and the planner is told how to read it: weigh
+the suggestions — turning a viable one into one of its priorities — but
+treat them as suggestions, not instructions, since a comment may be
+mistaken or stale. The note telling it how is added to its prompt only when
 there is a `comments.md` (and the note on the axioms only when it is
 shown axioms).
 

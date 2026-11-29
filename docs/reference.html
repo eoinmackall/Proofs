@@ -103,7 +103,7 @@
               <tr><td><code>proofs config [--global] KEY [VALUE]</code></td><td>Read, set, or remove <code>user.id</code>, <code>user.name</code>, and <code>user.email</code> in <code>~/.config/proofs/config</code>. Use <code>--list</code> to see current values.</td></tr>
               <tr><td><code>proofs init [DIR]</code></td><td>Initialize a workspace: creates <code>conjectures/</code>, <code>.proofs</code>, <code>.proofs-local.json</code> (defaults, plus blank model entries and routes to fill in), and updates the managed <code>.gitignore</code> block.</td></tr>
               <tr><td><code>proofs new NAME</code></td><td>Create <code>conjectures/NAME/</code> with a blank statement and notes, an empty <code>references/</code> directory, and an <code>axioms.toml</code> holding only a comment on its format. An existing name is refused.</td></tr>
-              <tr><td><code>proofs run DIR [FLAGS]</code></td><td>Run the serial or <code>--parallel N</code> proving loop on a conjecture.</td></tr>
+              <tr><td><code>proofs run DIR [FLAGS]</code></td><td>Run the proving loop on a conjecture, with one worker or <code>--parallel N</code>.</td></tr>
               <tr><td><code>proofs verify DIR LEMMA_ID [--full]</code></td><td>Check a stored lemma. Add <code>--full</code> to check everything it depends on, <code>--tools ... --run-code</code> to rerun its scripts, or <code>--parallel N</code> to run verifier checks in parallel.</td></tr>
               <tr><td><code>proofs verify DIR --uncertified</code></td><td>Verify every suspended lemma whose only fault is a missing certificate, from the roots up.</td></tr>
               <tr><td><code>proofs repair PATH_TO_REFUTATION</code></td><td>Re-verify or re-prove a refuted lemma and repair affected dependents up the DAG.</td></tr>
@@ -114,6 +114,9 @@
               <tr><td><code>proofs limits DIR</code></td><td>Display active <code>code.*</code> limits and which config layer each value came from.</td></tr>
               <tr><td><code>proofs tools lock|check DIR</code></td><td><code>lock</code> writes <code>tools.lock</code> from <code>flake.nix</code> via <code>nix eval</code>; <code>check</code> verifies installed tools and sandbox availability.</td></tr>
               <tr><td><code>proofs axioms lock|update DIR</code></td><td>Maintainer tool: pin <code>axioms.toml</code> in <code>axioms.lock</code>. <code>lock</code> takes new axioms only; <code>update</code> also edited and removed ones, after listing the lemmas they affect (<code>--yes</code> to skip the question).</td></tr>
+              <tr><td><code>proofs library update|build DIR</code></td><td>Index the conjecture’s <code>references/</code> for <code>search_library</code>: new and changed files (<code>update</code>) or everything from scratch (<code>build</code>). <code>--no-context</code> skips the librarian model; otherwise backend flags or the <code>librarian</code> route pick it.</td></tr>
+              <tr><td><code>proofs library search DIR QUERY</code></td><td>Print the passages <code>search_library</code> would return (<code>-n N</code> for more). <code>proofs library status DIR</code> shows the index’s size and what changed since it was built.</td></tr>
+              <tr><td><code>proofs library remove DIR NAME...</code></td><td>Take sources whose file was deleted from <code>references/</code> out of the library; until then they stay. <code>update</code>, <code>build</code> and <code>remove</code> rewrite the generated <code>library/CONTENTS.md</code>.</td></tr>
               <tr><td><code>proofs migrate [DIR]</code></td><td>Rewrite an older workspace as format 3: format-1 per-user files as streams, and format 2’s <code>references.md</code> as <code>axioms.toml</code> (cited references become axioms; the rest move to <code>references/migrated_references.md</code>). Stop any run on it, commit or back up the workspace first, and review the rewritten files before sharing.</td></tr>
             </tbody>
           </table>
@@ -143,7 +146,7 @@
               <tr><td><code>--effort LEVEL</code></td><td>server default</td><td>Reasoning effort (<code>low</code>/<code>medium</code>/<code>high</code>/<code>xhigh</code>/<code>max</code> on Anthropic; <code>none</code>–<code>xhigh</code> on OpenAI-compat).</td></tr>
               <tr><td><code>--route ROLE=NAME</code></td><td>none</td><td>Repeatable. Route a role, glob (<code>verifier_*</code>), stage (<code>extract</code>, <code>compact</code>), or <code>fallback</code> to a model in <code>llm.models</code>. Routing any verifier routes the rest, <code>coding_verifier</code> included.</td></tr>
               <tr><td><code>--with-fallback</code></td><td>off</td><td>If a call runs out of quota or retries, try it on <code>llm.routes.fallback</code> (or <code>default</code>). The next call uses its usual model.</td></tr>
-              <tr><td><code>--parallel [N]</code></td><td>off</td><td>On <code>run</code>: N workers share one graph (omitting N selects one parallel-mode worker). On <code>verify</code>/<code>repair</code>: N is required after the flag; up to N checks run at once on the same lemma.</td></tr>
+              <tr><td><code>--parallel N</code></td><td><code>1</code></td><td>On <code>run</code>: N workers share one graph. On <code>verify</code>/<code>repair</code>: up to N checks run at once on the same lemma.</td></tr>
               <tr><td><code>--mode {auto,manual}</code></td><td><code>auto</code></td><td>Automated candidate selection, or <a href="structure.html#manual-mode">manual mode</a> (<code>manual</code>): an interactive menu.</td></tr>
               <tr><td><code>--hotkey KEY</code></td><td><code>h</code></td><td>Keystroke toggling automatic/manual mode mid-run (<code>''</code> disables).</td></tr>
               <tr><td><code>--strategy NAME[,DIAL]</code></td><td><code>recent</code></td><td>Lemma window selection: <code>recent</code>, <code>random,BETA</code>, <code>depth,JITTER</code>, <code>breadth</code>, <code>relevance</code>, or <code>popular</code>.</td></tr>
@@ -177,16 +180,17 @@
               <tr><th>Key</th><th>Default</th><th>CLI Flag</th><th>Meaning</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>run.max_iterations</code></td><td><code>-1</code></td><td><code>--max-iterations</code></td><td>Iterations before stopping (per worker in parallel mode); <code>-1</code> runs until settled or interrupted.</td></tr>
+              <tr><td><code>run.max_iterations</code></td><td><code>-1</code></td><td><code>--max-iterations</code></td><td>Iterations before stopping (per worker); <code>-1</code> runs until settled or interrupted.</td></tr>
               <tr><td><code>run.max_proof_attempts</code></td><td><code>3</code></td><td><code>--max-proof-attempts</code></td><td>Prover rounds per lemma before giving up.</td></tr>
               <tr><td><code>run.max_rejected_lemmas</code></td><td><code>4</code></td><td><code>--max-rejected-lemmas</code></td><td>Recent rejected statements shown to planning agents (<code>0</code> hides; bounded, no <code>-1</code>).</td></tr>
-              <tr><td><code>run.max_loop_restarts</code></td><td><code>3</code></td><td><code>--max-loop-restarts</code></td><td>Parallel mode: consecutive restarts of a crashed worker before retiring it.</td></tr>
-              <tr><td><code>run.replan_every</code></td><td><code>5</code></td><td><code>--replan-every</code></td><td>Parallel mode: lemmas committed under a plan before replanning. With <code>-1</code>, replan only on request.</td></tr>
+              <tr><td><code>run.max_loop_restarts</code></td><td><code>3</code></td><td><code>--max-loop-restarts</code></td><td>Consecutive restarts of a crashed worker before retiring it.</td></tr>
+              <tr><td><code>run.replan_every</code></td><td><code>5</code></td><td><code>--replan-every</code></td><td>Lemmas committed under a plan before replanning. With <code>-1</code>, replan only on request.</td></tr>
               <tr><td><code>run.citation_recheck_base</code></td><td><code>2</code></td><td><code>--citation-recheck-base</code></td><td>Base <code>p</code> for <code>p<sup>-d</sup></code> direct citation audits (<code>1</code> always, <code>-1</code> off).</td></tr>
-              <tr><td><code>tools.max_rounds</code></td><td><code>8</code></td><td><code>--max-tool-rounds</code></td><td>Tool rounds per call for <code>search_lemmas</code> / <code>lookup_lemmas</code>.</td></tr>
+              <tr><td><code>tools.max_rounds</code></td><td><code>8</code></td><td><code>--max-tool-rounds</code></td><td>Tool rounds per call for <code>search_lemmas</code> / <code>lookup_lemmas</code> / <code>search_library</code>.</td></tr>
               <tr><td><code>tools.code_rounds</code></td><td><code>8</code></td><td><code>--max-code-rounds</code></td><td>Tool rounds per call when <code>run_code</code> is offered.</td></tr>
               <tr><td><code>tools.max_lookup</code></td><td><code>10</code></td><td><code>--max-lookup</code></td><td>Max lemmas returned per <code>lookup_lemmas</code> call.</td></tr>
               <tr><td><code>tools.max_search</code></td><td><code>5</code></td><td><code>--max-search</code></td><td>Max lemmas returned per <code>search_lemmas</code> call.</td></tr>
+              <tr><td><code>tools.max_library</code></td><td><code>3</code></td><td><code>--max-library</code></td><td>Max passages returned per <code>search_library</code> call.</td></tr>
               <tr><td><code>llm.max_retries</code></td><td><code>3</code></td><td><code>--max-retries</code></td><td>Retry attempts on transient model call errors.</td></tr>
               <tr><td><code>llm.max_compaction_passes</code></td><td><code>2</code></td><td><code>--max-compaction-passes</code></td><td>Maximum times to summarize the reasoning and continue a reply that reaches the context limit.</td></tr>
               <tr><td><code>llm.models</code> / <code>llm.routes</code></td><td>blank template</td><td><code>--route</code></td><td>Define models by name and choose which roles and stages use them. <code>proofs init</code> creates <code>local</code> and <code>openai_compatible</code> entries with preset backends. Blank fields and routes (<code>""</code> or <code>null</code>) count as unset.</td></tr>
@@ -230,6 +234,7 @@ conjectures/
     axioms.toml, axioms.lock             # committed: citable unproved results, pinned
     flake.nix, flake.lock, tools.lock    # optional, committed: reproducible code tools
     references/                          # gitignored: your source material (not citable)
+    library/                             # gitignored: its search index and CONTENTS.md
     comments.md                          # gitignored: private planner notes
     checkpoints/&lt;user&gt;/&lt;run&gt;/            # gitignored: atomic checkpoints &amp; locks
     scratch/&lt;user&gt;/&lt;run&gt;/                # gitignored: in-flight scripts</code></pre>

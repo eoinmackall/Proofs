@@ -1,4 +1,5 @@
-"""Multi-agent proof loop: planner -> prover -> verifier -> reviser -> DAG.
+"""Multi-agent proof loop: planner -> lemma generator -> prover -> verifier
+-> reviser -> DAG.
 
 Design note on thinking vs. structured output
 ---------------------------------------------
@@ -17,10 +18,9 @@ two halves:
 The reasoning stage stays schema-free, because that is exactly where the
 model needs to think.
 
-All six agent prompts (planner.md, prover.md, verifier_1.md,
-verifier_2.md, verifier_3.md and reviser.md) instruct the model to emit
-strict JSON directly, so each
-response is first
+The agent prompts (planner.md, lemma_generator.md,
+prover.md, verifier_1.md, verifier_2.md, verifier_3.md and reviser.md)
+instruct the model to emit strict JSON directly, so each response is first
 parsed as-is; the extraction stage only runs as a fallback when the model
 fails to comply. The prover never round-trips through a second model call at
 all: its JSON is parsed locally and, failing that, the reasoning content is
@@ -47,15 +47,15 @@ Ctrl-C costs the interrupted call and nothing before it. --fresh starts a
 new run instead, and --resume RUN_ID continues a given one. When the
 conjecture is settled (resolution.py) the run's checkpoint is deleted.
 
-Planning is a shortlist, not a decision
----------------------------------------
-The planner proposes PLANNER_CANDIDATES (5) lemmas per iteration rather than
-one, in no particular order, and something downstream picks exactly one. In
---mode auto the pick is random: one candidate is chosen uniformly at random
-(select_lemma). The parallel run's equivalent is the buffer, which the proof
-loops drain oldest-first. Every candidate is given its permanent id by the
-code when it is proposed (core.dag.new_lemma_id), so no two can collide and
-none needs screening.
+Planning is a strategy, not a lemma
+-----------------------------------
+proofs run is N workers (--parallel N, 1 by default) around one shared DAG
+(loops/parallel.py). The planner writes a strategy and ordered priorities,
+again every run.replan_every commits; the lemma generator turns them into
+candidate lemmas in a shared buffer; and in --mode auto each worker proves
+the oldest candidate it may claim. Every candidate is given its permanent
+id by the code when it is proposed (core.dag.new_lemma_id), so no two can
+collide and none needs screening.
 
 Proving is a loop, not a single pass
 ------------------------------------
@@ -160,10 +160,9 @@ the verifiers the statements of the ones a proof cites.
 
 A conjecture directory may also carry a comments.md beside its
 conjecture.md: free-form operator notes on possible approaches to a proof or
-a counterexample. The loop reads it once and hands it to the planner verbatim
-on every iteration as a "Human comments" section — the planner is told to
-treat it as suggestions to weigh (a viable suggested route should get one of
-the five candidates), not as instructions. No other agent sees the file, and
+a counterexample. The run reads it once and hands it to the planner verbatim
+on every call as a "Human comments" section — the planner is told to treat
+it as suggestions to weigh, not as instructions. No other agent sees the file, and
 a directory without one runs without the section. The file is gitignored and
 never committed or shared: each user keeps their own.
 
@@ -210,7 +209,6 @@ from ..loops.parallel import run_parallel
 from ..loops.models import attach as attach_models
 from ..loops.models import build as build_models
 from ..loops.reasoning import _fail_context_length, _fail_quota
-from ..loops.serial import run_loop
 from ..tools.run_code.setup import add_code_flags, setup_code
 from ..ui import live
 from ..ui.input import HotKey
@@ -222,6 +220,13 @@ from .checkpoint import RunError, attach_run, open_run
 from .context import Context, Paths
 from .dag import _warn_suspended
 from .interrupts import _on_sigint
+
+
+def _positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{n} is not a positive count")
+    return n
 
 
 def main(
@@ -276,23 +281,22 @@ def main(
     )
     parser.add_argument(
         "--parallel",
-        type=int,
-        nargs="?",
-        const=1,
-        default=None,
+        type=_positive,
+        default=1,
         metavar="N",
         help=(
-            "Run N proof loops in parallel, steered by one planner and one "
-            "lemma generator sharing one DAG. The manual mode, when set, "
-            "takes the place of one of the loops (loop-0). "
-            "Bare --parallel is N=1."
+            "Run N workers around one shared DAG, each planning, generating "
+            "candidate lemmas or proving as the run needs, so the run makes "
+            "at most N model calls at once (default: 1). The manual mode, "
+            "when set, takes the place of one of the workers (loop-0)."
         ),
     )
     parser.add_argument(
         "--mode", choices=("auto", "manual"), default=DEFAULT_MODE,
-        help="auto: the loop picks a lemma from the planner's shortlist and "
-             "runs unattended (default). manual: the shortlist is put to you at "
-             "every planning step. Switchable mid-run either way.",
+        help="auto: each worker takes the oldest candidate lemma in the "
+             "buffer and runs unattended (default). manual: loop-0 puts the "
+             "buffer to you before each lemma it starts. Switchable mid-run "
+             "either way.",
     )
     parser.add_argument(
         "--hotkey", default=HOTKEY_KEYS,
@@ -403,8 +407,8 @@ def main(
     elif ctx.run.mode == "manual":
         ctx.ui.log("mode=manual — you pick the lemma at every planning step.", args.verbose)
 
-    # Ctrl-C writes the checkpoint from the safe-boundary state in
-    # ctx.run.live_state and exits 130; a second Ctrl-C force-quits. Installed
+    # Ctrl-C writes the checkpoint from the shared state (ctx.run.parallel)
+    # and exits 130; a second Ctrl-C force-quits. Installed
     # now, once the paths exist, so the handler can always write.
     signal.signal(
         signal.SIGINT, lambda signum, frame: _on_sigint(ctx, signum, frame)
@@ -412,10 +416,7 @@ def main(
 
     ctx.ui.start()
     try:
-        if args.parallel is not None:
-            run_parallel(ctx, max(1, args.parallel), verbose=args.verbose)
-        else:
-            run_loop(ctx, verbose=args.verbose)
+        run_parallel(ctx, args.parallel, verbose=args.verbose)
     except llm.ContextLengthError as e:
         _fail_context_length(ctx, e)
         sys.exit(1)

@@ -121,9 +121,8 @@ RETRY_AFTER_CAP_SECONDS = 300
 # certificate records one model for the whole check. VERIFIER_ROLE stands
 # for them all where a verifier's model is recorded or compared.
 ROLES = (
-    "planner", "prover", "verifier_1", "verifier_2", "verifier_3",
-    "coding_verifier", "reviser", "parser", "parallel_planner",
-    "parallel_lemma_generator",
+    "planner", "lemma_generator", "prover", "verifier_1", "verifier_2",
+    "verifier_3", "coding_verifier", "reviser", "librarian",
 )
 VERIFIER_ROLES = ("verifier_1", "verifier_2", "verifier_3", "coding_verifier")
 VERIFIER_ROLE = VERIFIER_ROLES[0]
@@ -377,10 +376,10 @@ def _context_length_message(
 def _fail_context_length(ctx, e: "llm.ContextLengthError",
                          stop: Any = None) -> None:
     """Run-level handling of a server context 400: one loud message per
-    run, then the stop the caller names (parallel mode stops the shared
-    state; serial mode exits from main instead). The checkpoint is
-    untouched — it holds the last safe boundary, which is exactly where a
-    re-run with a corrected --ctx-budget should resume from. Logged
+    run, then the stop the caller names (a worker stops the shared
+    state). The checkpoint is untouched — it holds the last safe boundary,
+    which is exactly where a re-run with a corrected --ctx-budget should
+    resume from. Logged
     unconditionally: a fatal the operator must see is not verbose noise.
     The message names the model whose server refused (e.model, set by
     _chat), once per model."""
@@ -818,10 +817,9 @@ def _incomplete_report(
 
 
 # How the status board names a role (Context.status): the agent's prompt
-# name, without the parallel-mode prefixes.
+# name, shortened where it is long.
 _ROLE_LABELS = {
-    "parallel_planner": "planner",
-    "parallel_lemma_generator": "generator",
+    "lemma_generator": "generator",
 }
 
 

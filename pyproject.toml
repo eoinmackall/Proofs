@@ -26,5 +26,5 @@ include = ["proofs*"]
 # The default agent prompts, installed beside the code (workspace.agents_dir),
 # and the HTML export's page and the KaTeX it inlines (export/html.py).
 [tool.setuptools.package-data]
-proofs = ["agents/*.md", "agents/parallel/*.md", "export/page/*",
+proofs = ["agents/*.md", "export/page/*",
           "export/vendor/katex/*", "export/vendor/katex/fonts/*"]

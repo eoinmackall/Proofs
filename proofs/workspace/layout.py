@@ -21,6 +21,7 @@ Layout:
         checkpoints/<user_id>/<run_id>/  <- gitignored: each run's checkpoint and lock (checkpoint.py)
         refutations/               <- committed: one file per rejection, created on first write
         references/                <- gitignored: this machine's source material for the library
+        library/index.sqlite       <- gitignored: the library's index, built by proofs library update
         axioms.toml                <- committed: the results proofs may cite unproved (proofs/axioms)
         axioms.lock                <- committed with it: what proofs axioms lock/update pinned
         comments.md                <- optional, gitignored: this user's notes, passed to the planner
@@ -36,7 +37,7 @@ Layout:
         conjecture.md
 
     proofs/agents/                 <- inside the package, installed with it
-      planner.md  prover.md  verifier_1/2/3.md  reviser.md  <- default prompts
+      planner.md  lemma_generator.md  prover.md  verifier_1/2/3.md  reviser.md  ...  <- default prompts
 
 Three decisions worth flagging, all changeable:
 
@@ -65,6 +66,8 @@ Three decisions worth flagging, all changeable:
     axioms.toml disagrees with its lock. references/ is each machine's own
     source material — notes, papers, conversations — gitignored and never
     cited: background the agents may read, not results they may invoke.
+    proofs library update indexes it into library/ (also gitignored), and
+    the planning and proving agents search it with search_library.
 """
 
 from __future__ import annotations
@@ -77,6 +80,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import settings
 from .. import axioms as axioms_mod
+from .. import library as library_mod
 from ..tools.run_code import limits
 
 CONJECTURES_ROOT = "conjectures"
@@ -107,17 +111,16 @@ COMMENTS_FILENAME = "comments.md"
 SCRATCH_DIRNAME = "scratch"
 AGENTS_DIR = "agents"
 # Every prompt the loop can load, and therefore every per-conjecture override
-# that is meaningful. parsing.md is the standalone parser's (parsing.py's).
+# that is meaningful. library.md is the librarian's (proofs library update).
 # The three verifier_*.md files are the three atomic verification steps
 # (VERIFIER_AGENTS in validity/steps.py).
 #
 # Each entry maps the lookup name (what Paths.prompt_paths is keyed by, and what a
 # per-conjecture override file is called) to the path the default lives at,
-# relative to the package's agents/. The parallel-mode agents keep their own
-# subdirectory on disk but stay flat in the map, so an override is always
-# just "drop a file next to conjecture.md" whatever the agent is.
+# relative to the package's agents/.
 PROMPT_FILES: Dict[str, str] = {
     "planner.md": "planner.md",
+    "lemma_generator.md": "lemma_generator.md",
     "prover.md": "prover.md",
     "verifier_1.md": "verifier_1.md",
     "verifier_2.md": "verifier_2.md",
@@ -125,9 +128,7 @@ PROMPT_FILES: Dict[str, str] = {
     "coding_verifier.md": "coding_verifier.md",
     "reviser.md": "reviser.md",
     "coding.md": "coding.md",
-    "parsing.md": "parsing.md",
-    "parallel_planner.md": "parallel/parallel_planner.md",
-    "parallel_lemma_generator.md": "parallel/parallel_lemma_generator.md",
+    "library.md": "library.md",
 }
 
 
@@ -157,8 +158,10 @@ GITIGNORE_RULES = """\
 # markers, so put your own rules outside them.
 #
 # Source material is each machine's own: background the agents may read,
-# never cited, never committed. (The axioms, axioms.toml, are committed.)
+# never cited, never committed (the axioms, axioms.toml, are committed);
+# and so is the library index proofs library update builds from it.
 conjectures/*/references/
+conjectures/*/library/
 # Each user's private notes for the planner: never committed or shared,
 # so every user keeps their own (README, "Comments").
 conjectures/*/comments.md
@@ -422,7 +425,7 @@ def resolve(
     """
     root = conjecture_dir(name, project_root)
     conjecture = root / CONJECTURE_FILENAME
-    # load_file() returns "" for a missing file, which run_loop() reports as
+    # load_file() returns "" for a missing file, which run_parallel() reports as
     # "conjecture is empty" — true but misleading. Checking here means a typo
     # in the directory name says so.
     workspace_root = find_root(root)
@@ -485,6 +488,9 @@ def describe(paths: RunPaths) -> str:
         lines.append(
             f"  references={paths.references_dir.name}/ ({n_files} source file(s))"
         )
+    index = paths.root / library_mod.LIBRARY_DIRNAME / library_mod.INDEX_FILENAME
+    if index.is_file():
+        lines.append(f"  library={index.parent.name}/{index.name} (search_library)")
     if paths.axioms.is_file():
         try:
             n = len(axioms_mod.read(paths.axioms))

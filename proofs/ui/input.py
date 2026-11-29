@@ -229,7 +229,7 @@ _SHIFT_ENTER = ("\x1b[13;2u", "\x1b[27;2;13~")
 
 # The terminal settings read_block replaced, while it holds the terminal
 # raw: restored by read_block itself, or — when the process exits from
-# another thread while the read is blocked (Ctrl-C in a parallel run exits
+# another thread while the read is blocked (Ctrl-C in proofs run exits
 # from the main thread) — by the atexit hook below, so the shell is never
 # left without echo.
 _RAW_SAVED: Optional[Tuple[int, Any]] = None

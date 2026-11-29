@@ -8,7 +8,6 @@ import sys
 import threading
 
 from ..tools.run_code import execution
-from .checkpoint import save_checkpoint
 
 COMMIT_WAIT_SECONDS = 30
 
@@ -16,8 +15,9 @@ COMMIT_WAIT_SECONDS = 30
 @contextlib.contextmanager
 def _commit_section(ctx):
     """Hold off Ctrl-C while an accepted lemma is committed and certified
-    (see RunState.commit_cond). In the serial run an interrupt that arrived inside
-    is replayed when the section ends."""
+    (see RunState.commit_cond). In proofs repair, which commits on the main
+    thread, an interrupt that arrived inside is replayed when the section
+    ends (RunState.deferred_interrupt)."""
     with ctx.run.commit_cond:
         ctx.run.commits_in_progress += 1
     try:
@@ -33,11 +33,8 @@ def _commit_section(ctx):
             )
             if replay:
                 ctx.run.sigint_pending = False
-        if replay:
-            if ctx.run.deferred_interrupt is not None:
-                ctx.run.deferred_interrupt()
-            else:
-                _interrupt_serial(ctx)
+        if replay and ctx.run.deferred_interrupt is not None:
+            ctx.run.deferred_interrupt()
 
 
 def _raise_interrupt() -> None:
@@ -70,9 +67,10 @@ def _on_sigint(ctx, signum, frame) -> None:
     """Ctrl-C: write the checkpoint, then exit 130 like the shell expects.
 
     A second Ctrl-C force-exits without waiting on the file. The checkpoint
-    is written from ctx.run.live_state — the last step run_loop() reached —
-    so an interrupt mid-LLM-call loses only that call: the next run re-runs
-    the interrupted prover round, not the whole iteration.
+    is a snapshot of the shared state (ParallelState), which every loop
+    keeps at its last step, so an interrupt mid-LLM-call loses only that
+    call: the next run re-runs the interrupted prover round, not the whole
+    lemma.
     """
     ctx.run.sigint_count += 1
     # Code executions run in their own session, where the terminal's
@@ -83,68 +81,33 @@ def _on_sigint(ctx, signum, frame) -> None:
         ctx.ui.close()
         ctx.ui.log("\nForced exit.", err=True)
         os._exit(130)
-    if ctx.run.parallel is not None:
-        # Parallel mode: the shared state is the checkpoint. Ask every thread
-        # to stop at its next boundary, let any commit in progress finish
-        # (its lemma and its certificate land together), snapshot the whole
-        # run under the state lock, and exit; the daemon threads die with
-        # the process and the next run resumes from the snapshot.
-        ctx.run.parallel.request_stop()
-        ctx.ui.log("\nInterrupted — writing checkpoint...", err=True)
-        with ctx.run.commit_cond:
-            if ctx.run.commits_in_progress:
-                ctx.ui.log(
-                    f"   waiting for {ctx.run.commits_in_progress} lemma commit(s) "
-                    f"to finish (Ctrl-C again to force)...",
-                    err=True,
-                )
-            ctx.run.commit_cond.wait_for(
-                lambda: ctx.run.commits_in_progress == 0, timeout=COMMIT_WAIT_SECONDS
-            )
-        ctx.run.parallel.write_checkpoint()
-        ctx.ui.log(
-            f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run the same "
-            f"command to resume where this run stopped.",
-            err=True,
-        )
+    if ctx.run.parallel is None:
+        # Interrupted before the loops started: nothing has happened since
+        # the checkpoint (if any) was last written.
+        ctx.ui.log("\nInterrupted before the run's loops started; nothing "
+                   "new to checkpoint.", err=True)
         sys.exit(130)
-    if ctx.run.commits_in_progress:
-        # Serial mode: the handler runs on the main thread, which is inside
-        # the commit section itself, so it cannot wait for it — it defers,
-        # and the section replays the interrupt as it ends.
-        ctx.run.sigint_pending = True
-        ctx.ui.log(
-            "\nInterrupted — finishing the commit of the accepted lemma "
-            "first (Ctrl-C again to force)...",
-            err=True,
-        )
-        return
-    _interrupt_serial(ctx)
-
-
-def _interrupt_serial(ctx) -> None:
-    """The serial interrupt: write the checkpoint from ctx.run.live_state and exit
-    130."""
+    # The shared state is the checkpoint. Ask every thread to stop at its
+    # next boundary, let any commit in progress finish (its lemma and its
+    # certificate land together), snapshot the whole run under the state
+    # lock, and exit; the daemon threads die with the process and the next
+    # run resumes from the snapshot.
+    ctx.run.parallel.request_stop()
     ctx.ui.log("\nInterrupted — writing checkpoint...", err=True)
-    state = ctx.run.live_state
-    if (
-        state["iteration"] is not None
-        and state["rejected_lemmas"] is not None
-        and ctx.paths.checkpoint_file
-    ):
-        save_checkpoint(
-            ctx,
-            state["iteration"],
-            state["rejected_lemmas"],
-            state["in_flight"],
-            plan=state.get("plan"),
-            verbose=False,
+    with ctx.run.commit_cond:
+        if ctx.run.commits_in_progress:
+            ctx.ui.log(
+                f"   waiting for {ctx.run.commits_in_progress} lemma commit(s) "
+                f"to finish (Ctrl-C again to force)...",
+                err=True,
+            )
+        ctx.run.commit_cond.wait_for(
+            lambda: ctx.run.commits_in_progress == 0, timeout=COMMIT_WAIT_SECONDS
         )
-        ctx.ui.log(
-            f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run the same "
-            f"command to resume where this run stopped.",
-            err=True,
-        )
-    else:
-        ctx.ui.log("   (no checkpoint state yet — nothing written)", err=True)
+    ctx.run.parallel.write_checkpoint()
+    ctx.ui.log(
+        f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run the same "
+        f"command to resume where this run stopped.",
+        err=True,
+    )
     sys.exit(130)

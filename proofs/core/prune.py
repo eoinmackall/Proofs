@@ -75,7 +75,7 @@ def _pending_check_ids(root: Path) -> Set[str]:
 
 def _needed_scratch(checkpoint: Path) -> Set[str]:
     """The code directories a run's checkpoint still needs: each in-flight
-    loop's (serial and parallel shapes alike)."""
+    loop's (a version-1 file the removed serial run left is read too)."""
     try:
         data = json.loads(checkpoint.read_text(encoding="utf-8"))
     except (OSError, ValueError):

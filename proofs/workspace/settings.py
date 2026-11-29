@@ -18,25 +18,27 @@ overrides, and need not exist. The keys:
 
     run.max_iterations        loop iterations before the run stops; -1 runs
                               until the conjecture is settled or the run is
-                              interrupted. In a parallel run, per loop.
+                              interrupted. Per loop.
     run.max_proof_attempts    prover rounds one iteration may spend on a
                               lemma before it is given up and re-planned
     run.max_rejected_lemmas   how many of the most recently rejected lemmas
                               the planner is shown
-    run.max_loop_restarts     parallel mode: restarts in a row of a crashed
+    run.max_loop_restarts     restarts in a row of a crashed
                               thread before it is given up for the run
-    run.replan_every          parallel mode: lemmas committed under a plan
+    run.replan_every          lemmas committed under a plan
                               before the next is due; -1 re-plans only when
                               the operator asks
     run.citation_recheck_base probability base for direct citation rechecks
                               in proofs run; 1 always, -1 disabled
     tools.max_rounds          tool rounds one agent call may spend before it
-                              must answer (lookup_lemmas, search_lemmas)
+                              must answer (lookup_lemmas, search_lemmas,
+                              search_library)
     tools.code_rounds         the same, for a call offered run_code: a
                               computation is written, run, read and
                               corrected, so it needs more
     tools.max_lookup          lemmas one lookup_lemmas call may return
     tools.max_search          lemmas one search_lemmas call may return
+    tools.max_library         passages one search_library call may return
     llm.max_retries           attempts at one model call
     llm.max_compaction_passes compaction-and-resume passes one truncated call
                               may get before its partial work is handed on
@@ -78,6 +80,7 @@ DEFAULTS: Dict[str, int] = {
     "tools.code_rounds": 8,
     "tools.max_lookup": 10,
     "tools.max_search": 5,
+    "tools.max_library": 3,
     "llm.max_retries": 3,
     "llm.max_compaction_passes": 2,
 }
@@ -108,12 +111,11 @@ ROUTING_TEMPLATE: Dict[str, Any] = {
     ROUTES_KEY: {
         "default": "",
         "planner": "",
+        "lemma_generator": "",
         "prover": "",
         "verifier_*": "",
         "reviser": "",
-        "parser": "",
-        "parallel_planner": "",
-        "parallel_lemma_generator": "",
+        "librarian": "",
         "extract": "",
         "compact": "",
         "fallback": "",
@@ -132,6 +134,7 @@ FIELDS: Dict[str, str] = {
     "tools.code_rounds": "code_tool_rounds",
     "tools.max_lookup": "max_lookup",
     "tools.max_search": "max_search",
+    "tools.max_library": "max_library",
     "llm.max_retries": "llm_max_retries",
     "llm.max_compaction_passes": "max_compaction_passes",
 }
@@ -164,6 +167,7 @@ class Settings:
     code_tool_rounds: int = DEFAULTS["tools.code_rounds"]
     max_lookup: int = DEFAULTS["tools.max_lookup"]
     max_search: int = DEFAULTS["tools.max_search"]
+    max_library: int = DEFAULTS["tools.max_library"]
     llm_max_retries: int = DEFAULTS["llm.max_retries"]
     max_compaction_passes: int = DEFAULTS["llm.max_compaction_passes"]
     # The lemma window (loops/strategies.py): the strategy and its dial,
@@ -201,6 +205,7 @@ FLAGS: Dict[str, str] = {
     "tools.code_rounds": "--max-code-rounds",
     "tools.max_lookup": "--max-lookup",
     "tools.max_search": "--max-search",
+    "tools.max_library": "--max-library",
     "llm.max_retries": "--max-retries",
     "llm.max_compaction_passes": "--max-compaction-passes",
 }

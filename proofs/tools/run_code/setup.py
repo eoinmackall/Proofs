@@ -104,6 +104,7 @@ def setup_code(
     code = Code()
     if args.tools is None:
         return code
+    # proofs run --parallel N (always set there; absent on verify / repair).
     parallel = getattr(args, "parallel", None)
     # proofs verify / repair --parallel: a slot for each verifier that may
     # run a script at the same time as another (at most the four steps).
@@ -163,9 +164,9 @@ def setup_code(
         ui.log("warning: --unsandboxed-code: scripts the agents write run "
                "with your permissions, network and files", err=True)
     # The machine-wide job slots: one per loop that may run code, at most
-    # code.jobs across every proofs process on this machine. A serial run
-    # (or verify, or repair) needs its one; a parallel run takes what it
-    # can, and its other loops run without code. Parallel verifiers take
+    # code.jobs across every proofs process on this machine. verify and
+    # repair need their one; proofs run takes what it can, and its other
+    # loops run without code. Parallel verifiers take
     # what they can too, at least one: with fewer slots than verifiers,
     # their scripts wait their turn (Runner's semaphore).
     wanted = max(1, parallel) if parallel is not None else verifiers

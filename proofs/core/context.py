@@ -19,8 +19,8 @@ Its pieces:
               (Code)
     run       state the whole process shares and mutates: the mode, the
               hotkey, the interrupt bookkeeping, the locks (RunState)
-    loop      the calling thread's own state (LoopState): each thread of
-              a parallel run works on its own copy of the Context, made
+    loop      the calling thread's own state (LoopState): each worker
+              thread of proofs run works on its own copy of the Context, made
               by for_loop(), which shares every other piece
     ui        where output goes (ui.plain.PlainUI unless a renderer is
               installed)
@@ -98,15 +98,8 @@ class RunState:
     # The mode toggle (ui.input.HotKey); a listener that never fires
     # until proofs run starts one.
     hotkey: Any = field(default_factory=_null_hotkey)
-    # The latest safe-boundary state of a serial run, for the SIGINT
-    # handler.
-    live_state: Dict[str, Any] = field(default_factory=lambda: {
-        "iteration": None,
-        "rejected_lemmas": None,
-        "in_flight": None,
-        "plan": None,
-    })
-    # The live ParallelState, or None outside a parallel run.
+    # The live ParallelState, or None before proofs run starts its loops
+    # (and in verify and repair).
     parallel: Any = None
     # The interrupt bookkeeping (core.interrupts).
     sigint_count: int = 0
@@ -125,12 +118,9 @@ class RunState:
     # started the first time search_lemmas is offered and kept up to date
     # by the commits; None until then.
     search_index: Any = None
-    # The lemma window the planning agents were last shown
-    # (loops/strategies.py), chosen when the planner starts: the parallel
-    # lemma generator is shown the same one, and so, in a serial run, are
-    # the prover and the reviser (window_from_planner).
-    planning_window: Any = None
-    window_from_planner: bool = False
+    # Whether the conjecture's library can be searched (tools/search_library),
+    # looked up the first time an agent could be offered it; None until then.
+    library: Any = None
     # The once-a-run notes already given (by what each is about).
     said: Set[str] = field(default_factory=set)
     # The run's stream writers, by kind (core.dag.writer), and every lemma id
@@ -149,11 +139,10 @@ class LoopState:
     """The calling thread's own state."""
 
     # The agent this thread is, as the status board names its row: "main"
-    # for a serial run, verify or repair; "loop-N" for the workers of a
-    # parallel run.
+    # for verify or repair; "loop-N" for the workers of proofs run.
     agent: str = "main"
     # Whether this thread's loop may run code (the first code.loops loops
-    # of a parallel run).
+    # of proofs run).
     code_loop: bool = True
     # The code directory of the proof loop this thread is running
     # (tools/run_code/files.py); None outside one.

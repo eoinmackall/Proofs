@@ -1,7 +1,7 @@
 """Tools the agents can call, and which of them an agent call is offered.
 
 Each tool is a plug-in in a package of its own (lookup_lemmas/,
-search_lemmas/, run_code/):
+search_lemmas/, search_library/, run_code/):
 an object with a name and an offer(ctx, call) that returns the Tool to offer
 the call described by call (Call), or None. The registry below lists them;
 offered() asks each in turn, and a call offered nothing carries no tools at
@@ -18,6 +18,7 @@ from .base import NO_ROOM, Tool, ToolSet, cut_to_budget
 from .lookup_lemmas import LookupLemmas
 from .run_code.tool import RunCode
 from .search_lemmas import SearchLemmas
+from .search_library import SearchLibrary
 
 __all__ = [
     "Call", "NO_ROOM", "Tool", "ToolPlugin", "ToolSet", "cut_to_budget",
@@ -29,8 +30,8 @@ class Call:
     """One agent call, as the tools see it when they decide whether to offer
     themselves."""
 
-    # The agent's role: "planner", "parallel_planner",
-    # "parallel_lemma_generator", "prover", "reviser", "verifier", ...
+    # The agent's role: "planner", "lemma_generator",
+    # "prover", "reviser", "verifier", ...
     role: str
     # The agent's own name, when its role is shared ("verifier_1", …,
     # "coding_verifier" for the role "verifier"); "" when it is the role.
@@ -81,4 +82,5 @@ def offered(ctx: Any, call: Call) -> Optional[ToolSet]:
 
 register(LookupLemmas())
 register(SearchLemmas())
+register(SearchLibrary())
 register(RunCode())

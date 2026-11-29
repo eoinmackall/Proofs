@@ -5,7 +5,6 @@ axioms, and fitting a prompt into the context window.
 from __future__ import annotations
 
 import json
-import random
 import textwrap
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
@@ -23,12 +22,6 @@ from .reasoning import (
 # request a server accepted and then dropped must not stall the run longer.
 # This is the longest gap between bytes received (requests' read timeout),
 # and on a non-streaming call that is the whole generation.
-
-# How many lemmas the planner shortlists per iteration. Raising this costs
-# planner tokens and, in manual mode, attention; five is about as many
-# candidates as can be compared without re-reading the conjecture.
-PLANNER_CANDIDATES = 5
-
 
 def agent_tools(
     ctx,
@@ -337,29 +330,6 @@ def candidate(ctx, raw: Any, conjecture: str) -> Optional[Dict[str, Any]]:
     return {"id": new_lemma_id(ctx), **pinned}
 
 
-def planner_candidates(ctx, planner_res: Dict[str, Any], conjecture: str) -> List[Dict[str, Any]]:
-    """Normalise a planner reply into a list of candidate lemmas, each
-    under a new id (candidate()), at most PLANNER_CANDIDATES of them.
-
-    Accepts the single-lemma shape as well, so a conjecture directory holding
-    an old per-conjecture planner.md override keeps working: it simply gets a
-    shortlist of length one, and every path below treats that as a shortlist
-    that happens to be short.
-    """
-    raw = planner_res.get("candidate_lemmas")
-    if not isinstance(raw, list):
-        single = planner_res.get("next_lemma")
-        raw = [single] if isinstance(single, dict) else []
-    out: List[Dict[str, Any]] = []
-    for item in raw:
-        cand = candidate(ctx, item, conjecture)
-        if cand is not None:
-            out.append(cand)
-        if len(out) >= PLANNER_CANDIDATES:
-            break
-    return out
-
-
 def _wrap(text: str, indent: str = "      ", width: int = 78) -> str:
     return textwrap.fill(
         " ".join(str(text).split()),
@@ -373,12 +343,8 @@ def render(
     shortlist: Sequence[Tuple[Dict[str, Any], List[str]]],
     plan_summary: str = "",
 ) -> str:
-    """The candidate list, printed the same way in both modes: each
-    candidate with its notes (a parallel run's "claimed by loop-1").
-
-    Automation logs it so that a run you walk away from still leaves a record
-    of the four roads not taken.
-    """
+    """The candidate list on the manual menu: each candidate with its notes
+    ("claimed by loop-1")."""
     out: List[str] = []
     if plan_summary:
         out.append(_wrap(f"Strategy: {plan_summary}", indent="  "))
@@ -387,29 +353,6 @@ def render(
         out.append(f"  [{i}] {cand.get('id', '?')}{flag}")
         out.append(_wrap(cand.get("statement", "(no statement)")))
     return "\n".join(out)
-
-
-def log_candidates(
-    ctx,
-    candidates: List[Dict[str, Any]],
-    plan_summary: str,
-    verbose: bool,
-) -> None:
-    """Print the shortlist in automation too, not just when a human is asked.
-
-    A run you walked away from should still leave a record of the four roads
-    not taken; without it the log shows a decision and none of the choice.
-    """
-    ctx.ui.log("Planner shortlist:", verbose)
-    ctx.ui.log(render([(c, []) for c in candidates], plan_summary), verbose)
-
-
-def select_lemma(ctx, usable: List[Dict[str, Any]], verbose: bool) -> Dict[str, Any]:
-    """Pick, uniformly at random, one of the candidates."""
-    chosen = random.choice(usable)
-    if len(usable) > 1:
-        ctx.ui.log(f"Picked {chosen['id']} at random from {len(usable)} candidates.", verbose)
-    return chosen
 
 
 def _build_axiom_blocks(
@@ -423,8 +366,7 @@ def _build_axiom_blocks(
     short by construction (proofs axioms caps it, axioms.BUDGET_TOKENS),
     and an axiom must be pushed, not left to be searched for — a model
     trained before a result was proved would never think to look it up.
-    The serial run and the parallel threads share these strings; they are
-    read-only once built.
+    The worker threads share these strings; they are read-only once built.
     """
     axioms = ctx.dag.axioms
     if not axioms:
@@ -451,8 +393,7 @@ def _build_axiom_blocks(
 def _build_comments_block(ctx) -> str:
     """comments.md, if the operator left one: free-form notes on possible
     approaches to a proof or counterexample, handed to the planner verbatim
-    on every iteration. The planner is the only agent that reads it, and an
-    absent file degrades to the pre-comments prompt, the way no axioms
+    on every call. An absent file degrades to the pre-comments prompt, the way no axioms
     leaves out the axiom blocks."""
     comments = load_file(ctx.paths.comments_file)
     return (

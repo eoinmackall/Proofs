@@ -16,6 +16,11 @@
     proofs tools check DIR            check DIR's declared tools and the sandbox
     proofs axioms lock DIR            pin DIR's new axioms in axioms.lock (maintainer)
     proofs axioms update DIR          also pin edited or removed axioms [--yes]
+    proofs library update DIR         index DIR's references/ for search_library
+    proofs library build DIR          the same, from an empty index
+    proofs library remove DIR NAME    drop a source whose file is gone
+    proofs library search DIR QUERY   what search_library returns for QUERY
+    proofs library status DIR         the index's size, and what has changed
 
 A workspace is the directory proofs init marks with a .proofs file, found
 by walking up from the current directory (workspace.find_root); main()
@@ -98,6 +103,7 @@ from ..export import command as export_command
 from ..loops import repair, verify
 from ..axioms import AxiomsError
 from ..axioms import command as axioms_cmd
+from ..library import command as library_cmd
 from ..tools.run_code import codetools, sandbox
 from ..tools.run_code import setup as code_setup
 from ..tools.run_code import limits as limits_mod
@@ -143,7 +149,7 @@ def _positive(text: str) -> int:
 
 def _add_parallel_flag(sp: argparse.ArgumentParser) -> None:
     """--parallel N: how many of a lemma's verifiers verify and repair run
-    at once. Not args.parallel, which setup_code reads as a parallel run's
+    at once. Not args.parallel, which setup_code reads as proofs run's
     loop count."""
     sp.add_argument(
         "--parallel", type=_positive, default=1, metavar="N",
@@ -307,6 +313,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true",
                    help="update: accept edited and removed axioms without asking.")
     p.set_defaults(func=_cmd_axioms, parser=p)
+
+    p = sub.add_parser(
+        "library",
+        help="Index DIR's references/ for search_library, or search the index.",
+        description=(
+            "update: index what is new or changed in DIR's references/ "
+            "(LaTeX, markdown, plain text) into DIR/library/, cut into "
+            "passages, each with a line of context and search keywords from "
+            "the librarian model (the \"librarian\" route, or the backend "
+            "flags after DIR); --no-context indexes without a model. build: "
+            "the same from an empty index. A source whose file is deleted stays "
+            "in the library; remove NAME... takes it out. search QUERY: what "
+            "search_library returns for QUERY. status: the index's size and "
+            "what has changed since it was built. update, build and remove "
+            "rewrite DIR/library/CONTENTS.md, the table of contents. The index "
+            "is this machine's, and gitignored."
+        ),
+    )
+    p.add_argument("action", choices=("update", "build", "remove", "search", "status"))
+    p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
+    p.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    p.set_defaults(func=_cmd_library, parser=p)
 
     p = sub.add_parser(
         "verify",
@@ -787,6 +815,12 @@ def _cmd_axioms(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     if args.yes and args.action != "update":
         parser.error("--yes is for update")
     sys.exit(axioms_cmd.run(args.action, root, yes=args.yes))
+
+
+def _cmd_library(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    _require_workspace_for_name(args.dir, args.workspace_root, parser)
+    sys.exit(library_cmd.run(args.action, args.dir, args.rest,
+                             args.workspace_root, args.user_id))
 
 
 def _cmd_tools(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

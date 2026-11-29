@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Miscellaneous — Proofs Docs</title>
-  <meta name="description" content="Declare sandboxed Sage and Python tools, choose lemma window strategies, leave private planner comments, and declare axioms.">
+  <meta name="description" content="Declare sandboxed Sage and Python tools, choose lemma window strategies, leave private planner comments, declare axioms, and build a searchable library.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <script>(function(){try{var t=localStorage.getItem("proofs-docs-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t;}catch(e){}})();</script>
   <link rel="stylesheet" href="assets/style.css">
@@ -67,6 +67,7 @@
               <li><a href="#lemma-window">Lemma Window Strategies</a></li>
               <li><a href="#comments">Comments</a></li>
               <li><a href="#axioms">Axioms</a></li>
+              <li><a href="#library">The Library</a></li>
             </ul>
           </li>
         </ul>
@@ -213,6 +214,7 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
         <ul>
           <li><code>search_lemmas</code>: searches all unsuspended lemmas outside the prompt using an in-memory SQLite <strong>FTS5</strong> BM25 index (built in the background on first use and updated live on commit). Supports phrase/word queries, citation traversal via <code>cites</code> and <code>cited_by</code>, and pagination (capped at <code>tools.max_search</code>, default <code>5</code>).</li>
           <li><code>lookup_lemmas</code>: reads full lemma statements by ID—for chasing citations in <code>cited_lemmas</code> or inspecting search hits (up to <code>tools.max_lookup</code>, default <code>10</code> per call).</li>
+          <li><code>search_library</code>: searches the conjecture’s <a href="#library">library</a> of source material, when it has been indexed. Background only, never cited.</li>
         </ul>
 
         <h2 id="comments">Private Planner Comments (<code>comments.md</code>)</h2>
@@ -238,8 +240,26 @@ source = "Any first course in number theory"</code></pre>
           <li><strong>Who sees what:</strong> planners, provers and revisers see every axiom in full. Provers cite them by ID in <code>cited_axioms</code>. Verifiers see the statements of the cited axioms only.</li>
         </ul>
         <p>
-          The <code>references/</code> directory is separate: your own source material (notes, papers, conversations), gitignored and never cited. It is reserved for the library, background the agents will be able to search but not cite.
+          The <code>references/</code> directory is separate: the <a href="#library">library</a>, background the agents can search but never cite.
         </p>
+
+        <h2 id="library">The Library &amp; <code>proofs library</code></h2>
+        <p>
+          Some help is not a result to cite but reading to learn from: a paper’s proof technique, a definition in lecture notes, a long conversation with a model, a MathOverflow thread. Drop such files (LaTeX, markdown or plain text; PDFs are skipped) into the conjecture’s <code>references/</code> directory and index them:
+        </p>
+<pre><code>proofs library update parity                # index what is new or changed
+proofs library update parity --no-context   # the same, without a model
+proofs library remove parity old-notes.tex  # drop a source whose file is gone
+proofs library search parity "odd square"   # what an agent would get
+proofs library status parity                # size, and what changed since</code></pre>
+        <p>
+          <code>update</code> cuts each file into passages of about 600 tokens, at headings where there are some and paragraphs otherwise, keeping a theorem with its proof. Unless <code>--no-context</code>, the <strong>librarian</strong> model (the <code>librarian</code> route) adds a sentence placing each passage in its source and a few search keywords in standard terms, so a search in one notation finds a passage written in another. Passages are numbered within each source. The index is SQLite FTS5 in <code>library/</code>, rebuilt only for files that change; a passage whose text is unchanged keeps its context. Use <code>build</code> to start over. The index keeps each source’s text, so deleting a file from <code>references/</code> leaves it in the library until <code>proofs library remove</code>. Every update rewrites <code>library/CONTENTS.md</code>, a generated table of contents: each source with its hash and an outline of headings and passage numbers. Both <code>references/</code> and <code>library/</code> are gitignored: each machine indexes its own sources.
+        </p>
+        <ul>
+          <li><strong>Who sees it:</strong> planners, the lemma generator, provers and revisers get a <code>search_library</code> tool returning whole passages (up to <code>tools.max_library</code>, default <code>3</code>, per call). It searches, reads passages by number to page backward or forward from a result, and returns a source’s outline. Verifiers never get it.</li>
+          <li><strong>Never cited:</strong> the tool’s instructions say a passage is background that may be wrong. Proofs cite only proved lemmas and axioms; a result a prover needs from a passage must be proved where it is used, and planners are told to propose such a result as a candidate lemma, so that once proved it can be cited.</li>
+          <li><strong>Staying current:</strong> a run notes once when <code>references/</code> has changed since the last <code>update</code>.</li>
+        </ul>
 
         <nav class="pager" aria-label="Pagination">
           <a class="pager-link" href="collaboration.html">

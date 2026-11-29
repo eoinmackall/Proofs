@@ -1,7 +1,7 @@
 """The status board: what each agent is doing.
 
-One row per agent — the serial run's loop, or each worker of a parallel
-run (loop-0, loop-1, ...) — updated by the loops as they move
+One row per agent — each worker of proofs run (loop-0, loop-1, ...), or
+verify's or repair's main — updated by the loops as they move
 (Context.status). A row holds:
 
     role      what the agent is doing now: "planner", "prover",

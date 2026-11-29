@@ -1,4 +1,4 @@
-"""The proof loop shared by the serial run and every parallel loop:
+"""The proof loop shared by every worker of proofs run and by proofs repair:
 prover -> verifiers -> reviser.
 """
 
@@ -137,7 +137,7 @@ def _proof_loop(
     audit_citations: bool = False,
 ) -> Dict[str, Any]:
     """Steps 2-5 of the proof loop: prover -> verifiers -> reviser, shared
-    by the serial run and by every parallel loop.
+    by every worker of proofs run and by proofs repair.
 
     `allow_decomposition` keeps the reviser's new_lemma option open: the
     run leaves it on, where a lemma that is too hard as stated is the
@@ -151,12 +151,12 @@ def _proof_loop(
     overflowed would only overflow it again.
 
     `should_stop`, when given, is polled before every prover round: the
-    parallel loops pass the run's stop test so a resolution or a Ctrl-C
+    run's workers pass its stop test so a resolution or a Ctrl-C
     stops a loop between rounds instead of letting it spend the rest of its
     prover budget on a lemma no one will keep. A stop returns the current
     position marked "stopped" — the last on_round already published the
-    resumable round, so the caller keeps it for the next run. The serial
-    run passes nothing (its stop is the KeyboardInterrupt).
+    resumable round, so the caller keeps it for the next run. proofs repair
+    passes nothing (its stop is the KeyboardInterrupt).
 
     `initial` is the in-flight state a cancelled prover round left behind
     (None for a fresh start); when given, the engine re-runs that round with
@@ -284,14 +284,13 @@ def _proof_loop(
             }
         dag = get_dag()
         # The suspension as this round stands (see suspension.py),
-        # recomputed with the DAG rather than taken once per lemma: in a
-        # parallel run a sibling's commit, or a certificate that failed to
+        # recomputed with the DAG rather than taken once per lemma: a
+        # sibling loop's commit, or a certificate that failed to
         # land, changes it between rounds, and a lemma suspended since the
         # last round must not be offered to the prover in this one.
         suspended = dag.suspension().suspended
         # The lemmas this prover round, and the reviser after it, are shown
-        # (strategies.py): the planner's in a serial run, chosen now in a
-        # parallel loop or a repair.
+        # (strategies.py), chosen now.
         strategies.for_prover(ctx, dag, suspended, str(target.get("statement") or ""))
         # Checkpoint: this prover round is now the resumable position, and
         # every step of it below publishes where it got to (stage, the

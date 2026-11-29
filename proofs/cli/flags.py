@@ -17,7 +17,7 @@ from ..workspace.settings import (
 # What each settings flag sets (workspace/settings.py), before its default.
 _SETTINGS_HELP = {
     "run.max_iterations":
-        "Loop iterations before the run stops, per loop in a parallel run; "
+        "Loop iterations before the run stops, per loop; "
         "-1 runs until the conjecture is settled or you interrupt it. Counted "
         "from the run's checkpoint, so a resumed run goes on toward the same "
         "total",
@@ -28,16 +28,16 @@ _SETTINGS_HELP = {
         "How many of the most recently rejected lemmas (lemmas that went "
         "through every prover round unproved) the planner is shown",
     "run.max_loop_restarts":
-        "Parallel mode: restarts in a row of a crashed loop before it is "
+        "Restarts in a row of a crashed loop before it is "
         "given up for the run",
     "run.replan_every":
-        "Parallel mode: lemmas committed under a plan before the next is "
+        "Lemmas committed under a plan before the next is "
         "due (the operator's replan asks for one at any time)",
     "run.citation_recheck_base":
         "Recheck each direct lemma citation with probability N^(-d), where d "
         "is its current number of acceptances; 1 always, -1 disables",
     "tools.max_rounds":
-        "Tool rounds (lookup_lemmas, search_lemmas) one agent call may "
+        "Tool rounds (lookup_lemmas, search_lemmas, search_library) one agent call may "
         "spend before it must answer",
     "tools.code_rounds":
         "Tool rounds one agent call offered run_code may spend",
@@ -45,6 +45,8 @@ _SETTINGS_HELP = {
         "Lemmas one lookup_lemmas call may return",
     "tools.max_search":
         "Lemmas one search_lemmas call may return",
+    "tools.max_library":
+        "Passages one search_library call may return",
     "llm.max_retries":
         "Attempts at one model call",
     "llm.max_compaction_passes":
@@ -234,8 +236,8 @@ def add_lemma_window_flags(parser: argparse.ArgumentParser) -> None:
             "task (the lemma being proved; the conjecture, or the latest "
             "plan, for the planner). popular: the most cited lemmas. "
             "Every other strategy shows --window-size lemmas. The "
-            "lemmas are chosen when the planner starts and, in a parallel "
-            "run or a repair, when a prover starts."
+            "lemmas are chosen when the planner or the lemma generator "
+            "starts, and when a prover starts."
         ),
     )
     parser.add_argument(

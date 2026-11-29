@@ -26,27 +26,20 @@ the next proofs run starts a new run; any other exit keeps it, with no
 loop in flight after a clean one, so the next run starts from its plan.
 
 The checkpoint is written after every step of a loop, not only at the start
-of a prover round. Two shapes, by the kind of run:
+of a prover round:
 
-    serial (version 1)
-        {"version": 1, "iteration": N, "rejected_lemmas": [...],
-         "plan": {"plan_summary", "candidate_lemmas"},     when there is one
-         "in_flight": {...}}                                when a lemma is
+    {"version": 2,
+     "loops": {"loop-0": {"in_flight": {...} or null,
+                          "iterations_used": n}, ...},
+     "rejected_lemmas": [...],
+     "plan": {"plan_summary", "priorities"} or null,
+     "buffer": [{"lemma": {...}, "claimed_by": "loop-0" or null}, ...]}
 
-    parallel (version 2)
-        {"version": 2,
-         "loops": {"loop-0": {"in_flight": {...} or null,
-                              "iterations_used": n}, ...},
-         "rejected_lemmas": [...],
-         "plan": {"plan_summary", "priorities"} or null,
-         "buffer": [{"lemma": {...}, "claimed_by": "loop-0" or null}, ...]}
-
-iteration is the next iteration a resuming serial run starts at;
-rejected_lemmas the planner's reject list; plan the latest planner output,
-which a resuming run uses instead of calling the planner (with no
-staleness check: the planner runs again as soon as the run moves on);
-buffer the parallel run's waiting candidates and which loop has claimed
-each. Every candidate carries the permanent id it was given when proposed
+rejected_lemmas is the planner's reject list; plan the latest planner
+output, which a resuming run uses instead of calling the planner; buffer
+the waiting candidates and which loop has claimed each. (Version 1 was the
+removed serial run's shape: a run ignores such a file, and the next write
+replaces it.) Every candidate carries the permanent id it was given when proposed
 (core.dag.new_lemma_id); a resumed run reserves all of them, so it never
 draws one again. An in-flight record is one loop's lemma:
 
@@ -262,30 +255,7 @@ def clean_rejected(ctx, raw: Any) -> List[Dict[str, str]]:
     return out
 
 
-def save_checkpoint(
-    ctx,
-    iteration: int,
-    rejected_lemmas: List[Dict[str, str]],
-    in_flight: Optional[Dict[str, Any]],
-    plan: Optional[Dict[str, Any]] = None,
-    verbose: bool = True,
-) -> None:
-    """Write the serial checkpoint atomically (see the module docstring)."""
-    if not ctx.paths.checkpoint_file:
-        return
-    data: Dict[str, Any] = {
-        "version": 1,
-        "iteration": int(iteration),
-        "rejected_lemmas": [dict(e) for e in rejected_lemmas],
-    }
-    if plan is not None:
-        data["plan"] = plan
-    if in_flight is not None:
-        data["in_flight"] = in_flight
-    _atomic_write_checkpoint_file(ctx, data, verbose)
-
-
-def _read(ctx, verbose: bool, discard_corrupt: bool) -> Optional[Dict[str, Any]]:
+def _read(ctx, verbose: bool) -> Optional[Dict[str, Any]]:
     path = ctx.paths.checkpoint_file
     if not path or not os.path.exists(path):
         return None
@@ -294,66 +264,11 @@ def _read(ctx, verbose: bool, discard_corrupt: bool) -> Optional[Dict[str, Any]]
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         ctx.ui.log(f"Checkpoint {path} is unreadable ({e}); ignoring it.", verbose)
-        if discard_corrupt:
-            discard_checkpoint(ctx)
         return None
     if not isinstance(data, dict):
         ctx.ui.log(f"Checkpoint {path} is malformed; ignoring it.", verbose)
-        if discard_corrupt:
-            discard_checkpoint(ctx)
         return None
     return data
-
-
-def load_checkpoint(ctx, verbose: bool = True) -> Optional[Dict[str, Any]]:
-    """Read and validate the serial checkpoint.
-
-    Returns {"iteration", "rejected_lemmas", "in_flight", "plan"}, or None
-    when there is no usable checkpoint. A checkpoint that cannot be trusted
-    is discarded rather than fatal: the DAG is the permanent record, and the
-    checkpoint only saves re-paying for a cancelled run's completed work.
-    """
-    data = _read(ctx, verbose, discard_corrupt=True)
-    if data is None:
-        return None
-    name = os.path.basename(ctx.paths.checkpoint_file)
-    version = data.get("version")
-    if version == 2:
-        # A parallel run's checkpoint is valid state for a parallel run;
-        # the serial loader must not read it as (and discard it as) a
-        # corrupt serial one.
-        ctx.ui.log(f"Run {ctx.run_id}'s {name} is a parallel-mode "
-                   f"checkpoint; re-run with --parallel to resume it.", verbose)
-        return None
-    if version != 1:
-        ctx.ui.log(f"Checkpoint {ctx.paths.checkpoint_file} has an unknown "
-                   f"version ({version!r}); ignoring it.", verbose)
-        discard_checkpoint(ctx)
-        return None
-    iteration = data.get("iteration")
-    if not isinstance(iteration, int) or iteration < 1:
-        ctx.ui.log(f"Checkpoint {ctx.paths.checkpoint_file} has no usable "
-                   f"iteration; ignoring it.", verbose)
-        discard_checkpoint(ctx)
-        return None
-    in_flight = None
-    if data.get("in_flight") is not None:
-        in_flight = _validate_in_flight(ctx, data["in_flight"])
-        if in_flight is None:
-            ctx.ui.log(
-                "Checkpoint's in-flight state is unusable (bad lemma, "
-                "statement, or prover round); planning as usual instead.",
-                verbose,
-            )
-    out = {
-        "iteration": iteration,
-        "rejected_lemmas": clean_rejected(ctx, data.get("rejected_lemmas")),
-        "in_flight": in_flight,
-        "plan": _validate_plan(data.get("plan"), "candidate_lemmas"),
-    }
-    _reserve_ids(ctx, [in_flight], out["rejected_lemmas"],
-                 (out["plan"] or {}).get("candidate_lemmas") or [])
-    return out
 
 
 def _reserve_ids(ctx, in_flight: List[Any], rejected: List[Dict[str, str]],
@@ -368,22 +283,16 @@ def _reserve_ids(ctx, in_flight: List[Any], rejected: List[Dict[str, str]],
         ctx.run.issued_ids.update(i for i in ids if i)
 
 
-def _validate_plan(raw: Any, list_key: str) -> Optional[Dict[str, Any]]:
-    """A saved plan, or None: a plan_summary, and the list the planner
-    writes — candidate_lemmas (serial: {"id", "statement"} objects) or
-    priorities (parallel: strings)."""
+def _validate_plan(raw: Any) -> Optional[Dict[str, Any]]:
+    """A saved plan, or None: a plan_summary and the planner's priorities
+    (strings)."""
     if not isinstance(raw, dict):
         return None
-    items = raw.get(list_key)
+    items = raw.get("priorities")
     if not isinstance(items, list):
         return None
-    if list_key == "candidate_lemmas":
-        items = [c for c in items if isinstance(c, dict)
-                 and str(c.get("id") or "").strip()
-                 and str(c.get("statement") or "").strip()]
-    else:
-        items = [p for p in items if isinstance(p, str) and p.strip()]
-    return {"plan_summary": str(raw.get("plan_summary") or ""), list_key: items}
+    items = [p for p in items if isinstance(p, str) and p.strip()]
+    return {"plan_summary": str(raw.get("plan_summary") or ""), "priorities": items}
 
 
 def _validate_verdicts(raw: Any) -> List[Dict[str, Any]]:
@@ -403,7 +312,9 @@ def _validate_verdicts(raw: Any) -> List[Dict[str, Any]]:
 
 
 def flights_in(data: Any) -> Iterator[Dict[str, Any]]:
-    """The in-flight records in either checkpoint shape (also used by prune)."""
+    """The in-flight records in a checkpoint (also used by prune). A
+    version-1 file left by the removed serial run is still read, so prune
+    keeps what its in-flight record needs."""
     if not isinstance(data, dict):
         return
     loops = data.get('loops')
@@ -526,10 +437,10 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def load_parallel_checkpoint(
+def load_checkpoint(
     ctx, loop_ids: List[str], verbose: bool = True
 ) -> Optional[Dict[str, Any]]:
-    """Read and validate the parallel (version 2) checkpoint.
+    """Read and validate the checkpoint (version 2).
 
     Returns {"loops": {loop_id: {"in_flight", "iterations_used"}},
     "rejected_lemmas", "plan", "buffer"}, or None when there is nothing to
@@ -537,13 +448,13 @@ def load_parallel_checkpoint(
     ignored rather than half-applied: per-loop slots are not transferable
     between runs of different shape.
     """
-    data = _read(ctx, verbose, discard_corrupt=False)
+    data = _read(ctx, verbose)
     if data is None:
         return None
     name = os.path.basename(ctx.paths.checkpoint_file)
     if data.get("version") != 2:
-        ctx.ui.log(f"Run {ctx.run_id}'s {name} is not a parallel-mode "
-                   f"checkpoint; ignoring it.", verbose)
+        ctx.ui.log(f"Run {ctx.run_id}'s {name} has an unknown version "
+                   f"({data.get('version')!r}); ignoring it.", verbose)
         return None
     raw_loops = data.get("loops")
     if not isinstance(raw_loops, dict) or set(raw_loops) != set(loop_ids):
@@ -580,7 +491,7 @@ def load_parallel_checkpoint(
     out = {
         "loops": loops,
         "rejected_lemmas": clean_rejected(ctx, data.get("rejected_lemmas")),
-        "plan": _validate_plan(data.get("plan"), "priorities"),
+        "plan": _validate_plan(data.get("plan")),
         "buffer": buffer,
     }
     _reserve_ids(ctx, [lp["in_flight"] for lp in loops.values()],

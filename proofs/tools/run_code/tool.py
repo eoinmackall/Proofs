@@ -97,8 +97,8 @@ def run_code(runner: Any, hint: str, scripts: "files.Scripts",
 class RunCode:
     """The plug-in: offered, under the role's own hint, to the roles
     setup_code made a run_code for (the prover, the reviser, the verifiers)
-    when the command was given --tools — and, in a parallel run, only on
-    the loops that hold a code slot. Each call gets the tool over its own
+    when the command was given --tools — and, in proofs run, only on the
+    loops that hold a code slot. Each call gets the tool over its own
     agent's directory (files.py)."""
 
     name = "run_code"

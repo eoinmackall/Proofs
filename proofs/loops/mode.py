@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-# "auto" runs unattended: a lemma is picked from the shortlist at random
-# (serial) or taken oldest-first from the buffer (parallel).
+# "auto" runs unattended: each loop takes the oldest lemma in the buffer.
 # "manual" stops at every planning step. Set from --mode, then mutated by the
 # hotkey and the menu, so it is genuinely a run-time toggle rather than a
 # launch-time one.

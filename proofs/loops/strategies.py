@@ -27,16 +27,12 @@ full (--strategy). Every other proved lemma is found with the tools
 Every other strategy shows --window-size lemmas; ties are broken by
 recency (proved_at, then id). Suspended lemmas are never chosen.
 
-A window is chosen when a planning agent starts (for_planner): the parallel
-lemma generator is then shown the planner's (for_generator), and so are the
-prover and the reviser of a serial run (Context.run.window_from_planner).
-A parallel loop's prover, or a repair's, chooses its own when it starts
-(for_prover), and its reviser is shown the same one. Between those points
-the window holds, whatever the DAG does: a lemma suspended since is left
-out when the window is shown, a lemma proved since waits for the next
-choice. relevance is the one strategy a serial prover chooses for itself,
-since its query is the lemma being proved; it keeps it while it works on
-that lemma.
+A window is chosen when the planner starts (for_planner) and when the
+lemma generator does (for_generator). A loop's prover, or a repair's,
+chooses its own when it starts (for_prover), and its reviser is shown the
+same one. Between those points the window holds, whatever the DAG does: a
+lemma suspended since is left out when the window is shown, a lemma proved
+since waits for the next choice.
 
 A Window is its strategy's choice in order of preference, in parts (two
 for recent, one otherwise), so that _fit_prompt (prompts.py) can halve
@@ -87,12 +83,9 @@ class Window:
 
 def plan_query(conjecture: str, plan: Optional[Mapping[str, Any]]) -> str:
     """relevance's query for a planning agent: the latest plan — its
-    summary and its candidates (serial) or priorities (parallel) — or the
-    conjecture before there is one."""
+    summary and its priorities — or the conjecture before there is one."""
     if plan:
         texts = [str(plan.get("plan_summary") or "")]
-        texts += [str(c.get("statement") or "") for c in plan.get("candidate_lemmas") or ()
-                  if isinstance(c, Mapping)]
         texts += [str(p) for p in plan.get("priorities") or ()]
         text = "\n".join(t for t in texts if t.strip())
         if text:
@@ -101,16 +94,14 @@ def plan_query(conjecture: str, plan: Optional[Mapping[str, Any]]) -> str:
 
 
 def for_planner(ctx, dag: Any, suspended: Collection[str], query: str) -> Window:
-    """A planning agent starts: choose its window, the one the run's other
-    agents are shown until the next planning call."""
+    """The planner starts: choose its window, held for this call."""
     window = choose(ctx, dag, suspended, query)
-    ctx.run.planning_window = window
     ctx.loop.window = window
     return window
 
 
 def for_generator(ctx, dag: Any, suspended: Collection[str], query: str) -> Window:
-    """The parallel lemma generator chooses its own window on every call:
+    """The lemma generator chooses its own window on every call:
     plans are written only every few commits, and a window held from the
     last one would leave out the lemmas proved since — the very lemmas the
     generator must not propose again."""
@@ -120,20 +111,9 @@ def for_generator(ctx, dag: Any, suspended: Collection[str], query: str) -> Wind
 
 
 def for_prover(ctx, dag: Any, suspended: Collection[str], statement: str) -> Window:
-    """A prover starts on statement: the planner's window in a serial run
-    (its own for relevance, kept while it stays on statement), its own
-    otherwise. The reviser after it is shown the same."""
-    if ctx.run.window_from_planner:
-        if ctx.settings.strategy == "relevance":
-            window = ctx.loop.window
-            if window is None or window.query != statement:
-                window = choose(ctx, dag, suspended, statement)
-        else:
-            window = ctx.run.planning_window
-            if window is None:      # a resumed run, past its planning step
-                window = ctx.run.planning_window = choose(ctx, dag, suspended, "")
-    else:
-        window = choose(ctx, dag, suspended, statement)
+    """A prover starts on statement and chooses its own window. The reviser
+    after it is shown the same."""
+    window = choose(ctx, dag, suspended, statement)
     ctx.loop.window = window
     return window
 

@@ -1,4 +1,4 @@
-"""Parallel mode
+"""The proof run (proofs run --parallel N, N=1 by default)
 
 N workers share one DAG, one version-2 checkpoint, and one possible-lemma
 buffer, and N is every model call the run makes at once: there is no
@@ -9,15 +9,16 @@ urgent task there is (ParallelState.next_task):
             run.replan_every lemmas have been committed since the plan in
             force was written, or when the operator asks
   generate  restock the buffer with up to k fresh candidate lemmas
-            (batch_size) — when the stock runs low, or when workers have
-            nothing to claim
+            (batch_size) — when the stock falls to one batch, or when
+            workers have nothing to claim. A single worker therefore keeps
+            one lemma in reserve: a failed generate call, held back for
+            STEERING_RETRY_DELAY, does not stop it proving
   prove     claim the oldest lemma in the buffer, run the shared proof
             engine (run_proof_loop) on it, record the outcome
 
 When --mode manual, loop 0 is the operator's loop: each fresh start goes
-to the menu with the buffer as its candidate list — the parallel version
-of the serial shortlist menu — and the hotkey toggles it between the menu
-and automation exactly as in the serial run. It takes plan and generate
+to the menu with the buffer as its candidate list, and the hotkey toggles
+it between the menu and automation. It takes plan and generate
 tasks like any other worker. Every write to the shared state goes through
 ParallelState, and every write to the DAG goes through commit_lemma_to_dag
 under the DAG lock, each lemma under the id its candidate was given, so a
@@ -42,7 +43,7 @@ from ..core.audits import CitationCommitError
 from ..workspace import settings as settings_mod
 from ..core.checkpoint import (
     CitationCheckpointError, _atomic_write_checkpoint_file, clean_rejected, discard_checkpoint,
-    drop_rejection, load_parallel_checkpoint, note_rejection, report_checkpoint_stop,
+    drop_rejection, load_checkpoint, note_rejection, report_checkpoint_stop,
 )
 from ..core.dag import (
     _committed_in_run, _committed_uncertified, _settled, _uncertified_message,
@@ -63,7 +64,7 @@ from .proof import run_proof_loop
 from .reasoning import (
     Cancelled, _fail_context_length, _fail_quota, extract, reason,
 )
-from .schemas import PARALLEL_LEMMA_GENERATOR_SCHEMA, PARALLEL_PLANNER_SCHEMA
+from .schemas import LEMMA_GENERATOR_SCHEMA, PLANNER_SCHEMA
 
 LOOP_RESTART_DELAY = 10
 
@@ -112,7 +113,7 @@ class LemmaBuffer:
         # The empty slots each running generate task has reserved, by the
         # worker running it.
         self.reservations: Dict[str, int] = {}
-        # A lemma marked "computation" (a parallel run with --tools) is
+        # A lemma marked "computation" (a run with --tools) is
         # claimed only by a loop that may run code, and at most marked_cap
         # of them — one per coding loop — sit in the slots at once. One
         # beyond that is discarded, as any candidate without a slot is.
@@ -377,7 +378,7 @@ class ParallelState:
         # Sized by the window of the model the generator is routed to:
         # the batch is its call's to write.
         self.batch = batch_size(
-            ctx.models.for_role("parallel_lemma_generator").ctx_budget,
+            ctx.models.for_role("lemma_generator").ctx_budget,
             len(loop_ids))
         self.buffer = LemmaBuffer(len(loop_ids) + 2 * self.batch,
                                   marked_cap=self.ctx.code.loops)
@@ -701,7 +702,7 @@ class ParallelState:
             self.plan = {
                 "plan_summary": str(plan.get("plan_summary") or "").strip(),
                 # Plain strings, one gap per entry, the shape
-                # parallel_planner.md and PARALLEL_PLANNER_SCHEMA ask for.
+                # planner.md and PLANNER_SCHEMA ask for.
                 "priorities": [
                     str(p).strip()
                     for p in (plan.get("priorities") or [])
@@ -972,13 +973,13 @@ one of your priorities a concrete version of that route. They are
 suggestions, not instructions — a comment may be mistaken or stale."""
 
 
-# The line in parallel_planner.md the notes take the place of, so that the
+# The line in planner.md the notes take the place of, so that the
 # output format stays the last thing the planner reads.
 _PLANNER_NOTES_MARKER = "{{axioms_and_comments}}"
 
 
 def _planner_system(planner_sys: str, plan_axiom_block: str, comments_block: str) -> str:
-    """parallel_planner.md, with the note on the axioms when the
+    """planner.md, with the note on the axioms when the
     planner is shown axioms (plan_axiom_block is empty without them) and
     the note on the comments when
     there is a comments.md, in place of the marker line; the marker goes
@@ -1036,11 +1037,11 @@ def _plan_round(
             f"{plan_axiom_block}{comments_block}\n\n"
             f"{rejected}\n"
             + (f"\n{operator_note}\n" if operator_note else ""),
-            agent_tools(ctx, "parallel_planner", dag, susp.suspended),
+            agent_tools(ctx, "planner", dag, susp.suspended),
         )
     plan_user, plan_tools = _fit_prompt(
         ctx,
-        "parallel_planner", planner_sys, build_plan, verbose,
+        "planner", planner_sys, build_plan, verbose,
         parts={
             "the conjecture": conjecture,
             "the axioms block": plan_axiom_block,
@@ -1050,7 +1051,7 @@ def _plan_round(
     )
     text, _status, _partial = reason(
         ctx,
-        planner_sys, plan_user, "parallel_planner", verbose,
+        planner_sys, plan_user, "planner", verbose,
         tools=plan_tools,
     )
     check_mode_toggle(ctx, verbose)
@@ -1096,8 +1097,8 @@ def _plan_round(
             "priorities is a list of strings, each one gap to close, "
             "in the order the text gives them.",
             text,
-            PARALLEL_PLANNER_SCHEMA,
-            "parallel_planner",
+            PLANNER_SCHEMA,
+            "planner",
             verbose,
         )
     if not plan_res or not isinstance(plan_res, dict):
@@ -1174,11 +1175,11 @@ def _generate_round(
             + focus_note
             + f"\nPropose exactly {needed} candidate lemma(s) this "
             f"round.\n",
-            agent_tools(ctx, "parallel_lemma_generator", dag, susp.suspended),
+            agent_tools(ctx, "lemma_generator", dag, susp.suspended),
         )
     gen_user, gen_tools = _fit_prompt(
         ctx,
-        "parallel_lemma_generator", generator_sys, build_gen, verbose,
+        "lemma_generator", generator_sys, build_gen, verbose,
         parts={
             "the conjecture": conjecture,
             "the plan": json.dumps(plan, indent=2),
@@ -1188,7 +1189,7 @@ def _generate_round(
     )
     text, _status, _partial = reason(
         ctx,
-        generator_sys, gen_user, "parallel_lemma_generator", verbose,
+        generator_sys, gen_user, "lemma_generator", verbose,
         tools=gen_tools,
     )
     check_mode_toggle(ctx, verbose)
@@ -1225,8 +1226,8 @@ def _generate_round(
             "Extract the candidate lemmas: an object with a "
             "candidate_lemmas list; each lemma has a statement.",
             text,
-            PARALLEL_LEMMA_GENERATOR_SCHEMA,
-            "parallel_lemma_generator",
+            LEMMA_GENERATOR_SCHEMA,
+            "lemma_generator",
             verbose,
         )
     lemmas = (batch or {}).get("candidate_lemmas") or []
@@ -1304,8 +1305,7 @@ def _parallel_manual_step(
     axiom_ids: Set[str],
     verifier_sys: Dict[str, str],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """One manual planning step: the buffer on the menu, as the serial run
-    puts the planner's shortlist. Loops until the operator commits to a
+    """One manual planning step: the buffer on the menu. Loops until the operator commits to a
     lemma, hands the loop to automation, asks for a re-plan, or quits — the
     action is returned with the lemma, if any — and a quit stops the whole
     run, not just this loop, and says so. A re-plan is recorded and handed
@@ -1502,7 +1502,7 @@ def _parallel_worker(
                 continue
             if _committed_in_run(dag_now, pending) is not None:
                 # The stop landed after the lemma was proved: on_proof had
-                # already committed it. The serial run's same case — nothing
+                # already committed it. Nothing
                 # to resume; drop the position and the buffer claim, and go
                 # about the next lemma (the spent iteration is spent).
                 state.set_in_flight(loop_id, None)
@@ -1563,7 +1563,7 @@ def _parallel_worker(
                     axioms, axiom_ids, verifier_sys,
                 )
                 if action == "quit":
-                    # The operator ended the run, the serial way: stop every
+                    # The operator ended the run: stop every
                     # loop (their in-flight lemmas stay in the checkpoint),
                     # not just this one.
                     state.request_stop()
@@ -1582,8 +1582,8 @@ def _parallel_worker(
                 fresh_target = payload
                 _log_claim(ctx, loop_id, fresh_target, verbose)
             initial = None
-            # The iteration is spent the moment the lemma is claimed, the
-            # serial way: a run cancelled mid-lemma resumes it without
+            # The iteration is spent the moment the lemma is claimed: a
+            # run cancelled mid-lemma resumes it without
             # charging the budget again.
             state.begin_lemma(loop_id)
         def on_proof(
@@ -1657,14 +1657,15 @@ def _parallel_worker(
 
 
 def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, Any]:
-    """The parallel entry point: N workers around one shared DAG.
+    """The entry point of proofs run: N workers around one shared DAG.
 
-    The workers share run_proof_loop() with the serial run; what is new
-    here is the shared state (ParallelState), the buffer that feeds the
-    loops, and the scheduler that hands each worker its next task — a
-    plan, a batch of candidates, or a lemma to prove — so that the run
-    never has more than N model calls in flight. Loop 0 is the operator's
-    while --mode manual. Returns the DAG, as run_loop does."""
+    Each worker runs the shared proof engine (run_proof_loop) on the
+    lemmas it claims; around it are the shared state (ParallelState), the
+    buffer that feeds the loops, and the scheduler that hands each worker
+    its next task — a plan, a batch of candidates, or a lemma to prove — so
+    that the run never has more than N model calls in flight. Loop 0 is the
+    operator's while --mode manual. Returns the DAG, so callers running
+    with --no-verbose still get a result."""
 
     conjecture = load_file(ctx.paths.conjecture_file)
     if not conjecture:
@@ -1675,8 +1676,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         )
         return ctx.dag
 
-    planner_sys = load_file(ctx.paths.prompt_paths["parallel_planner.md"])
-    generator_sys = load_file(ctx.paths.prompt_paths["parallel_lemma_generator.md"])
+    planner_sys = load_file(ctx.paths.prompt_paths["planner.md"])
+    generator_sys = load_file(ctx.paths.prompt_paths["lemma_generator.md"])
     prover_sys = load_file(ctx.paths.prompt_paths["prover.md"])
     # One prompt per verification step; VERIFIER_AGENTS names the three.
     verifier_sys = {name: load_file(ctx.paths.prompt_paths[name]) for name in VERIFIER_AGENTS}
@@ -1684,8 +1685,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     empty = [
         name
         for name, text in (
-            ("parallel_planner.md", planner_sys),
-            ("parallel_lemma_generator.md", generator_sys),
+            ("planner.md", planner_sys),
+            ("lemma_generator.md", generator_sys),
             ("prover.md", prover_sys),
             *verifier_sys.items(),
             ("reviser.md", reviser_sys),
@@ -1699,9 +1700,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     axioms, axiom_block, planner_axiom_block, reviser_axiom_block = (
         _build_axiom_blocks(ctx, verbose)
     )
-    # The planner and the generator steer by the short view (the same one
-    # the serial planner gets — empty at or above the limit, by the same
-    # rule); the prover in each loop gets the full collection through
+    # The planner and the generator steer by the short view (empty at or
+    # above the limit); the prover in each loop gets the full collection through
     # axiom_block.
     plan_axiom_block = planner_axiom_block
     axiom_ids = {str(a["id"]) for a in axioms}
@@ -1713,14 +1713,14 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                           conjecture, verbose)
     every = ctx.settings.replan_every
     ctx.ui.log(
-        f"\nParallel mode: {parallel_loops} worker(s), each planning, "
+        f"\n{parallel_loops} worker(s), each planning, "
         f"generating or proving as the run needs; up to {state.batch} "
         f"candidate(s) per generator call, {len(state.buffer)} buffer slots, "
         + ("re-planning only when asked." if every < 0 else
            f"re-planning every {every} commit(s)."),
         verbose,
     )
-    cp = load_parallel_checkpoint(ctx, loop_ids, verbose)
+    cp = load_checkpoint(ctx, loop_ids, verbose)
     if cp is not None:
         recover_checks(ctx, (slot['in_flight'] for slot in cp['loops'].values()), keep_staged=True)
         dropped = state.apply_checkpoint(cp)
@@ -1734,7 +1734,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
             for lid in loop_ids
         )
         ctx.ui.log(
-            f"Resumed the parallel checkpoint: {used} lemma(s) spent"
+            f"Resumed the checkpoint: {used} lemma(s) spent"
             + ("" if ctx.settings.unlimited_iterations()
                else f" of {ctx.settings.max_iterations} each")
             + f", {pending} lemma(s) in flight, {len(cp.get('buffer') or [])} "
@@ -1906,7 +1906,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         return ctx.dag
     buffer_snapshot = state.buffer.snapshot()
     ctx.ui.log(
-        f"\nParallel run finished without settling the conjecture: "
+        f"\nRun finished without settling the conjecture: "
         f"the buffer still holds {len(buffer_snapshot)} candidate(s). "
         f"The checkpoint keeps every loop's budget position and in-flight "
         f"round: re-run the same command to continue, or --fresh to "
