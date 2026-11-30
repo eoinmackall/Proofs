@@ -29,7 +29,8 @@ harness kills them itself (execution.kill_all) on its way out.
 The machine backstop. Each execution's memory and tasks are policed by the
 harness's watchdog (execution.py); a runaway that outpaces its polling is
 caught by one systemd scope around the whole relaunched program, capped at
-code.jobs x code.memory + code.reserve_memory (limits.total_memory), where
+loops x code.memory + code.reserve_memory (limits.total_memory, loops the
+scripts the command may run at once), where
 the kernel's OOM killer picks the largest process — the runaway, not the
 machine. systemd-run cannot be reached from inside the sandbox, which is
 why the scope is one, outside, rather than one per execution. Without
@@ -85,6 +86,8 @@ class Backend:
     "sandbox-exec" (macOS), and the executable that does it."""
     name: str
     exe: str
+    # bwrap takes --size (0.10 and later): an execution's /tmp is capped.
+    tmp_cap: bool = True
 
     @property
     def outer(self) -> bool:
@@ -104,10 +107,12 @@ class Backend:
         return None if self.name == "bwrap" else str(work_dir)
 
     def wrap(self, work_dir: Path, readable: Iterable[Path],
-             command: Sequence[str]) -> List[str]:
-        """argv running command, one execution, inside this sandbox."""
+             command: Sequence[str], tmp_size: int) -> List[str]:
+        """argv running command, one execution, inside this sandbox; its
+        private /tmp (bwrap) holds at most tmp_size bytes."""
         if self.name == "bwrap":
-            return inner_argv(self.exe, work_dir, readable, command)
+            return inner_argv(self.exe, work_dir, readable, command,
+                              tmp_size if self.tmp_cap else None)
         return [self.exe, "-p", macos_profile(work_dir, readable), *command]
 
 
@@ -172,7 +177,15 @@ def check() -> Backend:
             "namespaces may be disabled, or this may already be a sandbox "
             f"that forbids nesting):\n{out.stderr.strip()}"
         )
-    return Backend("bwrap", exe)
+    sized = [exe, "--ro-bind", "/", "/", "--size", "1048576", "--tmpfs", "/tmp",
+             "--unshare-all", "--die-with-parent", "--",
+             sys.executable, "-c", "pass"]
+    try:
+        tmp_cap = subprocess.run(sized, capture_output=True, timeout=30,
+                                 stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        tmp_cap = False
+    return Backend("bwrap", exe, tmp_cap)
 
 
 def systemd_scope() -> Optional[str]:
@@ -232,9 +245,8 @@ def outer_argv(
 
     readable are the paths under $HOME proofs still needs to read — its
     config, its code, its Python's packages, the tools' install prefixes —
-    which the empty tmpfs over $HOME would otherwise hide. writable are the
-    few directories outside the workspace it must write: the machine-wide
-    job slots (execution.slot_dir)."""
+    which the empty tmpfs over $HOME would otherwise hide. writable are
+    directories outside the workspace it must write (none at present)."""
     home = Path.home().resolve()
     workspace_root = workspace_root.resolve()
     argv = [exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -329,10 +341,15 @@ def inner_argv(
     work_dir: Path,
     readable: Iterable[Path],
     command: Sequence[str],
+    tmp_size: Optional[int] = None,
 ) -> List[str]:
     """bwrap argv for one execution of command, its script under
     WORK_MOUNT. readable are extra read-only paths (a tool installed
-    outside the system directories)."""
+    outside the system directories). The execution's /tmp, which holds its
+    $HOME, is a tmpfs of at most tmp_size bytes (code.memory): its files
+    live in memory, which the watchdog's PSS does not see, so the cap is
+    what bounds them; a write past it fails with ENOSPC. None leaves the
+    tmpfs at the kernel's default size (a bwrap without --size)."""
     argv = [exe, "--unshare-all", "--new-session", "--die-with-parent"]
     for p in SYSTEM_RO:
         argv += ["--ro-bind-try", p, p]
@@ -344,7 +361,10 @@ def inner_argv(
         if (not any(_under(Path(p), Path(s)) for s in SYSTEM_RO)
                 and not _exposes(Path(p), protected)):
             argv += ["--ro-bind-try", p, p]
-    argv += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    argv += ["--dev", "/dev", "--proc", "/proc"]
+    if tmp_size is not None:
+        argv += ["--size", str(tmp_size)]
+    argv += ["--tmpfs", "/tmp",
              "--dir", INNER_HOME,
              "--bind", str(work_dir), WORK_MOUNT, "--chdir", WORK_MOUNT,
              "--", *command]

@@ -45,11 +45,6 @@ def add_code_flags(parser: argparse.ArgumentParser) -> None:
                  f"{limits_mod.DEFAULTS[key]}; see `proofs limits`).",
         )
     parser.add_argument(
-        "--code-overcommit", action="store_true",
-        help="Run even when code.jobs x code.memory + code.reserve_memory "
-             "exceeds this machine's memory.",
-    )
-    parser.add_argument(
         "--unsandboxed-code", action="store_true",
         help="Run code without the sandbox: only where bubblewrap is "
              "unavailable, and only for code you would run yourself.",
@@ -106,8 +101,8 @@ def setup_code(
         return code
     # proofs run --parallel N (always set there; absent on verify / repair).
     parallel = getattr(args, "parallel", None)
-    # proofs verify / repair --parallel: a slot for each verifier that may
-    # run a script at the same time as another (at most the four steps).
+    # proofs verify / repair --parallel: how many verifiers may run at the
+    # same time (at most the four steps).
     verifiers = min(max(1, getattr(args, "parallel_verifiers", 1)), 4)
     try:
         user = config.ensure_user_id()
@@ -125,9 +120,14 @@ def setup_code(
             codetools.ToolError, limits_mod.LimitsError,
             settings_mod.SettingsError) as e:
         parser.error(str(e))
-    errors, warnings = limits_mod.check(lim, overcommit=args.code_overcommit)
-    if errors:
-        parser.error("\n".join(errors))
+    warnings = limits_mod.check(lim)
+    # How many scripts this command may run at once: one per loop that may
+    # run code. proofs run gives its first code.loops loops (at most
+    # --parallel) the tool; verify and repair let up to code.loops of their
+    # parallel verifiers run a script at the same time, the rest waiting
+    # their turn (Runner's semaphore).
+    wanted = max(1, parallel) if parallel is not None else verifiers
+    code.loops = min(lim.loops, wanted)
     backend: Optional["sandbox.Backend"] = None
     if not args.unsandboxed_code:
         try:
@@ -142,9 +142,8 @@ def setup_code(
                 sandbox.relaunch(
                     workspace_root,
                     [config.config_path().parent, *(f.prefix for f in found.values())],
-                    limits_mod.total_memory(lim),
-                    limits_mod.total_tasks(lim),
-                    writable=[execution.slot_dir()],
+                    limits_mod.total_memory(lim, code.loops),
+                    limits_mod.total_tasks(lim, code.loops),
                 )
             except sandbox.SandboxError as e:
                 parser.error(str(e))
@@ -152,6 +151,10 @@ def setup_code(
             backend = sandbox.check()
         except sandbox.SandboxError as e:
             parser.error(f"inside the sandbox: {e}")
+        if not backend.tmp_cap:
+            ui.log(f"warning: {backend.exe} is older than bubblewrap 0.10 "
+                   f"(no --size): a script's /tmp is not capped at "
+                   f"code.memory", err=True)
         if not outer:
             for w in warnings:
                 ui.log(f"warning: {w}", err=True)
@@ -163,23 +166,6 @@ def setup_code(
             ui.log(f"warning: {w}", err=True)
         ui.log("warning: --unsandboxed-code: scripts the agents write run "
                "with your permissions, network and files", err=True)
-    # The machine-wide job slots: one per loop that may run code, at most
-    # code.jobs across every proofs process on this machine. verify and
-    # repair need their one; proofs run takes what it can, and its other
-    # loops run without code. Parallel verifiers take
-    # what they can too, at least one: with fewer slots than verifiers,
-    # their scripts wait their turn (Runner's semaphore).
-    wanted = max(1, parallel) if parallel is not None else verifiers
-    try:
-        code.loops = execution.acquire_slots(lim.jobs, wanted)
-    except OSError as e:
-        parser.error(f"could not take a code job slot in {execution.slot_dir()}: {e}")
-    if code.loops == 0:
-        busy = (f"all code.jobs = {lim.jobs} code slot(s) on this machine are "
-                f"held by other proofs commands")
-        if parallel is None:
-            parser.error(busy + "; wait for one to finish, or raise code.jobs")
-        ui.log(f"warning: {busy}: every loop runs without code", err=True)
     runner = execution.Runner(
         found, lim, lock.policy,
         paths.root / workspace.SCRATCH_DIRNAME / user, user, backend,
@@ -209,8 +195,8 @@ def setup_code(
     elif verifiers > 1:
         tools_desc += (f"; {code.loops} script(s) at once across "
                        f"{verifiers} parallel verifiers"
-                       + (f" (the slots free of code.jobs = {lim.jobs} on "
-                          f"this machine)" if code.loops < verifiers else ""))
+                       + (f" (code.loops = {lim.loops})"
+                          if code.loops < verifiers else ""))
     ui.log(
         f"code tools: {tools_desc} "
         f"({'sandboxed: ' + backend.name if backend else 'UNSANDBOXED'}; {lim.timeout} s, "

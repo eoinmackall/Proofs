@@ -155,7 +155,7 @@
               <tr><td><code>--tool-mode {auto,json}</code></td><td><code>auto</code></td><td>Native server tool calls with automatic JSON fallback, or JSON protocol from the start.</td></tr>
               <tr><td><code>--tools LIST</code></td><td>off</td><td>Enable sandboxed <code>run_code</code> for declared tools (<code>sage</code>, <code>python</code>, or <code>all</code>).</td></tr>
               <tr><td><code>--run-code</code></td><td>off</td><td>On <code>verify</code>, show the saved scripts and ask before re-executing them. Requires <code>--tools</code> with the tools those scripts need.</td></tr>
-              <tr><td><code>--code-*</code> / <code>--code-overcommit</code> / <code>--unsandboxed-code</code></td><td>see <code>limits</code></td><td>Override machine code limits, bypass memory overcommit check, or disable sandboxing.</td></tr>
+              <tr><td><code>--code-*</code> / <code>--unsandboxed-code</code></td><td>see <code>limits</code></td><td>Override code limits for this command (e.g. <code>--code-loops</code>), or disable sandboxing.</td></tr>
               <tr><td><code>--fresh</code> / <code>--resume RUN_ID</code></td><td>auto-resume</td><td>Start a fresh run ID or resume a specific run from its checkpoint.</td></tr>
               <tr><td><code>--ui {auto,live,plain}</code></td><td><code>auto</code></td><td>Compact Rich live status board vs. scrolling plain log lines.</td></tr>
               <tr><td><code>--verbose</code> / <code>--no-verbose</code></td><td>on</td><td>Toggle console logging.</td></tr>

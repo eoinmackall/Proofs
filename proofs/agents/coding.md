@@ -3,7 +3,7 @@ Run a computation ($languages) when one helps: searching for a counterexample, c
 How run_code works:
 - Each call runs one complete script in a fresh process. Nothing carries over from an earlier run: no variables, no files the script wrote.
 - Pass `language` and `code` to write a new script; run_code names its file (s1, s2, …) and reports the name. To change a script, pass `base`, its file name, and `edits`, a list of `{"old": ..., "new": ...}` replacements: each old must appear exactly once in the file as it stands, and the edits must not overlap. The edited file replaces the old one, which can then no longer be cited; add `"new_file": true` to keep the old file and save the edited copy under a new name.
-- The sandbox has no network and no files but the script. Limits per run: $timeout seconds, $memory of memory, $threads thread(s). A run past a limit is killed.
+- The sandbox has no network and no files but the script. Limits per run: $timeout seconds and $memory of memory; a run past either is killed. Use at most $threads thread(s).
 - End the script with exactly one line `RESULT: <json>`, e.g. `print("RESULT: " + json.dumps(result, sort_keys=True))`. JSON cannot hold Sage values: convert them first with int(), str(), list(). The line may be at most $result_bytes bytes, so report counts, a few examples, or a SHA-256 of a canonical serialization rather than a large object.
 - Put what you are checking in `assert` statements, so the script fails if the claim does not hold. Exit status 0 then means the claim held on everything the script examined.
 - Make the output canonical: sort anything unordered (sets, dict keys, lists of solutions) before printing it.

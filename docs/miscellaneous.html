@@ -148,7 +148,7 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
         </ul>
 
         <p>
-          A shared tool version does not imply a shared memory budget. Run <code>proofs limits parity</code> to see this machine’s limits and where each came from. If the requested jobs and their memory plus the reserve exceed physical RAM, reduce <code>code.jobs</code> or <code>code.memory</code> in the gitignored <code>.proofs-local.json</code>. Leave enough reserve for a local model server.
+          A shared tool version does not imply a shared memory budget. Run <code>proofs limits parity</code> to see this machine’s limits and where each came from. Limits apply per command: Proofs does not check that commands running at once fit in RAM together, so set <code>code.loops</code> and <code>code.memory</code> in the gitignored <code>.proofs-local.json</code> for what you run. Where <code>systemd-run</code> is available, each command runs in a systemd scope capped at its coding loops × <code>code.memory</code> + <code>code.reserve_memory</code>, so a runaway is stopped inside that command.
         </p>
 
         <div class="table-wrap">
@@ -158,12 +158,12 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
             </thead>
             <tbody>
               <tr><td><code>code.timeout</code></td><td><code>600</code></td><td>Seconds one script execution may run before termination.</td></tr>
-              <tr><td><code>code.memory</code></td><td><code>8G</code></td><td>Total memory ceiling across all processes in one execution.</td></tr>
-              <tr><td><code>code.jobs</code></td><td><code>1</code></td><td>Machine-wide concurrent code job slots shared across all <code>proofs</code> processes.</td></tr>
+              <tr><td><code>code.memory</code></td><td><code>8G</code></td><td>Memory ceiling across all processes in one execution. The script’s private <code>/tmp</code> is held in memory and capped separately at the same size.</td></tr>
+              <tr><td><code>code.loops</code></td><td><code>1</code></td><td>Loops of one command that may run code: <code>proofs run</code> gets at most <code>--parallel</code>; <code>verify</code> and <code>repair</code> run at most this many scripts at once.</td></tr>
               <tr><td><code>code.threads</code></td><td><code>1</code></td><td>Threads granted to OpenMP / BLAS / Sage inside a script.</td></tr>
               <tr><td><code>code.max_tasks</code></td><td><code>32</code></td><td>Process/thread cap guarding against fork bombs (keep above <code>code.threads</code>).</td></tr>
               <tr><td><code>code.output_cap</code></td><td><code>1M</code></td><td>Maximum bytes of stdout/stderr captured per execution.</td></tr>
-              <tr><td><code>code.reserve_memory</code></td><td><code>4G</code></td><td>Memory reserved for <code>proofs</code> and local servers; runs refuse overcommit unless <code>--code-overcommit</code>.</td></tr>
+              <tr><td><code>code.reserve_memory</code></td><td><code>4G</code></td><td>Memory for <code>proofs</code> itself inside the command’s memory cap.</td></tr>
             </tbody>
           </table>
         </div>

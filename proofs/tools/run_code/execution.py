@@ -30,7 +30,7 @@ against code.timeout, the tree's memory (PSS, so shared libraries are
 counted once) against code.memory, its processes and threads against
 code.max_tasks, and the output files against code.output_cap. Past any of
 them the whole tree is killed — with the inner sandbox, killing bwrap
-kills the PID namespace and everything in it. code.jobs bounds how many
+kills the PID namespace and everything in it. code.loops bounds how many
 runs execute at once in this process.
 
 Every failure comes back as a message the model can act on (a timeout, an
@@ -100,50 +100,6 @@ def _kill(p: subprocess.Popen) -> None:
             p.kill()
         except OSError:
             pass
-
-
-# ----------------------------------------------------------------------------
-# Machine-wide job slots
-# ----------------------------------------------------------------------------
-# code.jobs is a limit on the machine, not on one proofs process: two runs in
-# two terminals must not each start code.jobs executions. A slot is an
-# exclusive flock on slot-<i>.lock in slot_dir(), i < code.jobs, held for the
-# life of the process (the kernel lets go when it exits, however it exits).
-# A process takes one slot per loop that may run code.
-_SLOTS: List[int] = []
-
-
-def slot_dir() -> Path:
-    """Where the slot locks live: per user, per machine, never in a
-    workspace. $XDG_RUNTIME_DIR when there is one (cleared at logout),
-    else a directory under the system temp dir."""
-    base = os.environ.get("XDG_RUNTIME_DIR")
-    if base and os.path.isdir(base):
-        return Path(base) / "proofs" / "slots"
-    import tempfile
-    return Path(tempfile.gettempdir()) / f"proofs-{os.getuid()}" / "slots"
-
-
-def acquire_slots(jobs: int, wanted: int) -> int:
-    """Take up to wanted of the machine's jobs slots, without waiting.
-    Returns how many this process now holds (0 when every slot is taken)."""
-    try:
-        import fcntl
-    except ImportError:  # no flock (Windows): this process's own count only
-        return min(jobs, wanted)
-    d = slot_dir()
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for i in range(jobs):
-        if len(_SLOTS) >= wanted:
-            break
-        fd = os.open(d / f"slot-{i}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
-            continue
-        _SLOTS.append(fd)
-    return len(_SLOTS)
 
 
 # ----------------------------------------------------------------------------
@@ -356,11 +312,11 @@ class Runner:
         self.scratch_dir = scratch_dir
         self.user_id = user_id
         self.backend = backend        # None: unsandboxed (--unsandboxed-code)
-        # At most this many scripts at once: the machine-wide slots the
-        # process holds (setup_code), so a loop's verifiers running in
-        # parallel queue for its one slot rather than overcommit it.
+        # At most this many scripts at once: the command's coding loops
+        # (setup_code), so verifiers running in parallel queue for a turn
+        # rather than run past the command's memory cap.
         self._slots = threading.BoundedSemaphore(
-            max(1, slots if slots is not None else limits.jobs))
+            max(1, slots if slots is not None else limits.loops))
 
     @property
     def languages(self) -> List[str]:
@@ -430,7 +386,8 @@ class Runner:
                        else str(work_dir / filename))
         command = found.spec.command(found.path, script_path)
         if self.backend:
-            command = self.backend.wrap(work_dir, [found.prefix], command)
+            command = self.backend.wrap(work_dir, [found.prefix], command,
+                                        self.limits.memory)
         out_path = directory / f"{name}.stdout.txt"
         err_path = directory / f"{name}.stderr.txt"
         with self._slots:

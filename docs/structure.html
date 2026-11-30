@@ -184,7 +184,7 @@
         <h3>The <code>N+2k</code> Buffer &amp; Coding Loops</h3>
         <ul>
           <li>The buffer has room for the <code>N</code> lemmas being worked on and two batches of waiting candidates. For example, at a 64K context budget with four workers, a batch has four lemmas: twelve slots in total. Batch size <code>k</code> adjusts with the context budget and never exceeds <code>N</code>. A worker’s claim on a slot prevents another worker proving the same candidate.</li>
-          <li>Model concurrency and code execution have separate limits. With <code>--parallel 4</code>, <code>--tools python</code>, and one available <a href="miscellaneous.html#sandbox-limits"><code>code.jobs</code> slot</a>, only one worker can run scripts. That <strong>coding loop</strong> takes candidates marked <code>"computation": true</code>; the other three can still work on ordinary arguments.</li>
+          <li>Model concurrency and code execution have separate limits. With <code>--parallel 4</code>, <code>--tools python</code>, and <a href="miscellaneous.html#sandbox-limits"><code>code.loops</code></a> 1, only one worker can run scripts. That <strong>coding loop</strong> takes candidates marked <code>"computation": true</code>; the other three can still work on ordinary arguments.</li>
           <li>Each worker has its own iteration budget. They share the list of rejected lemmas so the next planning step can avoid an approach another worker already tried.</li>
         </ul>
 

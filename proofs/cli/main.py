@@ -270,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
         "limits",
         help="Show the code limits in effect for DIR on this machine.",
         description=(
-            "Show each code limit (code.timeout, code.memory, code.jobs, "
+            "Show each code limit (code.timeout, code.memory, code.loops, "
             "...) in effect for runs on DIR, and where it comes from: "
             "conjectures/NAME/.proofs-local.json, conjectures/NAME/limits.json "
             "(its older name), the workspace's .proofs-local.json, or the "
@@ -803,12 +803,8 @@ def _cmd_limits(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     except limits_mod.LimitsError as e:
         parser.error(str(e))
     print(lim.describe())
-    errors, warnings = limits_mod.check(lim)
-    for w in warnings:
+    for w in limits_mod.check(lim):
         print(f"warning: {w}")
-    for e in errors:
-        print(f"error: {e}")
-    sys.exit(1 if errors else 0)
 
 
 def _cmd_axioms(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

@@ -1,4 +1,4 @@
-"""Resource limits for code the agents run (execution.py), per machine.
+"""Resource limits for code the agents run (execution.py), per command.
 
 A limit is resolved key by key, the first of these that sets it winning:
 
@@ -14,7 +14,7 @@ only the keys it overrides, named the way config.py names its keys (the
 .proofs-local.json files also hold the run's settings,
 workspace/settings.py, under their own run.*, tools.* and llm.* keys):
 
-    {"code.memory": "32G", "code.jobs": 4}
+    {"code.memory": "32G", "code.loops": 4}
 
 so the per-conjecture file starts empty and stays small, and a change to
 the workspace file reaches every conjecture that does not override it.
@@ -25,26 +25,31 @@ The keys:
 
     code.timeout        seconds one execution may run (wall clock)
     code.memory         memory one execution may hold (PSS, all its processes)
-    code.jobs           code job slots on this machine, shared by every proofs
-                        command on it (execution.acquire_slots): one per loop
-                        that may run code
+    code.loops          how many loops of one command may run code: proofs
+                        run takes min(code.loops, --parallel) coding loops,
+                        verify and repair min(code.loops, their parallel
+                        verifiers). Per command: two commands running at once
+                        each take their own
     code.threads        threads one execution is told to use (OMP, BLAS, Sage)
     code.max_tasks      processes and threads one execution may have at once:
                         a guard against a runaway fork, not a parallelism
                         allowance; it counts threads, so it must sit above
                         code.threads
     code.output_cap     bytes of stdout plus stderr one execution may write
-    code.reserve_memory memory kept back for proofs itself, and for a local
-                        llama-server if it shares the machine
+    code.reserve_memory memory for proofs itself, inside the command's
+                        memory cap (total_memory)
 
 Sizes take a K, M, G or T suffix (powers of 1024) or a bare byte count.
 
 "Per execution" is per script run: one call of the run_code tool is one
-fresh process tree, killed when it passes any of its limits. code.jobs is
-the only machine-wide number, and code.jobs x code.memory +
-code.reserve_memory must fit in physical memory — check() refuses a run
-that does not, since running out of memory is what takes a machine down.
-Threads beyond the CPU count only slow things down, so that is a warning.
+fresh process tree, killed when it passes any of its limits. code.memory
+is the memory the script's processes hold (execution.py's watchdog); the
+files it writes to its private /tmp are capped separately at the same size
+(sandbox.inner_argv). Nothing here is machine-wide: whether the commands
+running at once fit in this machine's memory is for the person starting
+them to judge. Each command is capped as a whole at total_memory (the
+systemd scope, sandbox.relaunch), so one that runs away is stopped without
+taking down anything outside it.
 
 This module is standalone: it imports nothing from this package.
 """
@@ -64,7 +69,7 @@ CONJECTURE_FILENAME = "limits.json"       # in a conjecture directory
 DEFAULTS: Dict[str, Any] = {
     "code.timeout": 600,
     "code.memory": "8G",
-    "code.jobs": 1,
+    "code.loops": 1,
     "code.threads": 1,
     "code.max_tasks": 32,
     "code.output_cap": "1M",
@@ -133,7 +138,7 @@ def _parse(key: str, value: Any) -> int:
 class Limits:
     timeout: int
     memory: int
-    jobs: int
+    loops: int
     threads: int
     max_tasks: int
     output_cap: int
@@ -219,50 +224,26 @@ def resolve(
     )
 
 
-def physical_memory() -> Optional[int]:
-    """This machine's physical memory in bytes, None when it cannot be read."""
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (ValueError, OSError, AttributeError):
-        return None
+def total_memory(limits: Limits, loops: int) -> int:
+    """What a command running loops scripts at once may hold at most: every
+    script at its cap, plus the reserve for proofs itself."""
+    return max(1, loops) * limits.memory + limits.reserve_memory
 
 
-def total_memory(limits: Limits) -> int:
-    """What a run may hold at most: every job at its cap, plus the reserve."""
-    return limits.jobs * limits.memory + limits.reserve_memory
+def total_tasks(limits: Limits, loops: int) -> int:
+    """The tasks such a command may have at most: every script at its cap,
+    plus room for proofs' own threads."""
+    return max(1, loops) * limits.max_tasks + 256
 
 
-def total_tasks(limits: Limits) -> int:
-    """The tasks a run may have at most: every job at its cap, plus room
-    for proofs' own threads."""
-    return limits.jobs * limits.max_tasks + 256
-
-
-def check(limits: Limits, overcommit: bool = False) -> Tuple[List[str], List[str]]:
-    """(errors, warnings) for running under limits on this machine. An
-    error stops the run; overcommit turns the memory error into a warning."""
-    errors: List[str] = []
+def check(limits: Limits) -> List[str]:
+    """Warnings about limits that work against each other on this machine.
+    None of them stops a run."""
     warnings: List[str] = []
-    ram = physical_memory()
-    need = total_memory(limits)
-    if ram is not None and need > ram:
-        msg = (
-            f"code.jobs x code.memory + code.reserve_memory = "
-            f"{limits.jobs} x {format_size(limits.memory)} + "
-            f"{format_size(limits.reserve_memory)} = {format_size(need)}, "
-            f"more than this machine's {human_size(ram)} of memory"
-        )
-        if overcommit:
-            warnings.append(msg + " (--code-overcommit)")
-        else:
-            errors.append(
-                msg + ". Lower code.jobs or code.memory, or pass "
-                "--code-overcommit to run anyway."
-            )
     cpus = os.cpu_count()
-    if cpus is not None and limits.jobs * limits.threads > cpus:
+    if cpus is not None and limits.loops * limits.threads > cpus:
         warnings.append(
-            f"code.jobs x code.threads = {limits.jobs * limits.threads} is "
+            f"code.loops x code.threads = {limits.loops * limits.threads} is "
             f"more than this machine's {cpus} hardware threads: executions "
             f"running together will slow each other down"
         )
@@ -272,4 +253,4 @@ def check(limits: Limits, overcommit: bool = False) -> Tuple[List[str], List[str
             f"code.threads ({limits.threads}): Sage's helper processes count "
             f"against it too"
         )
-    return errors, warnings
+    return warnings

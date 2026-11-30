@@ -73,8 +73,8 @@ class Code:
     # ("prover", "reviser", "verifier"), given the agent's directory
     # (tools/run_code/tool.py: run_code with all but scripts bound).
     tools: Dict[str, Any] = field(default_factory=dict)
-    # How many proof loops may run code: the machine-wide job slots this
-    # process holds.
+    # How many proof loops may run code: code.loops, at most the loops (or
+    # parallel verifiers) the command has.
     loops: int = 0
     # The note the prover's task carries on how to cite a computation.
     answer_note: str = ""

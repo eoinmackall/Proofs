@@ -650,8 +650,7 @@ server options.
 | `--my-lemmas N` | ⌊`--window-size`/2⌋ | `--strategy recent`: how many of your own most recently proved lemmas the agents also see, overlap with `--lemmas-all` shown once. `-1` shows all. Also taken by `proofs repair`. |
 | `--tool-mode {auto,json}` | `auto` | How agents call tools such as `search_lemmas`. `auto` uses the server's native tool calling and falls back to a JSON protocol the first time the server refuses it (llama-server needs `--jinja` for native calls); `json` uses the protocol from the start. Also taken by `proofs repair`. |
 | `--tools LIST` | off | Let the prover and the reviser run code: a comma-separated list of tools the conjecture's `tools.lock` declares (`sage`, `python`), or `all`. The whole run is then sandboxed. See [Code tools](#code-tools-sage-python); with `--parallel`, see [Coding loops](#coding-loops). |
-| `--code-timeout`, `--code-memory`, `--code-jobs`, `--code-threads`, `--code-max-tasks`, `--code-output-cap`, `--code-reserve-memory` | see `proofs limits` | Override one [code limit](#limits) for this run. |
-| `--code-overcommit` | off | Run even when `code.jobs` × `code.memory` + `code.reserve_memory` exceeds this machine's memory. |
+| `--code-timeout`, `--code-memory`, `--code-loops`, `--code-threads`, `--code-max-tasks`, `--code-output-cap`, `--code-reserve-memory` | see `proofs limits` | Override one [code limit](#limits) for this run. |
 | `--unsandboxed-code` | off | Run code without the sandbox (where bubblewrap is unavailable). Scripts then run with your permissions, network and files. |
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
 | `--resume RUN_ID` | off | Continue the given run from its checkpoint. |
@@ -899,21 +898,23 @@ effect and where each value came from.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `code.timeout` | 600 | Seconds one execution may run. |
-| `code.memory` | 8G | Memory one execution may hold, all its processes together. |
-| `code.jobs` | 1 | Code job slots on this machine, shared by every proofs command on it: `verify` or `repair` with `--tools` takes one, `proofs run` one per [coding loop](#coding-loops). |
+| `code.memory` | 8G | Memory one execution's processes may hold, all together. Its private `/tmp` (where its `$HOME` is) is held in memory too, and capped separately at the same size. |
+| `code.loops` | 1 | How many loops of one command may run code: `proofs run` gets min(`code.loops`, `--parallel`) [coding loops](#coding-loops); `verify` and `repair` let up to `code.loops` of their parallel verifiers run a script at once. Per command: two commands running at once each get their own. |
 | `code.threads` | 1 | Threads one execution is told to use (OpenMP, BLAS, Sage); as many as you pass. |
 | `code.max_tasks` | 32 | Processes and threads one execution may have at once: a guard against a runaway fork. It counts threads, so keep it above `code.threads`. |
 | `code.output_cap` | 1M | Bytes of output one execution may write. |
-| `code.reserve_memory` | 4G | Memory kept back for proofs itself — raise it when a local llama-server shares the machine. |
+| `code.reserve_memory` | 4G | Memory for proofs itself, inside the command's memory cap (below). |
 
 An execution past a limit is killed and the agent is told which limit, so
-it can make the computation smaller. A run is refused when `code.jobs` ×
-`code.memory` + `code.reserve_memory` exceeds physical memory (unless
-`--code-overcommit`), since that is what takes a machine down; more threads
-than the machine has only slows things down, so that is a warning. Where
-`systemd-run` is available the whole sandboxed run also sits in one
-systemd scope capped at that total, so a runaway the watchdog misses is
-killed by the kernel instead of the machine running out.
+it can make the computation smaller; a write past the `/tmp` cap fails
+with "No space left on device". Where `systemd-run` is available, the
+whole sandboxed command also sits in one systemd scope capped at its
+coding loops × `code.memory` + `code.reserve_memory`, so a runaway the
+watchdog misses is killed by the kernel inside that scope, and nothing
+outside it is touched. Proofs does not check that the commands you run at
+once fit in the machine's memory together; size `code.loops` and
+`code.memory` for what you run. More threads than the machine has only
+slows things down, so that is a warning.
 
 ### Modes and the hotkey
 
@@ -1249,16 +1250,13 @@ last worker out stops.
 
 ### Coding loops
 
-With `--tools`, a run takes one **code job slot** per loop that
-may run code. `code.jobs` (see [Limits](#limits)) is the number of slots on
-the machine, shared by every proofs command running on it — a slot is a
-lock file in `$XDG_RUNTIME_DIR/proofs/slots/`, held until the command
-exits — so `--parallel 3` with `code.jobs` 2 and no other run in progress
-gets two **coding loops** (loop-0 and loop-1) and one loop without code,
-whose prover, reviser and verifiers are never offered `run_code`. A
-command that finds every slot taken says so: `proofs run` goes on with no
-coding loops; `proofs verify` or `proofs repair` with `--tools` stops,
-since its one loop needs one.
+With `--tools`, the first `code.loops` loops of a run (see
+[Limits](#limits)) may run code: `--parallel 3` with `code.loops` 2 gets
+two **coding loops** (loop-0 and loop-1) and one loop without code, whose
+prover, reviser and verifiers are never offered `run_code`. `--code-loops`
+sets it for one command. Each command counts its own coding loops: two
+runs started at once with `code.loops` 2 run up to four scripts between
+them.
 
 The lemma generator is told how many coding loops there are, and may mark
 a candidate `"computation": true` when proving it needs a computer search
