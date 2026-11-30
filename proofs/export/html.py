@@ -8,8 +8,15 @@ side panel with its proof, what it cites and what cites it, and an option
 to highlight its full chain. Wheel or pinch zooms, dragging pans, the
 search box finds a lemma by id or hex suffix. A lemma that settles the
 conjecture is ringed twice and always labelled; a suspended lemma
-(exported only with --suspended) is red and ringed in red, and its panel
-says why it is suspended.
+(exported only with --suspended) keeps its user's colour, ringed in red,
+and its panel says why it is suspended.
+
+The axioms the exported lemmas cite are nodes of the graph (graph.py),
+grey dots of one size in their own row under the lemmas: hovering one
+shows its slogan and statement, clicking it pins its statement, source
+and the lemmas citing it — the page's counterpart of the LaTeX export's
+Axioms section. An id axioms.toml does not hold is drawn anyway, as an
+empty dashed circle, and marked as such.
 
 Three themes, on a Light / Dark / Theme switch: neutral light, neutral
 dark, and Theme — the documentation site's palette (docs/assets/style.css),
@@ -94,12 +101,14 @@ def _script_json(value: Any) -> str:
             .replace(" ", "\\u2029"))
 
 
-def _cited_axioms(node: Mapping[str, Any]) -> List[str]:
-    out: List[str] = []
-    for r in node.get("cited_axioms") or []:
-        if isinstance(r, str) and r.strip() and r not in out:
-            out.append(r)
-    return out
+def _axioms_by_id(axioms: Optional[Sequence[Mapping[str, Any]]]) -> Dict[str, Mapping[str, Any]]:
+    by_id: Dict[str, Mapping[str, Any]] = {}
+    for axiom in axioms or []:
+        if isinstance(axiom, Mapping):
+            aid = str(axiom.get("id") or "").strip()
+            if aid:
+                by_id[aid] = axiom
+    return by_id
 
 
 def render(
@@ -111,26 +120,41 @@ def render(
     scope: str,
     theme: str = "proofs",
     suspended: Optional[Mapping[str, Sequence[str]]] = None,
+    axioms: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> str:
     """The page for graph (graph.layout's result) with labels (graph.labelled's
     nodes), lemmas mapping each id to its node with its proof, opening in
     theme (a THEMES key). suspended maps each suspended lemma to why it is
-    suspended, for its panel."""
+    suspended, for its panel. axioms is the conjecture's axioms
+    (axioms.toml's, as loaded), for the axiom nodes' text."""
     suspended = suspended or {}
     if theme not in THEMES:
         raise ValueError(f"the page's theme is one of {', '.join(THEMES)}, not {theme!r}")
+    by_id = _axioms_by_id(axioms)
     nodes = []
     for nd in graph["nodes"]:
-        node = lemmas.get(nd["id"]) or {}
-        nodes.append({
+        out: Dict[str, Any] = {
             "id": nd["id"], "o": nd["owner"], "row": nd["row"],
             "x": nd["x"], "y": nd["y"], "r": nd["r"], "n": nd["cited_by"],
             "s": nd["suspended"], "res": nd.get("settles"), "ext": nd["external"],
             "why": list(suspended.get(nd["id"], ())) if nd["suspended"] else [],
-            "axioms": _cited_axioms(node),
-            "st": str(node.get("statement") or "").strip(),
-            "pf": str(node.get("proof") or "").strip(),
-        })
+        }
+        if nd.get("axiom"):
+            # An axiom: its slogan, statement and source, or missing.
+            axiom = by_id.get(nd["id"]) or {}
+            out.update({
+                "ax": True, "miss": bool(nd.get("missing")),
+                "sl": str(axiom.get("slogan") or "").strip(),
+                "st": str(axiom.get("statement") or "").strip(),
+                "src": str(axiom.get("source") or "").strip(),
+            })
+        else:
+            node = lemmas.get(nd["id"]) or {}
+            out.update({
+                "st": str(node.get("statement") or "").strip(),
+                "pf": str(node.get("proof") or "").strip(),
+            })
+        nodes.append(out)
     data = {
         "width": graph["width"], "height": graph["height"], "rows": graph["rows"],
         "users": graph["users"], "nodes": nodes, "edges": graph["edges"],

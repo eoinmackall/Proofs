@@ -87,8 +87,8 @@ def export_entry(
     document was written.
 
     Suspended lemmas (core/suspension.py) are left out unless
-    include_suspended (--suspended) asks for them; then they are drawn in
-    red in the graph and marked, with the reasons, in the document.
+    include_suspended (--suspended) asks for them; then they are ringed
+    in red in the graph and marked, with the reasons, in the document.
     Suspension spreads up the citations, so leaving them out never leaves
     an exported lemma citing one; a suspended LEMMA_ID without
     --suspended is an error, since nothing of it would be exported.
@@ -202,14 +202,16 @@ def _export_graph(ctx: Context, dag, order, suspended: Dict[str, List[str]],
                   scope: str, conjecture_name: str, conjecture: str, out: Path,
                   fmt: str, theme: Optional[str], parser: argparse.ArgumentParser) -> int:
     """The citation graph of the lemmas in order, as the interactive page
-    or the image. A suspended lemma (exported only with --suspended) is
-    drawn in red with a red ring, so the picture says which results are
+    or the image, with the axioms they cite as nodes of their own. A
+    suspended lemma (exported only with --suspended) is
+    ringed in red, so the picture says which results are
     not to be relied on yet; a lemma that settles the conjecture is ringed
     and always labelled, so it says what is done. suspended maps each
     suspended lemma in order to why it is suspended."""
     lemmas = dag.lemmas
     settles = _settles(ctx, dag, order, conjecture)
-    laid_out = graph.layout(order, lemmas, set(suspended), settles)
+    known = {str(a.get("id")) for a in dag.axioms or [] if isinstance(a, dict)}
+    laid_out = graph.layout(order, lemmas, set(suspended), settles, known)
     if fmt == "png":
         try:
             png.render_to(out, laid_out, title=conjecture_name,
@@ -226,14 +228,16 @@ def _export_graph(ctx: Context, dag, order, suspended: Dict[str, List[str]],
             scope=scope,
             theme=theme or "proofs",
             suspended=suspended,
+            axioms=dag.axioms,
         )
         latex.write(out, page)
     for lid, kind in settles.items():
         ctx.ui.log(f"Marked {lid}: it {graph.SETTLES_TEXT[kind]}.")
     if suspended:
-        ctx.ui.log(f"Marked {len(suspended)} suspended lemma(s) in red.")
+        ctx.ui.log(f"Ringed {len(suspended)} suspended lemma(s) in red.")
+    n_axioms = sum(1 for nd in laid_out["nodes"] if nd["axiom"])
     ctx.ui.log(
-        f"Exported the citation graph of {len(order)} lemma(s) "
-        f"({len(laid_out['edges'])} citation(s)) to {out}."
+        f"Exported the citation graph of {len(order)} lemma(s) and "
+        f"{n_axioms} axiom(s) ({len(laid_out['edges'])} citation(s)) to {out}."
     )
     return 0

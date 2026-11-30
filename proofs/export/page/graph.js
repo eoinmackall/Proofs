@@ -17,6 +17,9 @@
   const cites = Array.from({ length: n }, () => []);
   const citers = Array.from({ length: n }, () => []);
   for (const [a, b] of E) { cites[a].push(b); citers[b].push(a); }
+  // The axioms the lemmas cite are nodes too (d.ax), after the lemmas,
+  // in their own row under them (graph.py).
+  const nAxioms = N.filter((d) => d.ax).length, nLemmas = n - nAxioms;
   const index = new Map(N.map((d, i) => [d.id, i]));
 
   // Hit testing: nodes grouped by y (one group per row, and the strip),
@@ -51,6 +54,7 @@
       surface: v("--surface"), ink: v("--ink"), ink2: v("--ink2"),
       muted: v("--muted"), edgeInk: v("--edge-ink"), edgeAlpha: parseFloat(v("--edge-alpha")) || 0.1,
       wash: v("--wash"), hl: v("--hl"), settle: v("--settle"), suspended: v("--suspended"),
+      axiom: v("--axiom"),
       users: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => v("--u" + i)), other: v("--other"),
     };
   }
@@ -60,10 +64,17 @@
   const SETTLE_RINGS = [3.5, 7];
   const SETTLES_TEXT = { proved: "proves the conjecture", disproved: "disproves the conjecture" };
   // A suspended lemma (d.s, exported only with --suspended): filled with
-  // --suspended whoever proved it, and ringed in it at this offset.
+  // its user's colour like any other, and ringed in --suspended at this
+  // offset, SUSPENDED_PX wide.
   const SUSPENDED_RING = 3;
-  // How far past its radius a lemma's own rings reach.
-  const ringReach = (d) => (d.res ? SETTLE_RINGS[1] : d.s ? SUSPENDED_RING : 0);
+  const SUSPENDED_PX = 1.5;
+  // An axiom is a dot like a lemma's, filled with --axiom (it has no
+  // user); one axioms.toml does not hold (d.miss) is an empty dashed
+  // circle, AXIOM_PX wide.
+  const AXIOM_PX = 1.5;
+  // How far past its radius a node's own rings reach.
+  const ringReach = (d) => (d.ax ? 0 : d.res ? SETTLE_RINGS[1] : d.s ? SUSPENDED_RING : 0);
+  const reachOf = (d, r) => r + ringReach(d);
   const userVar = (o) => (o < 8 ? `var(--u${o})` : "var(--other)");
 
   // ----------------------------------------------------------------- view
@@ -265,21 +276,21 @@
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  // Nodes batched by owner, the suspended ones in a batch of their own
-  // (key -1): one path, one fill and one ring stroke per batch; then the
-  // suspended lemmas' red rings and the settling lemmas' double rings, a
-  // stroke each. Off-screen nodes are skipped.
+  // Nodes batched by owner: one path, one fill and one ring stroke per
+  // batch; then the suspended lemmas' red rings and the settling lemmas'
+  // double rings, a stroke each. Off-screen nodes are skipped.
   function paintNodes(c, list) {
-    const batches = new Map(), rings = [], held = [];
+    const batches = new Map(), rings = [], held = [], dashed = [];
     for (const i of list) {
       const d = N[i], x = sx(d), y = sy(d), r = rs(d);
-      const reach = r + ringReach(d) + 1;
+      const reach = reachOf(d, r) + 1;
       if (x < -reach || x > W + reach || y < -reach || y > H + reach) continue;
+      if (d.ax && d.miss) { dashed.push(x, y, r); continue; }
       if (d.res) rings.push(x, y, r);
       if (d.s) held.push(x, y, r);
-      const key = d.s ? -1 : d.o;
-      if (!batches.has(key)) batches.set(key, []);
-      batches.get(key).push(x, y, r);
+      // Batched by owner; the axioms (owner -1) in a batch of their own.
+      if (!batches.has(d.o)) batches.set(d.o, []);
+      batches.get(d.o).push(x, y, r);
     }
     for (const [key, pts] of batches) {
       c.beginPath();
@@ -287,11 +298,25 @@
         c.moveTo(pts[j] + pts[j + 2], pts[j + 1]);
         c.arc(pts[j], pts[j + 1], pts[j + 2], 0, 2 * Math.PI);
       }
-      c.fillStyle = key < 0 ? C.suspended : userColour(key);
+      c.fillStyle = key < 0 ? C.axiom : userColour(key);
       c.fill();
       c.strokeStyle = C.surface;
       c.lineWidth = 1;
       c.stroke();
+    }
+    if (dashed.length) {
+      c.beginPath();
+      for (let j = 0; j < dashed.length; j += 3) {
+        c.moveTo(dashed[j] + dashed[j + 2], dashed[j + 1]);
+        c.arc(dashed[j], dashed[j + 1], dashed[j + 2], 0, 2 * Math.PI);
+      }
+      c.fillStyle = C.surface;
+      c.fill();
+      c.setLineDash([3, 2]);
+      c.strokeStyle = C.axiom;
+      c.lineWidth = AXIOM_PX;
+      c.stroke();
+      c.setLineDash([]);
     }
     if (held.length) {
       c.beginPath();
@@ -300,7 +325,7 @@
         c.arc(held[j], held[j + 1], held[j + 2] + SUSPENDED_RING, 0, 2 * Math.PI);
       }
       c.strokeStyle = C.suspended;
-      c.lineWidth = 1.5;
+      c.lineWidth = SUSPENDED_PX;
       c.stroke();
     }
     if (rings.length) {
@@ -344,7 +369,7 @@
     c.font = "12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
     for (const i of D.labels) {
       const d = N[i], top = isTop(d) || !!d.res;
-      const r = rs(d) + ringReach(d);
+      const r = reachOf(d, rs(d));
       const text = d.res ? `${shortId(d.id)} · ${SETTLES_TEXT[d.res]}`
         : shortId(d.id) + (top ? "" : ` (${d.n})`);
       const w = c.measureText(text).width + 8, x = sx(d);
@@ -374,25 +399,35 @@
       }
     }
     permanentLabels(c);
+    if (nAxioms) {
+      // The axiom row's caption, left of its first axiom (or under it,
+      // with no room there).
+      let first = -1;
+      for (let i = nLemmas; i < n; i++) if (N[i].row === 0 && (first < 0 || N[i].x < N[first].x)) first = i;
+      if (first >= 0) rowCaption(c, N[first], "axioms");
+    }
     // The strip's caption: left of its first lemma, or, with no room there
     // on screen (the strip is the widest row, so at the fitted view its
     // first lemma is near the edge), under it, left-aligned with it —
     // nothing is ever drawn below the strip, past the id labels a close
     // zoom puts under each lemma.
-    if (D.strip) {
-      const first = groups[groups.length - 1][0];
-      const d = N[first], text = "not yet connected";
-      c.font = "italic 13px system-ui, -apple-system, sans-serif";
-      c.fillStyle = C.muted;
-      if (sx(d) - 14 - c.measureText(text).width >= 8) {
-        c.textAlign = "right";
-        c.textBaseline = "middle";
-        c.fillText(text, sx(d) - 14, sy(d));
-      } else {
-        c.textAlign = "left";
-        c.textBaseline = "top";
-        c.fillText(text, Math.max(8, sx(d) - rs(d)), sy(d) + rs(d) + (COL * k >= 56 ? 20 : 8));
-      }
+    if (D.strip) rowCaption(c, N[groups[groups.length - 1][0]], "not yet connected");
+  }
+
+  // A row's caption: left of its first node d, or under it, left-aligned
+  // with it, when there is no room there on screen.
+  function rowCaption(c, d, text) {
+    c.font = "italic 13px system-ui, -apple-system, sans-serif";
+    c.fillStyle = C.muted;
+    const r = reachOf(d, rs(d));
+    if (sx(d) - r - 10 - c.measureText(text).width >= 8) {
+      c.textAlign = "right";
+      c.textBaseline = "middle";
+      c.fillText(text, sx(d) - r - 10, sy(d));
+    } else {
+      c.textAlign = "left";
+      c.textBaseline = "top";
+      c.fillText(text, Math.max(8, sx(d) - r), sy(d) + r + (COL * k >= 56 ? 20 : 8));
     }
   }
 
@@ -442,7 +477,7 @@
     strokeEdges(c, edges, C.hl, 1.4);
     paintNodes(c, nodes.sort((a, b) => N[a].r - N[b].r));
     // The focus ring, outside a lemma's own rings.
-    const d = N[f], fr = rs(d) + ringReach(d) + (d.res || d.s ? 3.5 : 3);
+    const d = N[f], fr = reachOf(d, rs(d)) + (d.res || d.s ? 3.5 : 3);
     c.beginPath();
     c.arc(sx(d), sy(d), fr, 0, 2 * Math.PI);
     c.strokeStyle = C.hl;
@@ -570,7 +605,6 @@
     if (!rendered.has(key)) rendered.set(key, texToHtml(N[i][field] || ""));
     return rendered.get(key);
   }
-
   // ------------------------------------------------------- tooltip & panel
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -579,9 +613,25 @@
     return e;
   }
 
+  // A node's marker for the panel and the link lists: a lemma's dot in
+  // its user's colour (ringed when suspended), an axiom's grey one.
+  function marker(d) {
+    if (d.ax) return el("span", d.miss ? "dot axiom missing" : "dot axiom");
+    const dot = el("span", d.s ? "dot suspended" : "dot");
+    dot.style.background = userVar(d.o);
+    return dot;
+  }
+
   function meta(i) {
     const d = N[i], m = el("div", "meta");
-    m.textContent = `${D.users[d.o].id} · cites ${cites[i].length} · cited by ${citers[i].length}`;
+    if (d.ax) {
+      m.textContent = `axiom · cited by ${citers[i].length}`;
+      if (d.miss) m.append(el("span", "badge suspended", "not in axioms.toml"));
+      return m;
+    }
+    const nAx = cites[i].filter((j) => N[j].ax).length;
+    m.textContent = `${D.users[d.o].id} · cites ${cites[i].length - nAx}` +
+      (nAx ? ` and ${nAx} axiom${nAx === 1 ? "" : "s"}` : "") + ` · cited by ${citers[i].length}`;
     if (d.res) m.append(el("span", "badge settle", SETTLES_TEXT[d.res]));
     if (d.s) m.append(el("span", "badge suspended", "suspended"));
     return m;
@@ -590,11 +640,12 @@
   function showTip(i, px, py) {
     tip.replaceChildren();
     tip.append(el("div", "mono", N[i].id), meta(i));
+    if (N[i].sl) tip.append(el("div", "slogan", N[i].sl));
     const body = el("div", "tex");
     if (N[i].st) body.innerHTML = tex(i, "st");
     else body.append(el("span", "empty", "No statement recorded."));
     tip.append(body);
-    if (i !== pinned) tip.append(el("div", "more", "Click for the proof."));
+    if (i !== pinned) tip.append(el("div", "more", N[i].ax ? "Click for its source and citers." : "Click for the proof."));
     tip.hidden = false;
     const tw = tip.offsetWidth, th = tip.offsetHeight;
     let x = px + 16, y = py + 16;
@@ -615,9 +666,7 @@
         continue;
       }
       const b = el("button");
-      const dot = el("span", N[j].s ? "dot suspended" : "dot");
-      if (!N[j].s) dot.style.background = userVar(N[j].o);
-      b.append(dot, document.createTextNode(shortId(id)));
+      b.append(marker(N[j]), document.createTextNode(shortId(id)));
       b.title = id;
       b.addEventListener("click", () => { pin(j); centre(j); });
       box.append(b);
@@ -633,8 +682,7 @@
     const d = N[i];
     panel.replaceChildren();
     const head = el("div", "head");
-    const dot = el("span", d.s ? "dot suspended" : "dot");
-    if (!d.s) dot.style.background = userVar(d.o);
+    const dot = marker(d);
     dot.style.marginTop = "5px";
     const close = el("button", "close", "×");
     close.setAttribute("aria-label", "Close");
@@ -658,6 +706,17 @@
     box.append(cb, count);
     panel.append(box);
 
+    if (d.ax) {
+      if (d.sl) section("Slogan", el("div", "slogan", d.sl));
+      const st = el("div", "tex");
+      if (d.st) st.innerHTML = tex(i, "st");
+      else st.append(el("span", "empty", d.miss ? "Not in axioms.toml: no statement." : "No statement recorded."));
+      section("Statement", st);
+      if (d.src) section("Source", el("div", "", d.src));
+      section(`Cited by (${citers[i].length})`, linkList(citers[i].map((j) => N[j].id)));
+      panel.scrollTop = 0;
+      return;
+    }
     if (d.s) {
       const why = el("ul", "why");
       for (const r of d.why.length ? d.why : ["suspended"]) why.append(el("li", "", r));
@@ -671,15 +730,12 @@
     if (d.pf) pf.innerHTML = tex(i, "pf");
     else pf.append(el("span", "empty", "No proof recorded."));
     section("Proof", pf);
-    const cited = cites[i].map((j) => N[j].id).concat(d.ext);
+    const cited = cites[i].filter((j) => !N[j].ax).map((j) => N[j].id).concat(d.ext);
+    const axioms = cites[i].filter((j) => N[j].ax).map((j) => N[j].id);
     section(`Cites (${cited.length})`, cited.length ? linkList(cited) : el("div", "empty", "Nothing."));
+    if (axioms.length) section(`Axioms (${axioms.length})`, linkList(axioms));
     section(`Cited by (${citers[i].length})`,
             citers[i].length ? linkList(citers[i].map((j) => N[j].id)) : el("div", "empty", "Nothing yet."));
-    if (d.axioms.length) {
-      const axioms = el("div", "links");
-      for (const a of d.axioms) axioms.append(el("span", "", a));
-      section(`Axioms (${d.axioms.length})`, axioms);
-    }
     panel.scrollTop = 0;
   }
 
@@ -770,7 +826,6 @@
   });
 
   $("fit").addEventListener("click", () => { fit(); moved(); });
-
   // Search: an exact id, or the one id containing what was typed (a hex
   // suffix is usually enough).
   const search = $("search");
@@ -844,6 +899,11 @@
     row.append(el("span", "dot suspended"), el("span", "", `suspended (${N.filter((d) => d.s).length})`));
     legend.append(row);
   }
+  if (nAxioms) {
+    const row = el("div");
+    row.append(el("span", "dot axiom"), el("span", "", `axiom (${nAxioms})`));
+    legend.append(row);
+  }
   for (const kind of ["proved", "disproved"]) {
     if (!N.some((d) => d.res === kind)) continue;
     const row = el("div", "settled");
@@ -851,7 +911,9 @@
     legend.append(row);
   }
   legend.append(el("div", "note",
-    `${n} lemma${n === 1 ? "" : "s"} · ${E.length} citation${E.length === 1 ? "" : "s"} · node size ∝ times cited`));
+    `${nLemmas} lemma${nLemmas === 1 ? "" : "s"}` +
+    (nAxioms ? ` · ${nAxioms} axiom${nAxioms === 1 ? "" : "s"}` : "") +
+    ` · ${E.length} citation${E.length === 1 ? "" : "s"} · ${nAxioms ? "lemma" : "node"} size ∝ times cited`));
 
   applyTheme();
   new ResizeObserver(resize).observe(stage);

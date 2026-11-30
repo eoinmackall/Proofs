@@ -63,7 +63,9 @@ point, where the command's own docstring says what it does:
     -o/--out names, created if it is not there yet, as -n/--name or a
     name after what is exported. -o/--out is required: the document is the
     user's artifact, not the project's data. Suspended lemmas are left out
-    unless --suspended asks for them, marked in red.
+    unless --suspended asks for them, marked in red. The axioms the
+    exported lemmas cite go in every export: an Axioms section in LaTeX,
+    grey nodes in their own row in the graph.
   * init (workspace.init) creates DIR/conjectures/, writes the .proofs
     marker and writes or updates the proofs block of DIR/.gitignore. It
     is safe to re-run, and refuses a DIR inside another workspace.
@@ -519,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--suspended", action="store_true",
-        help="Include suspended lemmas, drawn in red in the graph and "
+        help="Include suspended lemmas, ringed in red in the graph and "
              "marked, with the reasons, in the document. Default: they are "
              "left out.",
     )

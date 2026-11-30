@@ -9,9 +9,15 @@ The layout is layered, dependencies at the bottom:
             citation therefore runs from a higher row down to a lower one,
             so whether an edge is "cites" or "cited by" reads off the
             picture's vertical direction.
-    strip   a lemma no exported lemma cites and that cites none of them is
-            not yet connected: it goes in a strip under the rows rather
-            than padding row 0.
+    axioms  the axioms the exported lemmas cite are nodes too: row 0,
+            under every lemma (whose rows then start at 1), each citation
+            of one an edge down to it. An axiom has no user, so the
+            renderers fill it with the theme's neutral grey ("axiom"),
+            and its size is fixed (AXIOM_R) rather than grown with its
+            citations — every axiom is equally a foundation.
+    strip   a lemma no exported lemma cites and that cites neither a lemma
+            nor an axiom is not yet connected: it goes in a strip under the
+            rows rather than padding the bottom lemma row.
     order   within a row, lemmas are ordered by a few barycenter sweeps —
             each lemma moved toward the mean position of its neighbours,
             alternately those below and those above — which untangles
@@ -21,7 +27,7 @@ The layout is layered, dependencies at the bottom:
     colour  the user whose run proved it (owner_of), in a fixed order:
             users by lemma count, most first, so a user keeps its colour
             between exports of the same DAG unless the counts reorder.
-            A suspended lemma is drawn in the theme's red instead.
+            A suspended lemma keeps it, ringed in the theme's red.
     settles a lemma that settles the conjecture (resolution.find) is
             marked "proved" or "disproved", for the renderers to ring and
             always label.
@@ -54,6 +60,8 @@ __all__ = ["CATEGORICAL", "SETTLES_TEXT", "THEMES", "colour", "labelled", "layou
 COL = 24.0
 GAP = 8.0
 ROW = 64.0
+# An axiom's radius, whatever cites it.
+AXIOM_R = 6.0
 # Node radii: R0 for a lemma nothing cites, growing with the square root of
 # the times cited (area proportional to it), capped at R_MAX.
 R0 = 3.0
@@ -86,27 +94,29 @@ OTHER = {"light": "#898781", "dark": "#898781",
          "proofs": "#6F7D92", "proofs-light": "#8A93A1"}
 # The chart chrome both renderers draw with. settle is the double ring
 # around a lemma that settles the conjecture: the ink, never a hue, since
-# a hue on a node means its user. suspended is the one exception: a
-# suspended lemma (exported only with --suspended) is filled with a
-# vibrant red and ringed in it, whoever proved it, so it stands out as
-# not to be relied on; the ring keeps it apart from a user whose slot is
-# a red. The page's stylesheet carries the same values as --suspended.
+# a hue on a node means its user. axiom fills an axiom: a neutral grey,
+# not a user's hue, apart from OTHER's tinted grey. suspended is the one
+# exception: a
+# suspended lemma (exported only with --suspended) keeps its user's fill
+# and is ringed in a vibrant red, so it stands out as not to be relied
+# on. A ring, not a fill, so it is never confused with a user whose slot
+# is a red. The page's stylesheet carries the same values as --suspended.
 THEMES = {
     "light": {"surface": "#fcfcfb", "ink": "#0b0b0b", "ink2": "#52514e",
               "muted": "#898781", "edge": "#0b0b0b", "edge_alpha": 0.10,
-              "settle": "#0b0b0b",
+              "settle": "#0b0b0b", "axiom": "#B4B2AB",
                "suspended": "#E10600"},
     "dark": {"surface": "#1a1a19", "ink": "#ffffff", "ink2": "#c3c2b7",
              "muted": "#898781", "edge": "#ffffff", "edge_alpha": 0.12,
-             "settle": "#ffffff",
+             "settle": "#ffffff", "axiom": "#6E6D68",
              "suspended": "#FF3B30"},
     "proofs": {"surface": "#121925", "ink": "#F3EEE4", "ink2": "#BDBDBD",
                "muted": "#92A2B8", "edge": "#DCEBFA", "edge_alpha": 0.12,
-               "settle": "#F3EEE4",
+               "settle": "#F3EEE4", "axiom": "#9E9E9E",
                "suspended": "#FF3B3B"},
     "proofs-light": {"surface": "#FFFFFF", "ink": "#18202C", "ink2": "#4F5866",
                      "muted": "#646D7C", "edge": "#1B2B45", "edge_alpha": 0.10,
-                     "settle": "#18202C",
+                     "settle": "#18202C", "axiom": "#A6A6A6",
                      "suspended": "#E10600"},
 }
 # What a settling lemma's label and legend entry say, by resolution kind.
@@ -123,9 +133,9 @@ def short_id(lemma_id: str) -> str:
     return str(lemma_id)
 
 
-def _cited(node: Mapping[str, Any]) -> List[str]:
+def _cited(node: Mapping[str, Any], field: str = "cited_lemmas") -> List[str]:
     out: List[str] = []
-    for entry in node.get("cited_lemmas") or []:
+    for entry in node.get(field) or []:
         if isinstance(entry, str) and entry.strip() and entry not in out:
             out.append(entry)
     return out
@@ -155,42 +165,59 @@ def layout(
     lemmas: Mapping[str, Mapping[str, Any]],
     suspended: Optional[Set[str]] = None,
     settles: Optional[Mapping[str, str]] = None,
+    axioms: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """The laid-out graph of the lemmas in order (dependency order, as
-    export_entry settles it). A citation of a lemma outside order is not
-    an edge (it is kept in the node's "external" list); one that would
-    run upward — only a citation cycle, which _post_order cuts — is kept
-    as an edge but not used for the rows. settles maps the lemmas that
-    settle the conjecture to their kind, "proved" or "disproved".
+    export_entry settles it) and the axioms they cite. A citation of a
+    lemma outside order is not an edge (it is kept in the node's
+    "external" list); one that would run upward — only a citation cycle,
+    which _post_order cuts — is kept as an edge but not used for the rows.
+    settles maps the lemmas that settle the conjecture to their kind,
+    "proved" or "disproved". axioms is the ids axioms.toml holds: a cited
+    id it lacks is still a node, marked missing.
 
     Returns {"nodes", "edges", "users", "rows", "width", "height"}:
-    nodes in order, each {"id", "owner" (index into users), "row" (-1 for
-    the strip), "x", "y", "r", "cited_by" (count), "suspended", "settles"
-    (the kind, or None)}; edges as
-    [citer index, cited index]; users as [{"id", "count"}], the colour
-    order.
+    nodes, the lemmas in order then the axioms in order of first
+    citation, each {"id", "owner" (index into users; -1 for an axiom),
+    "row" (-1 for the strip), "x", "y", "r", "cited_by" (count),
+    "suspended", "settles" (the kind, or None), "external", "axiom",
+    "missing"}; edges as [citer index, cited index]; users as
+    [{"id", "count"}], the colour order.
     """
     ids = [lid for lid in order if isinstance(lemmas.get(lid), Mapping)]
-    index = {lid: i for i, lid in enumerate(ids)}
+    n_lemmas = len(ids)
+    # The axioms, after the lemmas: in order of first citation.
+    for lid in ids[:n_lemmas]:
+        for aid in _cited(lemmas[lid], "cited_axioms"):
+            if aid not in ids[n_lemmas:]:
+                ids.append(aid)
+    is_axiom = [i >= n_lemmas for i in range(len(ids))]
+    index = {lid: i for i, lid in enumerate(ids[:n_lemmas])}
+    axiom_index = {aid: n_lemmas + j for j, aid in enumerate(ids[n_lemmas:])}
     n = len(ids)
     cites: List[List[int]] = [[] for _ in range(n)]
     external: List[List[str]] = [[] for _ in range(n)]
-    for i, lid in enumerate(ids):
+    for i, lid in enumerate(ids[:n_lemmas]):
         for c in _cited(lemmas[lid]):
             if c in index:
                 cites[i].append(index[c])
             else:
                 external[i].append(c)
+        for aid in _cited(lemmas[lid], "cited_axioms"):
+            cites[i].append(axiom_index[aid])
     citers: List[List[int]] = [[] for _ in range(n)]
     for i in range(n):
         for c in cites[i]:
             citers[c].append(i)
 
     # Rows, in one pass: order puts every lemma after what it cites, except
-    # across a cut cycle, whose back edge is skipped here.
+    # across a cut cycle, whose back edge is skipped here. The axioms are
+    # row 0 and the lemmas start at 1 when there are any.
+    base = 1 if n > n_lemmas else 0
     row = [0] * n
-    for i in range(n):
-        row[i] = 1 + max((row[c] for c in cites[i] if c < i), default=-1)
+    for i in range(n_lemmas):
+        row[i] = max(base, 1 + max((row[c] for c in cites[i] if c < i or is_axiom[c]),
+                                   default=-1))
     connected = [bool(cites[i] or citers[i]) for i in range(n)]
     for i in range(n):
         if not connected[i]:
@@ -201,7 +228,8 @@ def layout(
     for i in range(n):
         (rows[row[i]] if row[i] >= 0 else strip).append(i)
 
-    rad = [min(R0 + R_PER * len(citers[i]) ** 0.5, R_MAX) for i in range(n)]
+    rad = [AXIOM_R if is_axiom[i] and AXIOM_R
+           else min(R0 + R_PER * len(citers[i]) ** 0.5, R_MAX) for i in range(n)]
     width = COL + max([_extent(r, rad) for r in rows] + [_extent(strip, rad)])
     x = [0.0] * n
     for r in rows:
@@ -223,11 +251,11 @@ def layout(
             r.sort(key=lambda m: (key[m], x[m]))
             _spread(r, x, rad, width)
     # The strip: by owner, so its colours read as runs, then by id.
-    owners = [owner_of(lid) for lid in ids]
+    owners = [owner_of(lid) if not is_axiom[i] else "" for i, lid in enumerate(ids)]
     strip.sort(key=lambda m: (owners[m], ids[m]))
     _spread(strip, x, rad, width)
 
-    counts = Counter(owners)
+    counts = Counter(owners[:n_lemmas])
     users = sorted(counts, key=lambda u: (-counts[u], u))
     user_index = {u: k for k, u in enumerate(users)}
     # y grows downward: the top row first, row 0 at the bottom, the strip
@@ -241,15 +269,17 @@ def layout(
         k = len(citers[i])
         nodes.append({
             "id": lid,
-            "owner": user_index[owners[i]],
+            "owner": -1 if is_axiom[i] else user_index[owners[i]],
             "row": row[i],
             "x": round(x[i], 2),
             "y": round(y, 2),
             "r": round(rad[i], 2),
             "cited_by": k,
-             "suspended": lid in suspended,
-            "settles": settles.get(lid),
+            "suspended": not is_axiom[i] and lid in suspended,
+            "settles": None if is_axiom[i] else settles.get(lid),
             "external": external[i],
+            "axiom": is_axiom[i],
+            "missing": is_axiom[i] and axioms is not None and lid not in axioms,
         })
     edges = [[i, c] for i in range(n) for c in cites[i]]
     return {
@@ -271,11 +301,13 @@ def labelled(graph: Mapping[str, Any], most_cited: int = 3, top: int = 3) -> Lis
     out."""
     nodes = graph["nodes"]
     out = [i for i, nd in enumerate(nodes) if nd.get("settles")]
-    ranked = sorted((i for i, nd in enumerate(nodes) if nd["cited_by"]),
+    ranked = sorted((i for i, nd in enumerate(nodes)
+                     if nd["cited_by"] and not nd.get("axiom")),
                     key=lambda i: (-nodes[i]["cited_by"], nodes[i]["id"]))
     out += [i for i in ranked[:most_cited] if i not in out]
     top_row = [i for i, nd in enumerate(nodes)
-               if nd["row"] == graph["rows"] - 1 and graph["rows"] > 1]
+               if nd["row"] == graph["rows"] - 1 and graph["rows"] > 1
+               and not nd.get("axiom")]
     if len(top_row) <= top:
         out += [i for i in top_row if i not in out]
     return out

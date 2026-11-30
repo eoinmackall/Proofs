@@ -19,7 +19,9 @@ palette, its dark variant) or proofs-light (its light one): an image has no
 viewer preference to follow, so the choice is made when it is drawn. A
 lemma that settles the conjecture is ringed twice in the ink and always
 labelled with what it settles; a suspended lemma (exported only with
---suspended) is filled with the theme's red and ringed in it.
+--suspended) keeps its user's colour and is ringed in the theme's red.
+The axioms the lemmas cite are grey dots in their own row under them
+(an empty dashed circle for an id axioms.toml does not hold).
 """
 
 from __future__ import annotations
@@ -57,6 +59,8 @@ SETTLE_PX = 2.6
 # A suspended lemma's red ring: its offset past its radius, and width.
 SUSPENDED_RING = 5.0
 SUSPENDED_PX = 2.4
+# A missing axiom's dashed outline width.
+AXIOM_PX = 2.4
 
 
 def _lemmas(count: int) -> str:
@@ -92,8 +96,8 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
     t = g.THEMES[theme]
     nodes = graph["nodes"]
     edges = graph["edges"]
-    # The legend: a dot and "user (n lemmas)" per colour, then the red
-    # ringed dot for a suspended lemma and the double ring for a settling
+    # The legend: a dot and "user (n lemmas)" per colour, then the
+    # red-ringed dot for a suspended lemma and the double ring for a settling
     # one, when there is one. Each entry is (colour, text, mark), mark
     # "fill", "suspended" or "settle".
     users = graph["users"]
@@ -106,7 +110,10 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
                         f"{len(users) - len(shown)} other users ({_lemmas(rest)})", "fill"))
     held_count = sum(1 for nd in nodes if nd["suspended"])
     if held_count:
-        entries.append((t["suspended"], f"suspended ({held_count})", "suspended"))
+        entries.append((t["ink2"], f"suspended ({held_count})", "suspended"))
+    axiom_count = sum(1 for nd in nodes if nd.get("axiom"))
+    if axiom_count:
+        entries.append((t["axiom"], f"axiom ({axiom_count})", "fill"))
     for kind in ("proved", "disproved"):
         if any(nd.get("settles") == kind for nd in nodes):
             entries.append((t["ink2"], g.SETTLES_TEXT[kind], "settle"))
@@ -152,15 +159,29 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
             alpha=t["edge_alpha"] * 1.6, linewidths=EDGE_PX * PT, zorder=1))
 
     rad = [radius(nd["r"]) for nd in nodes]
-    if nodes:
-        sizes = [2 * r for r in rad]
+    lemma_ix = [i for i, nd in enumerate(nodes) if not nd.get("axiom")]
+    # Every dot but a missing axiom's: a lemma in its user's colour, an
+    # axiom in the theme's grey.
+    filled = [i for i, nd in enumerate(nodes) if not (nd.get("axiom") and nd.get("missing"))]
+    if filled:
+        sizes = [2 * rad[i] for i in filled]
         ax.add_collection(EllipseCollection(
-            sizes, sizes, [0] * len(nodes), units="xy",
-            offsets=[(X(nd["x"]), Y(nd["y"])) for nd in nodes],
+            sizes, sizes, [0] * len(filled), units="xy",
+            offsets=[(X(nodes[i]["x"]), Y(nodes[i]["y"])) for i in filled],
             offset_transform=ax.transData,
-            facecolors=[t["suspended"] if nd["suspended"] else g.colour(theme, nd["owner"])
-                        for nd in nodes],
+            facecolors=[t["axiom"] if nodes[i].get("axiom") else g.colour(theme, nodes[i]["owner"])
+                        for i in filled],
             edgecolors=t["surface"], linewidths=1.0 * PT, zorder=2))
+    missing = [i for i, nd in enumerate(nodes) if nd.get("axiom") and nd.get("missing")]
+    if missing:
+        sizes = [2 * rad[i] for i in missing]
+        ax.add_collection(EllipseCollection(
+            sizes, sizes, [0] * len(missing), units="xy",
+            offsets=[(X(nodes[i]["x"]), Y(nodes[i]["y"])) for i in missing],
+            offset_transform=ax.transData, facecolors=t["surface"],
+            edgecolors=t["axiom"], linewidths=AXIOM_PX * PT, linestyles="--",
+            zorder=2))
+    if nodes:
         held = [i for i, nd in enumerate(nodes) if nd["suspended"]]
         if held:
             diam = [2 * (rad[i] + SUSPENDED_RING) for i in held]
@@ -215,19 +236,22 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
                           "alpha": 0.85, "pad": 2})
             break
 
-    strip = [i for i, nd in enumerate(nodes) if nd["row"] < 0]
-    if strip:
-        first = min(strip, key=lambda i: nodes[i]["x"])
-        x, y = X(nodes[first]["x"]), Y(gh)
-        text = "not yet connected"
-        style = {"fontsize": LABEL * PT, "style": "italic", "color": t["muted"]}
-        if x - 20 - 0.55 * LABEL * len(text) >= SIDE / 2:
-            ax.text(x - 20, y, text, ha="right", va="center", **style)
+    # Row captions: the axioms' and the strip's, left of the row's first
+    # node, or, with no room there (the row is the widest), under it,
+    # left-aligned with it — BOTTOM leaves room under the strip.
+    style = {"fontsize": LABEL * PT, "style": "italic", "color": t["muted"]}
+    for text, members in (
+            ("axioms", [i for i, nd in enumerate(nodes) if nd.get("axiom") and nd["row"] >= 0]),
+            ("not yet connected", [i for i, nd in enumerate(nodes) if nd["row"] < 0])):
+        if not members:
+            continue
+        first = min(members, key=lambda i: nodes[i]["x"])
+        x, y = X(nodes[first]["x"]), Y(nodes[first]["y"])
+        r = rad[first]
+        if x - r - 14 - 0.55 * LABEL * len(text) >= SIDE / 2:
+            ax.text(x - r - 14, y, text, ha="right", va="center", **style)
         else:
-            # No room to its left (the strip is the widest row): under it,
-            # left-aligned with its first lemma — nothing else is ever
-            # drawn below the strip, and BOTTOM leaves room.
-            ax.text(max(SIDE / 2, x - rad[first]), y + rad[first] + 10, text,
+            ax.text(max(SIDE / 2, x - r), y + r + 10, text,
                     ha="left", va="top", **style)
 
     y = 50.0
@@ -241,11 +265,13 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
                            facecolors="none", edgecolors=t["settle"],
                            linewidths=1.6 * PT)
         elif mark == "suspended":
-            # A red dot inside its red ring, as on the graph.
+            # A neutral dot inside a red ring: on the graph the dot is
+            # its user's colour.
             ax.scatter([50], [y], s=(LEGEND * 0.45 * PT) ** 2, zorder=3,
                        facecolors=col, edgecolors="none")
             ax.scatter([50], [y], s=(LEGEND * 0.85 * PT) ** 2, zorder=3,
-                       facecolors="none", edgecolors=col, linewidths=2 * PT)
+                       facecolors="none", edgecolors=t["suspended"],
+                       linewidths=2 * PT)
         else:
             ax.scatter([50], [y], s=(LEGEND * 0.55 * PT) ** 2, zorder=3,
                        facecolors=col, edgecolors=col, linewidths=2 * PT)
@@ -253,9 +279,11 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
                 family="monospace", color=t["ink"])
         y += step
     ax.text(width - 50, 50 - LEGEND * 0.6,
-            f"{title}\n{_lemmas(len(nodes))} · {len(edges)} "
+            f"{title}\n{_lemmas(len(lemma_ix))}"
+            + (f" · {axiom_count} axiom{'' if axiom_count == 1 else 's'}" if axiom_count else "")
+            + f" · {len(edges)} "
             f"citation{'' if len(edges) == 1 else 's'}\n"
-            f"node size ∝ times cited",
+            f"{'lemma' if axiom_count else 'node'} size ∝ times cited",
             ha="right", va="top", fontsize=LEGEND * PT, color=t["ink2"],
             linespacing=1.5)
 

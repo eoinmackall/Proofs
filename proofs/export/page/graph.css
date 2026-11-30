@@ -9,9 +9,10 @@
    The --u0..--u7 slots match graph.py's CATEGORICAL, which png.py draws
    with: change both together. --settle rings a lemma that settles the
    conjecture: the ink, never a hue, since a hue on a node means its user.
-   --suspended is the exception: a suspended lemma (exported only with
-   --suspended) is filled and ringed in a vibrant red, whoever proved it —
-   graph.py's THEMES "suspended", which png.py draws with. */
+   --axiom fills an axiom: a neutral grey, since an axiom has no user.
+   --suspended rings a suspended lemma (exported only with --suspended) in
+   a vibrant red, its fill still its user's colour — graph.py's THEMES
+   "suspended", which png.py draws with. */
 :root {
   color-scheme: light;
   --page: #f9f9f7;
@@ -26,6 +27,7 @@
   --hl: rgba(11, 11, 11, 0.85);
   --settle: #0b0b0b;
   --suspended: #E10600;
+  --axiom: #B4B2AB;
   --chip: #f0efec;
   --pressed: #e2e1dc;
   --u0: #2a78d6; --u1: #eb6834; --u2: #1baf7a; --u3: #eda100;
@@ -47,6 +49,7 @@
   --hl: rgba(255, 255, 255, 0.85);
   --settle: #ffffff;
   --suspended: #FF3B30;
+  --axiom: #6E6D68;
   --chip: #2c2c2a;
   --pressed: #3b3b38;
   --u0: #3987e5; --u1: #d95926; --u2: #199e70; --u3: #c98500;
@@ -68,6 +71,7 @@
   --hl: rgba(243, 238, 228, 0.9);
   --settle: #F3EEE4;
   --suspended: #FF3B3B;
+  --axiom: #9E9E9E;
   --chip: #1D2739;
   --pressed: #2A3852;
   --u0: #3B7AC0; --u1: #E0457D; --u2: #E6D8B8; --u3: #1FA67E;
@@ -90,6 +94,7 @@
     --hl: rgba(24, 32, 44, 0.85);
     --settle: #18202C;
     --suspended: #E10600;
+    --axiom: #A6A6A6;
     --chip: #F1EEE7;
     --pressed: #E4DFD3;
     --u0: #2C639E; --u1: #C2386A; --u2: #C4AE80; --u3: #16936A;
@@ -164,12 +169,22 @@ main { position: relative; flex: 1; min-height: 0; }
 }
 #legend div { display: flex; align-items: center; gap: 8px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
-/* A suspended lemma: red, ringed in red with a ring of surface between. */
+/* A suspended lemma: its user's colour (set inline; the legend's neutral
+   ink2 otherwise), ringed in red with a ring of surface between. */
 .dot.suspended {
   width: 8px; height: 8px; margin: 0 1px;
-  background: var(--suspended) !important;
+  background: var(--ink2);
   box-shadow: 0 0 0 1.5px var(--wash), 0 0 0 3px var(--suspended);
 }
+/* An axiom: a grey dot; not in axioms.toml, an empty dashed one. */
+.dot.axiom { background: var(--axiom); }
+.dot.axiom.missing, .links .dot.axiom.missing {
+  background: transparent;
+  border: 1.5px dashed var(--axiom);
+  box-sizing: border-box;
+}
+#tip .slogan, #panel .slogan { margin-top: 6px; font-weight: 600; }
+
 /* A settling lemma's double ring, drawn with rings of surface between. */
 .dot.settle {
   width: 6px; height: 6px; margin: 0 4px;
@@ -253,7 +268,11 @@ main { position: relative; flex: 1; min-height: 0; }
 .links button { cursor: pointer; }
 .links button:hover { background: var(--chip); }
 .links span { color: var(--muted); }
-.links .dot { width: 8px; height: 8px; }
+/* A chip's dot: not itself a chip (.links span above). */
+.links .dot { width: 8px; height: 8px; padding: 0; border: none; }
+.links .dot.suspended { width: 6px; height: 6px; margin: 0 1px; }
+
+[hidden] { display: none !important; }
 
 .tex { overflow-wrap: anywhere; }
 .tex .katex-display { overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
