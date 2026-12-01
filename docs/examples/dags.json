@@ -1,8 +1,16 @@
 [
   {
+    "file": "inv.html",
+    "title": "Involution",
+    "stats": "563 lemmas · 634 citations · 2 contributors",
+    "size": "3.1 MB",
+    "repo": "https://github.com/eoinmackall/Central_Simple_Algebras"
+  },
+  {
     "file": "semisimplicity.html",
     "title": "Semisimplicity",
     "stats": "1,196 lemmas · 2,958 citations · 3 contributors",
-    "size": "9.1 MB"
+    "size": "9.1 MB",
+    "repo": "https://github.com/eoinmackall/Algebraic_Cycles"
   }
 ]

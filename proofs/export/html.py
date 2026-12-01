@@ -117,7 +117,6 @@ def render(
     labels: List[int],
     lemmas: Mapping[str, Mapping[str, Any]],
     conjecture_name: str,
-    scope: str,
     theme: str = "proofs",
     suspended: Optional[Mapping[str, Sequence[str]]] = None,
     axioms: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -153,6 +152,8 @@ def render(
             out.update({
                 "st": str(node.get("statement") or "").strip(),
                 "pf": str(node.get("proof") or "").strip(),
+                # The model that wrote the proof, "" when the record has none.
+                "m": str(node.get("model") or "").strip(),
             })
         nodes.append(out)
     data = {
@@ -180,13 +181,14 @@ def render(
         "<body>",
         "<header>",
         f"<h1>{title}</h1>",
-        f'<span class="scope">{html.escape(scope)}</span>',
         '<span class="spacer"></span>',
         '<input id="search" class="mono" list="ids" placeholder="Find a lemma by id…" '
         'aria-label="Find a lemma" autocomplete="off">',
         '<datalist id="ids"></datalist>',
+        '<div class="tools">',
         '<button id="fit" title="Fit the graph to the window (0)">Fit</button>',
         f'<div id="theme" class="seg" role="group" aria-label="Colour theme">{switch}</div>',
+        '</div>',
         "</header>",
         "<main>",
         '<div id="stage"><canvas id="base"></canvas><canvas id="over"></canvas>'

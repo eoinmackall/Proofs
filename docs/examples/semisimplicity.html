@@ -254,8 +254,10 @@ header {
   flex-wrap: wrap;
 }
 header h1 { font-size: 15px; font-weight: 600; margin: 0; }
-header .scope { color: var(--ink2); font-size: 13px; }
 header .spacer { flex: 1; }
+/* Fit and the theme switch wrap together, onto their own line at the
+   right when the header is too narrow for one line. */
+header .tools { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 header input, header button {
   font: inherit;
   color: var(--ink);
@@ -401,19 +403,19 @@ main { position: relative; flex: 1; min-height: 0; }
 
 @media (max-width: 640px) {
   #panel { top: auto; height: 60%; width: 100%; border-left: none; border-top: 1px solid var(--hairline); }
-  header .scope { display: none; }
 }
 </style>
 </head>
 <body>
 <header>
 <h1>semisimplicity</h1>
-<span class="scope">the complete DAG — 1196 lemma(s) from 3 user(s) (6 suspended left out)</span>
 <span class="spacer"></span>
 <input id="search" class="mono" list="ids" placeholder="Find a lemma by id…" aria-label="Find a lemma" autocomplete="off">
 <datalist id="ids"></datalist>
+<div class="tools">
 <button id="fit" title="Fit the graph to the window (0)">Fit</button>
 <div id="theme" class="seg" role="group" aria-label="Colour theme"><button type="button" data-theme="light" aria-pressed="false">Light</button><button type="button" data-theme="dark" aria-pressed="false">Dark</button><button type="button" data-theme="proofs" aria-pressed="true">Theme</button></div>
+</div>
 </header>
 <main>
 <div id="stage"><canvas id="base"></canvas><canvas id="over"></canvas><div id="legend"></div><div id="tip" hidden></div></div>

@@ -689,6 +689,11 @@
     close.addEventListener("click", () => pin(-1));
     head.append(dot, el("div", "id mono", d.id), close);
     panel.append(head, meta(i));
+    if (d.m) {
+      const by = el("div", "meta", "proved by ");
+      by.append(el("span", "mono", d.m));
+      panel.append(by);
+    }
 
     const box = el("label");
     const cb = el("input");

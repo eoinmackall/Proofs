@@ -284,16 +284,18 @@
     }
 
     function syncFrame(theme) {
-      const frame = document.getElementById("dag-frame");
-      if (!frame || frame.hidden) return;
-      try {
-        const fdoc = frame.contentDocument;
-        if (!fdoc) return;
-        const fcur = fdoc.documentElement.dataset.theme || (mq.matches ? "light" : "dark");
-        const fbtn = fdoc.getElementById("theme");
-        if (fbtn && fcur !== theme) fbtn.click();
-      } catch {
-        /* cross-origin or not loaded yet */
+      // Every loaded example graph, not only the visible one, so switching
+      // back to a kept graph shows it in the current theme.
+      for (const frame of document.querySelectorAll("iframe.dag-frame")) {
+        try {
+          const fdoc = frame.contentDocument;
+          if (!fdoc) continue;
+          const fcur = fdoc.documentElement.dataset.theme || (mq.matches ? "light" : "dark");
+          const fbtn = fdoc.getElementById("theme");
+          if (fbtn && fcur !== theme) fbtn.click();
+        } catch {
+          /* cross-origin or not loaded yet */
+        }
       }
     }
 

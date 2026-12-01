@@ -681,14 +681,6 @@ pre code {
   margin-bottom: 0.65rem;
 }
 
-.lead {
-  font-size: 1.1rem;
-  line-height: 1.65;
-  color: var(--text-muted);
-  max-width: 68ch;
-  margin-bottom: 1.65rem;
-}
-
 /* Buttons ------------------------------------------------------------------ */
 .btn-row {
   display: flex;
@@ -839,7 +831,7 @@ body.home-page {
 .home-section-lead {
   text-align: center;
   color: var(--text-muted);
-  max-width: 62ch;
+  max-width: 85ch;
   margin: 0 auto 1.25rem;
 }
 
@@ -886,6 +878,37 @@ body.home-page {
   padding: 0.85rem 1.15rem;
   background: var(--bg-abyss);
   border-bottom: 1px solid var(--border);
+}
+
+.showcase-foot {
+  padding: 0.65rem 1.15rem;
+  border-bottom: none;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+}
+
+.showcase-repo-label {
+  color: var(--text-dim);
+}
+
+.showcase-repo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--accent-text);
+}
+
+.showcase-repo-link:hover {
+  color: var(--highlight-text);
+}
+
+.showcase-repo-link svg {
+  width: 15px;
+  height: 15px;
+  fill: currentColor;
+  flex-shrink: 0;
 }
 
 .showcase-title {
@@ -972,6 +995,7 @@ body.home-page {
 .dag-poster {
   position: absolute;
   inset: 0;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -984,17 +1008,32 @@ body.home-page {
     var(--bg-abyss);
 }
 
+.dag-poster .btn:disabled {
+  cursor: progress;
+  opacity: 0.75;
+  transform: none;
+}
+
 .dag-poster-note {
   font-size: 0.8rem;
   color: var(--text-dim);
 }
 
+/* One iframe per loaded graph (showcase.js), stacked; only the active one is
+   visible. visibility (not display) keeps the others laid out at full size. */
 .dag-frame {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
   border: 0;
   background: var(--bg-abyss);
+  visibility: hidden;
+}
+
+.dag-frame.is-active {
+  visibility: visible;
 }
 
 /* Tabs --------------------------------------------------------------------- */

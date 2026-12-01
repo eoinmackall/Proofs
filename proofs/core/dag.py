@@ -479,8 +479,18 @@ class Dag:
         ]
 
     def proofs(self, lemma_ids: Iterable[str]) -> Dict[str, str]:
-        """The proofs of the lemmas' current versions, read back from their
-        stream files, each file read once.
+        """The proofs of the lemmas' current versions (read)."""
+        return {lid: rec["proof"] for lid, rec in self.read(lemma_ids, ("proof",)).items()}
+
+    def read(self, lemma_ids: Iterable[str],
+             fields: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """The given fields of the stream records of the lemmas' current
+        versions — what memory does not keep, such as "proof" or "model" —
+        read back from their stream files, each file read once: each lemma
+        id maps to its fields, a field the record does not have as None.
+
+        A lemma's current version is found by its id and its proof hash,
+        so its proof is read and hashed whatever fields are asked for.
 
         Each proof is checked against the hash the DAG holds for it: the
         files may have changed since the DAG was read (a proofs prune, a git
@@ -493,7 +503,7 @@ class Dag:
         by_file: Dict[str, List[str]] = {}
         for lid in lemma_ids:
             by_file.setdefault(self.lemmas[lid]["file"], []).append(lid)
-        out: Dict[str, str] = {}
+        out: Dict[str, Dict[str, Any]] = {}
         for rel, lids in by_file.items():
             path = self.root / rel
             if not path.is_file():
@@ -505,7 +515,7 @@ class Dag:
                 if lid in want and lid not in out:
                     text = str(rec.get("proof") or "")
                     if merkle.normalized_hash(text) == want[lid]:
-                        out[lid] = text
+                        out[lid] = {f: text if f == "proof" else rec.get(f) for f in fields}
             for lid in lids:
                 if lid not in out:
                     raise streams.StreamError(

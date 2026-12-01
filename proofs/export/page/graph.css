@@ -126,8 +126,10 @@ header {
   flex-wrap: wrap;
 }
 header h1 { font-size: 15px; font-weight: 600; margin: 0; }
-header .scope { color: var(--ink2); font-size: 13px; }
 header .spacer { flex: 1; }
+/* Fit and the theme switch wrap together, onto their own line at the
+   right when the header is too narrow for one line. */
+header .tools { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 header input, header button {
   font: inherit;
   color: var(--ink);
@@ -287,5 +289,4 @@ main { position: relative; flex: 1; min-height: 0; }
 
 @media (max-width: 640px) {
   #panel { top: auto; height: 60%; width: 100%; border-left: none; border-top: 1px solid var(--hairline); }
-  header .scope { display: none; }
 }

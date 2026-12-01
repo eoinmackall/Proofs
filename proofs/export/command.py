@@ -144,7 +144,7 @@ def export_entry(
                        f"--suspended includes them.")
     out_path = Path(out_dir) / file_name(default, name, fmt)
     if fmt != "latex":
-        return _export_graph(ctx, dag, order, suspended, scope,
+        return _export_graph(ctx, dag, order, suspended,
                              paths.root.name, load_file(paths.conjecture),
                              out_path, fmt, theme, parser)
     # The scripts the exported lemmas rest on, for the appendix: latex.py
@@ -199,7 +199,7 @@ def _settles(ctx: Context, dag, order, conjecture: str) -> Dict[str, str]:
 
 
 def _export_graph(ctx: Context, dag, order, suspended: Dict[str, List[str]],
-                  scope: str, conjecture_name: str, conjecture: str, out: Path,
+                  conjecture_name: str, conjecture: str, out: Path,
                   fmt: str, theme: Optional[str], parser: argparse.ArgumentParser) -> int:
     """The citation graph of the lemmas in order, as the interactive page
     or the image, with the axioms they cite as nodes of their own. A
@@ -219,13 +219,13 @@ def _export_graph(ctx: Context, dag, order, suspended: Dict[str, List[str]],
         except png.MissingDependency as e:
             parser.error(str(e))
     else:
-        proofs = dag.proofs(list(order))
+        # Memory keeps neither a lemma's proof nor the model that wrote it.
+        records = dag.read(list(order), ("proof", "model"))
         page = html.render(
             graph=laid_out,
             labels=graph.labelled(laid_out),
-            lemmas={lid: {**lemmas[lid], "proof": proofs[lid]} for lid in order},
+            lemmas={lid: {**lemmas[lid], **records[lid]} for lid in order},
             conjecture_name=conjecture_name,
-            scope=scope,
             theme=theme or "proofs",
             suspended=suspended,
             axioms=dag.axioms,
