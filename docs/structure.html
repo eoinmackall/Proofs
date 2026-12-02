@@ -86,50 +86,86 @@
         <div class="eyebrow">Documentation</div>
         <h1>Structure</h1>
         <p>
-          A run does not ask for the whole proof in one answer. It starts from the claim in <code>conjecture.md</code> and tries to establish smaller claims, called lemmas. Each accepted lemma can cite earlier ones. These statements and citations form a directed acyclic graph (DAG): follow a proof’s citations far enough and you reach its starting points, not the proof you started from.
+          Agents work together to resolve a conjecture set in a project's <code>conjecture.md</code> file. Their work is stored in the form of a directed acyclic graph whose nodes represent validated lemmas and whose edges represent dependencies. An outer orchestration loop sets a plan, and generates candidate lemmas; an inner proving loop produces a proof for the candidate lemma, verifies that the proof is correct, and provides feedback if there is an error.
         </p>
 
-        <h2 id="pipeline">The Pipeline</h2>
+        <h2 id="pipeline">The Agents</h2>
         <p>
-          Take the <a href="getting-started.html#quickstart">parity conjecture</a>: if an integer’s square is even, the integer is even. A useful lemma would be “the square of an odd integer is odd.” A prover could write the integer as 2<em>k</em> + 1 and expand its square. Once that argument passes review, a later proof can cite the lemma and take its contrapositive instead of repeating the algebra.
+          Various agents coordinate to resolve a conjecture. Here an <em>agent</em> is an LLM with inference influenced by a particular, leading system prompt. There are five primary agents:
         </p>
-        <p>
-          Here is how a run with one worker, the default, takes a lemma from plan to graph. An <em>agent</em> is a role with a particular prompt, not necessarily a different model. The models propose the mathematics; Proofs assigns the IDs, checks that citations exist, and writes the records.
-        </p>
-
         <ol>
           <li>
-            <strong>Planner (<code>planner.md</code>):</strong> reads the conjecture, a <a href="miscellaneous.html#lemma-window">selection of usable lemmas</a>, and recent unsuccessful attempts. It writes a strategy toward a proof or a counterexample: a summary and an ordered list of priorities. It plans at startup, every <code>run.replan_every</code> (default <code>5</code>) commits, and when you ask.
+            <strong>Planner (<code>planner.md</code>):</strong> reads the conjecture, a <a href="miscellaneous.html#lemma-window">selection of usable lemmas</a>, and recent unsuccessful attempts. It writes a strategy toward a proof or a counterexample: a summary and an ordered list of priorities.
           </li>
           <li>
-            <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> turns the plan into candidate lemmas in a shared buffer. Each gets an ID now, but none is evidence yet: one candidate cannot assume another candidate is true.
+            <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> turns the plan into candidate lemmas in a shared buffer.
+          </li> 
+          <li>
+            <strong>Prover (<code>prover.md</code>):</strong> drafts a proof and lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) that the proof relies on.
           </li>
           <li>
-            <strong>Selection:</strong> in <code>--mode auto</code>, the worker takes the oldest available candidate from the buffer. In <a href="#manual-mode">manual mode</a>, you choose from a menu.
-          </li>
-          <li>
-            <strong>Prover (<code>prover.md</code>):</strong> drafts a proof and lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) it relies on. Proofs checks the citations first. If one is unknown or suspended, the proof goes back to the prover.
-          </li>
-          <li>
-            <strong>Verifiers:</strong> the same model reviews the proof with three different prompts:
+            <strong>Verifiers:</strong> an LLM reviews the proof with three (or more) different prompts:
             <ul>
-              <li><code>verifier_1</code>: overall logical soundness and computations.</li>
-              <li><code>verifier_2</code>: definitions, citation fidelity, and exact match to the target conclusion.</li>
-              <li><code>verifier_3</code>: algebraic manipulations, inequalities, edge cases, and case completeness.</li>
-              <li><code>coding_verifier.md</code> (4th check): added automatically when a proof rests on <code>run_code</code> scripts.</li>
+              <li><code>verifier_1</code>: checks for overall soundness of the argument.</li>
+              <li><code>verifier_2</code>: checks definitions, citation fidelity, and exact match to the target conclusion.</li>
+              <li><code>verifier_3</code>: checks algebraic manipulations, inequalities, edge cases, and case completeness.</li>
+              <li><code>coding_verifier.md</code> (4th check): added when a proof relies on computer computations/scripts.</li>
             </ul>
-            Each check sees the draft and the statements it cites, not the proofs of those statements. A single rejection sends the objection to the reviser. If all checks pass, Proofs records a <a href="verification.html#certificates">certificate</a> and saves the lemma in the graph. A “commit” in the run log means this write, not a Git commit.
           </li>
           <li>
             <strong>Reviser (<code>reviser.md</code>):</strong> reviews a rejected proof, or a partial proof that reached the context limit, and chooses one of three actions:
             <ul>
-              <li><code>keep</code> — keep the statement and tell the prover how to address each objection.</li>
-              <li><code>revise_statement</code> — concrete evidence shows the statement is false or badly posed; rewrite it cleanly under the same ID.</li>
-              <li><code>new_lemma</code> — try a smaller lemma first, with a new ID and a fresh attempt budget.</li>
+              <li><code>keep</code> — keep the statement and tell the prover how to address each objection raised by the verifier.</li>
+              <li><code>revise_statement</code> — if concrete evidence shows the statement is false or badly posed, correct it.</li>
+              <li><code>new_lemma</code> — replace with a smaller (sub)lemma, if needed.</li>
             </ul>
-            After <code>run.max_proof_attempts</code> rounds without acceptance (three by default), the planner and the generator see the statement on their reject list and can try a different route. Rejecting a draft is not a disproof of the statement.
           </li>
         </ol>
+
+        <h2 id="the Pipeline">The Pipeline</h2>
+          <p>
+            Calling Proofs with <code>--parallel N</code> spawns N worker threads. Each agent call fills the role of a single worker thread. In the first iteration, the planner sets the plan, lemma generators fill the buffer with candidates, and proof loops (Prover, Verifier(s), and Reviser) then operate on the candidate lemmas. A load-balancing strategy is implemented to determine when to plan and when to generate lemmas, in order to maximize the throughput of the proof-loops. 
+          </p>
+
+        <pre class="ascii-diagram">
+                              +-----------------------+
+                              |     Planner Agent     |<--------------------------------+
+                              +-----------------------+                                 |
+                                          |                                             |
+                                          v                                             |
+                              +-----------------------+                                 |
+                              |    Lemma Generator    |                                 |
+                              +-----------------------+                                 |
+                                          |                                             |
+            +-------------------+---------+-----------------------------+               |
+            |                   |                                       |               |
+            v                   v                                       v               |
+    +---------------+   +---------------+                       +---------------+       |
+    | Proving Agent |   | Proving Agent |      ... *N ...       | Proving Agent |       |
+    +---------------+   +---------------+                       +---------------+       |
+            |                   |                                       |               |
+            v                   v                                       v               |
+    +---------------+   +---------------+                       +---------------+       |
+    |  Verifier(s)  |   |  Verifier(s)  |      ... *N ...       |  Verifier(s)  |       ^
+    +---------------+   +---------------+                       +---------------+       |
+            |                   |                                       |               |
+            v                   v                                       v               |
+    +---------------+   +---------------+                       +---------------+       |
+    |   Revisers    |   |   Revisers    |      ... *N ...       |   Revisers    |       |
+    +---------------+   +---------------+                       +---------------+       |
+            |                   |                                       |               |
+            +-------------------+---------+-----------------------------+               |
+                                          |                                             |
+                                          v                                             |
+                              +-----------------------+                                 |
+                              |          DAG          |---------------------------------+
+                              +-----------------------+
+
+        </pre>
+
+        <p>
+        As lemmas are validated by the verifier agents, they are incorporated into the proof DAG (directed acyclic graph). A subset of the DAG is then passed back to some of the agents on future loop iterations.
+        </p>
 
         <h3 id="settling">Settling a Conjecture</h3>
         <p>
