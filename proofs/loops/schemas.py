@@ -74,7 +74,8 @@ REVISER_SCHEMA: Dict[str, Any] = {
     "properties": {
         # Which of the three revisions the reviser has chosen.
         #   keep              -> the statement is kept; the prover re-tries it
-        #                        with the verdict as feedback.
+        #                        with the diagnosis as feedback (and the
+        #                        verdict as review, if a verifier ran).
         #   revise_statement  -> the statement is corrected (same id).
         #   new_lemma         -> the target is too hard as stated; a smaller
         #                        lemma (new_statement, under a new id the

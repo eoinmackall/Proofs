@@ -50,8 +50,13 @@ With the default single worker, that comes to:
      also write your own lemma (`w` to prove it yourself, `wp` to have it
      proved) or send the planner back. Nothing enters the DAG without
      passing the verifiers.
-4. **Prover** (`prover.md`) writes a complete, rigorous proof of the chosen
-   lemma, citing only lemmas already in the DAG.
+4. **Prover** (`prover.md`) investigates the chosen lemma, which may be
+   true or false, citing only lemmas already in the DAG and the axioms. It
+   sets `status` to `Proved` and gives a complete, rigorous proof as its
+   `result`, or sets it to `Other` and gives the result of its
+   investigation instead. The citation and rigor rules apply either way. A
+   reply with no `status` counts as `Proved` (the verifiers still check
+   it).
 5. **Verifiers** (`verifier_1.md`, `verifier_2.md`, `verifier_3.md`) check it
    adversarially — logic *and* arithmetic. Verification is three atomic
    steps, one per agent; a lemma enters your run's stream only after all
@@ -62,10 +67,13 @@ With the default single worker, that comes to:
    completeness.
 6. **Reviser** (`reviser.md`) handles a reject, judging the lemma's
    difficulty from the rejected proof itself (the *last proof*), which it
-   sees alongside the lemmas already proved and the axioms. It
-   decides
+   sees alongside the lemmas already proved and the axioms. A result
+   reported not proved by the prover (`status: Other`) skips the verifiers
+   and comes straight here, with the prover's investigation in place of a
+   proof and no verdict. The reviser decides
    whether the fault is in the *proof* (keep the statement; send the prover
-   back with the verdict as feedback), in the *statement* (return a revised
+   back with the verdict as its *review*, if a verifier ran, and the
+   reviser's diagnosis as its *feedback*), in the *statement* (return a revised
    statement as the prover's new target), or whether the lemma is *too hard*
    to prove as stated (decompose it into a smaller lemma — a sub-statement
    the last proof left unjustified, under a new id the code draws — and start
@@ -739,8 +747,8 @@ file with `new_file`. There is no REPL: nothing carries over from one run
 to the next, so the script on disk is exactly what ran. Every script ends by printing exactly one line
 `RESULT: <json>`, and puts what it checks in `assert`s, so exit status 0
 means the claim held on what it examined (`agents/coding.md` is the full
-contract the agents are given — a shared part and one section per role;
-override it per conjecture like any prompt). The verifiers get the tool
+contract the agents are given — a shared part and one section per role).
+The verifiers get the tool
 too, under one rule: a computation may justify a rejection (a
 counterexample to a step), never an acceptance.
 
@@ -1383,9 +1391,9 @@ out wherever you choose. The repository:
 
 ```
 proofs/
-  agents/              # default agent prompts, installed with the package
+  agents/              # the agent prompts, installed with the package
     planner.md  lemma_generator.md               # the plan, and candidate lemmas from it
-    prover.md  verifier_1/2/3.md  reviser.md     # one reviser for rejects and overflows
+    prover.md  verifier_1/2/3.md  reviser.md     # one reviser for rejects, overflows and results reported not proved
     library.md                                   # the librarian: context and keywords for library passages
     coding.md                                    # the run_code contract, shown with --tools
     coding_verifier.md                           # the fourth check, for proofs with computations
@@ -1494,7 +1502,6 @@ conjectures/
     axioms.toml            # committed: the results proofs may cite without proving
     axioms.lock            # committed with it: what proofs axioms lock/update pinned
     comments.md            # optional, gitignored: this user's private notes for the planner
-    prover.md              # optional per-conjecture prompt override
     flake.nix, flake.lock  # optional, committed: the maintainer's code tools
     tools.lock             # committed with them: the tools and versions runs may use
     .proofs-local.json     # optional, gitignored: this machine's settings, limits and routes for this conjecture
@@ -1620,10 +1627,9 @@ current version is — not the proofs, which are read from the stream when a
 prompt needs one. Only the statement, the proof, the cited statements and
 the computations go into the [Merkle hash](#certificates-and-the-merkle-hash).
 
-Prompt files are looked up in the conjecture directory first, then in the
-defaults shipped with the package (`proofs/agents/`), so a conjecture that
-needs a special prompt (e.g. a prover primed for Brauer groups) can carry
-one without forking the defaults.
+Prompt files are read only from the package (`proofs/agents/`); a
+conjecture cannot replace one. To steer a single conjecture, use
+[`comments.md`](#comments-private-hints-to-the-planner), which the planner reads.
 
 ### The status board
 

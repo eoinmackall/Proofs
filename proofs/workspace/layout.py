@@ -25,7 +25,6 @@ Layout:
         axioms.toml                <- committed: the results proofs may cite unproved (proofs/axioms)
         axioms.lock                <- committed with it: what proofs axioms lock/update pinned
         comments.md                <- optional, gitignored: this user's notes, passed to the planner
-        prover.md                  <- optional per-conjecture prompt override
         flake.nix, flake.lock      <- optional, committed: the maintainer's code tools
         tools.lock                 <- committed with them: the tools runs may use (codetools.py)
         .proofs-local.json         <- optional, gitignored: this machine's settings, limits and model
@@ -37,9 +36,9 @@ Layout:
         conjecture.md
 
     proofs/agents/                 <- inside the package, installed with it
-      planner.md  lemma_generator.md  prover.md  verifier_1/2/3.md  reviser.md  ...  <- default prompts
+      planner.md  lemma_generator.md  prover.md  verifier_1/2/3.md  reviser.md  ...  <- the agents' prompts
 
-Three decisions worth flagging, all changeable:
+Two decisions worth flagging, both changeable:
 
   * One stream per run, append-only (core/streams.py): no two runs, on one
     machine or many, ever write the same file, so git merges are additions.
@@ -53,11 +52,6 @@ Three decisions worth flagging, all changeable:
     The cost: users running against the same conjecture are collaborating,
     not competing, and their results are entangled from the first shared
     lemma.
-
-  * Prompt files are looked up in the conjecture directory first, then in
-    the package's agents/. Nothing changes unless you drop a file in; it just means a
-    conjecture that needs, say, a prover primed for Brauer groups can have one
-    without forking the defaults.
 
   * Axioms and references are different things. axioms.toml is the short,
     hand-written list of results a proof may cite without proving: the
@@ -109,14 +103,14 @@ COMMENTS_FILENAME = "comments.md"
 # per run under scratch/<user_id>/, local to the machine and never committed.
 SCRATCH_DIRNAME = "scratch"
 AGENTS_DIR = "agents"
-# Every prompt the loop can load, and therefore every per-conjecture override
-# that is meaningful. library.md is the librarian's (proofs library update).
-# The three verifier_*.md files are the three atomic verification steps
-# (VERIFIER_AGENTS in validity/steps.py).
+# Every prompt the loop can load. library.md is the librarian's (proofs
+# library update). The three verifier_*.md files are the three atomic
+# verification steps (VERIFIER_AGENTS in validity/steps.py).
 #
-# Each entry maps the lookup name (what Paths.prompt_paths is keyed by, and what a
-# per-conjecture override file is called) to the path the default lives at,
-# relative to the package's agents/.
+# Each entry maps the lookup name (what Paths.prompt_paths is keyed by) to
+# the path the prompt lives at, relative to the package's agents/. Prompts
+# are read only from there: a conjecture cannot replace one (comments.md is
+# how a conjecture steers the planner).
 PROMPT_FILES: Dict[str, str] = {
     "planner.md": "planner.md",
     "lemma_generator.md": "lemma_generator.md",
@@ -293,8 +287,7 @@ class RunPaths:
     references_dir: Path        # conjectures/algebra_example/references/ (source material)
     axioms: Path                # conjectures/algebra_example/axioms.toml
     comments: Path              # conjectures/algebra_example/comments.md (optional, gitignored, per user)
-    prompts: Dict[str, Path]    # "prover.md" -> resolved path
-    overridden_prompts: List[str]
+    prompts: Dict[str, Path]    # "prover.md" -> its path in the package's agents/
 
 
 # A conjecture name proofs new accepts: a single directory name, the same
@@ -362,7 +355,7 @@ def is_bare_name(name: str) -> bool:
 
 
 def agents_dir() -> Path:
-    """The agents/ directory of default prompts shipped inside this package.
+    """The agents/ directory of prompts shipped inside this package.
 
     The prompts are package data (pyproject.toml's package-data), installed
     beside the code that parses their output, so every install — pip, Nix,
@@ -416,9 +409,7 @@ def resolve(
     raises NotInWorkspace. The paths returned are absolute, so nothing
     downstream depends on the directory the command was run from.
 
-    A prompt is taken from the conjecture directory when a file of that
-    name is there, else from the defaults shipped in the package — see
-    agents_dir().
+    Every prompt is taken from the package — see agents_dir().
     """
     root = conjecture_dir(name, project_root)
     conjecture = root / CONJECTURE_FILENAME
@@ -446,21 +437,13 @@ def resolve(
     dags_dir = root / DAGS_DIRNAME
 
     agents = agents_dir()
-    prompts: Dict[str, Path] = {}
-    overridden: List[str] = []
-    for name, rel in PROMPT_FILES.items():
-        local = root / name
-        if local.is_file():
-            prompts[name] = local
-            overridden.append(name)
-        else:
-            prompts[name] = agents / rel
+    prompts = {name: agents / rel for name, rel in PROMPT_FILES.items()}
 
     return RunPaths(root=root, conjecture=conjecture, dags_dir=dags_dir,
                     references_dir=root / REFERENCES_DIRNAME,
                     axioms=root / AXIOMS_FILENAME,
                     comments=root / COMMENTS_FILENAME,
-                    prompts=prompts, overridden_prompts=overridden)
+                    prompts=prompts)
 
 
 def has_format1_files(root: Path) -> bool:
@@ -499,9 +482,5 @@ def describe(paths: RunPaths) -> str:
     if comments.is_file() and comments.read_text(encoding="utf-8").strip():
         lines.append(
             f"  comments={comments.name} passed to the planner verbatim as suggestions"
-        )
-    if paths.overridden_prompts:
-        lines.append(
-            f"  local prompt overrides: {', '.join(paths.overridden_prompts)}"
         )
     return "\n".join(lines)

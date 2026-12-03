@@ -101,21 +101,21 @@
             <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> turns the plan into candidate lemmas in a shared buffer.
           </li> 
           <li>
-            <strong>Prover (<code>prover.md</code>):</strong> drafts a proof and lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) that the proof relies on.
+            <strong>Prover (<code>prover.md</code>):</strong> investigates the candidate lemma, which may be true or false. It sets <code>status</code> to <code>Proved</code> and gives a proof as its <code>result</code>, or sets it to <code>Other</code> and gives the result of its investigation. Either way it lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) that the result relies on. A result marked <code>Other</code> skips the verifiers and goes straight to the reviser.
           </li>
           <li>
             <strong>Verifiers:</strong> an LLM reviews the proof with three (or more) different prompts:
             <ul>
-              <li><code>verifier_1</code>: checks for overall soundness of the argument.</li>
-              <li><code>verifier_2</code>: checks definitions, citation fidelity, and exact match to the target conclusion.</li>
-              <li><code>verifier_3</code>: checks algebraic manipulations, inequalities, edge cases, and case completeness.</li>
+              <li><code>verifier_1.md</code>: checks for overall soundness of the argument.</li>
+              <li><code>verifier_2.md</code>: checks definitions, citation fidelity, and exact match to the target conclusion.</li>
+              <li><code>verifier_3.md</code>: checks algebraic manipulations, inequalities, edge cases, and case completeness.</li>
               <li><code>coding_verifier.md</code> (4th check): added when a proof relies on computer computations/scripts.</li>
             </ul>
           </li>
           <li>
-            <strong>Reviser (<code>reviser.md</code>):</strong> reviews a rejected proof, or a partial proof that reached the context limit, and chooses one of three actions:
+            <strong>Reviser (<code>reviser.md</code>):</strong> reviews a rejected proof, a partial proof that reached the context limit, or an investigation reported not proved by the prover, and chooses one of three actions:
             <ul>
-              <li><code>keep</code> — keep the statement and tell the prover how to address each objection raised by the verifier.</li>
+              <li><code>keep</code> — keep the statement and tell the prover how to close each gap the verifier or the prover identified. The prover's next attempt sees the verifier's rejection (if a verifier ran) as its <em>review</em> and the reviser's diagnosis as its <em>feedback</em>.</li>
               <li><code>revise_statement</code> — if concrete evidence shows the statement is false or badly posed, correct it.</li>
               <li><code>new_lemma</code> — replace with a smaller (sub)lemma, if needed.</li>
             </ul>
@@ -198,9 +198,9 @@
         </ul>
 
         <div class="callout">
-          <div class="callout-title">Bring Your Own Prompts, Too</div>
+          <div class="callout-title">Steering a Conjecture</div>
           <p>
-            For a hint like “try the contrapositive,” use <a href="miscellaneous.html#comments"><code>comments.md</code></a>. To change the prover’s instructions themselves, copy <code>proofs/agents/prover.md</code> into the conjecture directory beside <code>conjecture.md</code> and edit that copy. It replaces the default prompt for this conjecture only.
+            For a hint like “try the contrapositive,” use <a href="miscellaneous.html#comments"><code>comments.md</code></a>. The agents’ instructions themselves live in <code>proofs/agents/</code> and apply to every conjecture.
           </p>
         </div>
 

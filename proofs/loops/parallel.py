@@ -1009,16 +1009,13 @@ def _planner_system(planner_sys: str, plan_axiom_block: str, comments_block: str
     planner is shown axioms (plan_axiom_block is empty without them) and
     the note on the comments when
     there is a comments.md, in place of the marker line; the marker goes
-    when neither applies. A prompt override without the marker gets the
-    notes at its end."""
+    when neither applies."""
     notes = "\n\n".join(note for note, block in (
         (_PLANNER_AXIOMS_NOTE, plan_axiom_block),
         (_PLANNER_COMMENTS_NOTE, comments_block),
     ) if block)
-    if _PLANNER_NOTES_MARKER in planner_sys:
-        return re.sub(r"\n*" + re.escape(_PLANNER_NOTES_MARKER) + r"\n*",
-                      f"\n\n{notes}\n\n" if notes else "\n\n", planner_sys)
-    return f"{planner_sys.rstrip()}\n\n{notes}\n" if notes else planner_sys
+    return re.sub(r"\n*" + re.escape(_PLANNER_NOTES_MARKER) + r"\n*",
+                  f"\n\n{notes}\n\n" if notes else "\n\n", planner_sys)
 
 
 def _plan_round(

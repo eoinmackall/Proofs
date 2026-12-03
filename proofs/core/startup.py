@@ -68,7 +68,10 @@ computations, verifier_2 specializes in logic (definitions, cited results,
 the conclusion), and verifier_3 in computations and completeness. Any single
 reject ends the counting and sends the proof to the reviser with the
 verifier's reasoning about the failure, along with the rejected proof itself
-(the last proof), the lemmas already proved, and the axioms. The
+(the last proof), the lemmas already proved, and the axioms. The prover
+may instead report the lemma not proved (status "Other"): its
+investigation then skips the verifiers and goes to the reviser in place of
+a rejected proof, with no verdict. The
 reviser decides where the fault lies: a fault in the
 argument keeps the statement and sends the prover back with the verdict as
 feedback; a fault in the statement comes back as a revised statement, which

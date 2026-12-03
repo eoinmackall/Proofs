@@ -13,7 +13,7 @@ How run_code works:
 
 ## prover
 
-A proof may rest a step on a computation, if the step is an exact, finite check that can be validated by code: the proof must say what the script checks and why that settles the step (for instance, why it suffices to check the cases the script examines). Checking finitely many cases never proves a statement about infinitely many on its own; numerical evidence is never a proof. Refer to a computation in the proof as [code:<script id>], the script id run_code reported, and cite only scripts whose last run is ok and whose asserts check the claim itself. The verifiers will read the script and its RESULT; they will not run it.
+A proof may rest a step on a computation, if the step is an exact, finite check that can be validated by code: the proof must say what the script checks and why that settles the step (for instance, why it suffices to check the cases the script examines). Checking finitely many cases never proves a statement about infinitely many on its own; numerical evidence is never a proof. Refer to a computation in your result as [code:<script id>], the script id run_code reported, and cite only scripts whose last run is ok and whose asserts check the claim itself. The verifiers will read the script and its RESULT; they will not run it.
 
 ## reviser
 
@@ -25,4 +25,4 @@ A computation may justify a rejection: a counterexample to a step of the proof, 
 
 ## answer
 
-If your proof rests on computations you ran with run_code, add one more field to your JSON answer: "code_runs", the list of the script id of each script the proof cites, as run_code reported it, e.g. "code_runs": ["6275bd24"]. Leave it out, or leave it empty, when the proof uses none.
+If your result rests on computations you ran with run_code, add one more field to your JSON answer: "code_runs", the list of the script id of each script the result cites, as run_code reported it, e.g. "code_runs": ["6275bd24"]. Leave it out, or leave it empty, when the result uses none.

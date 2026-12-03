@@ -47,7 +47,10 @@ draws one again. An in-flight record is one loop's lemma:
                                       and its statement as the reviser last
                                       left it
     attempt                           the prover round
-    feedback, guidance, attempt_notes what the next prover round is told
+    review, feedback, guidance,       what the next prover round is told
+    attempt_notes                     (review: the verifier's rejection of
+                                      the last attempt; feedback: the
+                                      reviser's diagnosis of it)
     last_proof                        the last proof of it (what the reviser
                                       judges its difficulty by)
     last_code_runs                    the script ids that proof cited (the
@@ -58,7 +61,10 @@ draws one again. An in-flight record is one loop's lemma:
     stage                             "prove", "verify", "citations" or "revise": the
                                       step the loop resumes at
     proof                             the prover's parsed output for this
-                                      round (proof, cited_lemmas,
+                                      round (proof: its result; status:
+                                      "proved", or "other" for a result
+                                      reported not proved, which resumes
+                                      at the reviser; cited_lemmas,
                                       cited_axioms, code_runs: script
                                       ids), written
                                       as soon as the prover returns
@@ -419,6 +425,7 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
         "claimed_id": str(raw.get("claimed_id") or lemma_id),
         "target": {"id": lemma_id, "statement": statement},
         "attempt": attempt,
+        "review": str(raw.get("review") or ""),
         "feedback": [n for n in (raw.get("feedback") or []) if isinstance(n, str)],
         "guidance": str(raw.get("guidance") or ""),
         "attempt_notes": [

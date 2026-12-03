@@ -335,8 +335,8 @@ def _own_proof(
     puts the menu back.
 
     The proof is read with read_block (paste it, or type it; Enter
-    submits). A pasted JSON object with a "proof" field — the prover's own
-    output shape — is taken whole, its cited_lemmas and cited_axioms
+    submits). A pasted JSON object with a "result" (or "proof") field — the
+    prover's own output shape — is taken whole, its cited_lemmas and cited_axioms
     with it. Otherwise the citations are asked for on one line (see
     parse_citations). Citations that do not parse, or that check_citations
     finds do not resolve, are reported and asked for again; the proof is
@@ -439,7 +439,7 @@ def _citations_from_json(raw: Any) -> Tuple[List[Any], List[Any]]:
                 "code_runs: a proof written here cannot cite script runs; "
                 "leave them out, or send the lemma to the prover (Np)")
         unknown = set(raw) - {"cited_lemmas", "cited_axioms", "proof",
-                              "lemma_id", "code_runs"}
+                              "result", "status", "lemma_id", "code_runs"}
         if unknown:
             raise ValueError(
                 f"unexpected key(s) {', '.join(sorted(unknown))}; the "
@@ -462,8 +462,9 @@ def _citations_from_json(raw: Any) -> Tuple[List[Any], List[Any]]:
 
 def _proof_object(text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
     """(proof, the object) when the pasted text is the prover's JSON — an
-    object with a string "proof" — else None, and the text is the proof
-    itself."""
+    object with a string "result" (or "proof") — else None, and the text is
+    the proof itself. A pasted status is not consulted: what the operator
+    submits here goes to the verifiers."""
     stripped = text.strip()
     if not stripped.startswith("{"):
         return None
@@ -471,6 +472,8 @@ def _proof_object(text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         obj = json.loads(stripped)
     except ValueError:
         return None
-    if isinstance(obj, dict) and isinstance(obj.get("proof"), str):
-        return obj["proof"], obj
+    if isinstance(obj, dict):
+        for key in ("result", "proof"):
+            if isinstance(obj.get(key), str):
+                return obj[key], obj
     return None

@@ -116,7 +116,7 @@ class _Repairer:
         """The repair's re-proof of the stored lemma lid:
         the engine's prover -> verifier -> reviser rounds on the
         lemma's statement as it stands in the file, the rejection's
-        justification as the prover's first feedback, decomposition
+        justification as the prover's first review, decomposition
         off — the repair re-proves the lemma and the lemma keeps its
         id, so the reviser's choices are keep and revise only. An
         accepted proof is committed as a reproof under the same id,
@@ -154,11 +154,10 @@ class _Repairer:
             },
             "attempt": 1,
             # The rejection's justification is the prover's first
-            # feedback, the engine's most-recent-failure-only as it
+            # review, the engine's most-recent-failure-only as it
             # was when the lemma's proof was last rejected.
-            "feedback": (
-                [f"Verifier: {justification}"] if justification else []
-            ),
+            "review": justification or "",
+            "feedback": [],
             "guidance": "",
             "attempt_notes": [],
             "last_proof": "",
@@ -283,7 +282,7 @@ class _Repairer:
         # The re-verification rejected the stored proof and wrote a new
         # refutation for the rejection. The repair's next step:
         # re-prove the lemma through the prover, verifier and reviser,
-        # the rejection's justification as the prover's first feedback,
+        # the rejection's justification as the prover's first review,
         # and on acceptance commit the new proof as a reproof under the
         # same id.
         ctx.ui.log(
