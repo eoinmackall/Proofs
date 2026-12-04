@@ -27,7 +27,8 @@ _SETTINGS_HELP = {
     "run.max_model_errors":
         "How many unusable prover replies in a row (unreadable, empty, bad "
         "citations) one round may have before the lemma is given up for the "
-        "pass; they are retried and do not count as rounds",
+        "pass; each is sent back to the prover to correct, and none counts "
+        "as a round",
     "run.max_new_lemmas":
         "How many times the reviser may replace a loop's lemma with a new "
         "one, each replacement restarting the prover rounds; 0 never",

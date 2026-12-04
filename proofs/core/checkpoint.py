@@ -53,28 +53,32 @@ draws one again. An in-flight record is one loop's lemma:
                                       an attempt at; the verifier's
                                       rejection of it; the reviser's
                                       feedback
-    model_errors                      unusable replies in a row this round
     new_lemmas                        times the reviser has replaced the
                                       lemma with a new one
     attempt_notes                     the log of the lemma's attempts
-    last_proof                        the last proof of it (what the reviser
-                                      judges its difficulty by)
-    last_code_runs                    the script ids that proof cited (the
-                                      carry-over the next prover round is
-                                      shown)
+    last_result                       the prover's latest output, for the
+                                      operator to read (no code reads it):
+                                      {result, kind ("proof",
+                                      "investigation" or "partial"),
+                                      statement: the statement it
+                                      answered}, or null before the first;
+                                      never cleared while the loop runs
+    last_code_runs                    the script ids the last result cited
+                                      (the carry-over the next prover round
+                                      is shown)
     code_dir                          the loop's code directory under the
                                       run's scratch (tools/run_code/files.py)
     stage                             "prove", "verify", "citations" or "revise": the
                                       step the loop resumes at
-    proof                             the prover's parsed output for this
-                                      round (proof: its result; status:
+    result                            the prover's parsed output for this
+                                      round (result: its text; status:
                                       "proved", or "other" for a result
                                       reported not proved, which resumes
                                       at the reviser; cited_lemmas,
                                       cited_axioms, code_runs: script
                                       ids), written
                                       as soon as the prover returns
-    prover_model                      the model that wrote proof, which the
+    prover_model                      the model that wrote result, which the
                                       committed lemma names (a resumed run
                                       may use another)
     verdicts                          each finished verifier's verdict:
@@ -412,12 +416,12 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
     ):
         return None
     stage = raw.get("stage") if raw.get("stage") in STAGES else "prove"
-    proof = raw.get("proof") if isinstance(raw.get("proof"), dict) else None
-    if proof is None:
+    result = raw.get("result") if isinstance(raw.get("result"), dict) else None
+    if result is None:
         stage = "prove"
     checks = _validate_checks(raw.get('checks')) if stage == 'citations' else None
     if stage == 'citations':
-        cited = proof.get('cited_lemmas')
+        cited = result.get('cited_lemmas')
         if (checks is None or not isinstance(cited, list) or
                 not {c['lemma_id'] for c in checks}.issubset(str(lid) for lid in cited)):
             stage, checks = 'verify', None
@@ -435,24 +439,34 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
         "prev_statement": str(raw.get("prev_statement") or ""),
         "review": str(raw.get("review") or ""),
         "feedback": str(raw.get("feedback") or ""),
-        "model_errors": (raw.get("model_errors")
-                         if isinstance(raw.get("model_errors"), int)
-                         and raw.get("model_errors") >= 0 else 0),
         "new_lemmas": (raw.get("new_lemmas")
                        if isinstance(raw.get("new_lemmas"), int)
                        and raw.get("new_lemmas") >= 0 else 0),
         "attempt_notes": [
             n for n in (raw.get("attempt_notes") or []) if isinstance(n, str)
         ],
-        "last_proof": str(raw.get("last_proof") or ""),
+        "last_result": _validate_last_result(raw.get("last_result")),
         "last_code_runs": [
             r for r in (raw.get("last_code_runs") or []) if isinstance(r, str)
         ],
         "code_dir": str(raw.get("code_dir") or ""),
         "stage": stage,
-        "proof": proof,
-        "prover_model": str(raw.get("prover_model") or "") if proof else "",
-        "verdicts": _validate_verdicts(raw.get("verdicts")) if proof else [],
+        "result": result,
+        "prover_model": str(raw.get("prover_model") or "") if result else "",
+        "verdicts": _validate_verdicts(raw.get("verdicts")) if result else [],
+    }
+
+
+def _validate_last_result(raw: Any) -> Optional[Dict[str, str]]:
+    """An in-flight record's last_result as the proof loop keeps it, or
+    None when it is missing or not that shape."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("result"), str):
+        return None
+    kind = raw.get("kind")
+    return {
+        "result": raw["result"],
+        "kind": kind if kind in ("proof", "investigation", "partial") else "",
+        "statement": str(raw.get("statement") or ""),
     }
 
 

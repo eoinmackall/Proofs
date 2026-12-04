@@ -83,9 +83,11 @@ With the default single worker, that comes to:
      feedback.
 
    A loop keeps one lemma id from start to finish. After
-   `MAX_PROOF_ATTEMPTS` (default 3) prover rounds the lemma is given up and
-   its final statement goes on the reject list the planner and the
-   generator read.
+   `run.max_proof_attempts` (default 3) prover rounds the lemma is given up
+   and its final statement goes on the reject list the planner and the
+   generator read. A new lemma starts the count again, at most
+   `run.max_new_lemmas` (default 3) times per loop, and the reviser is not
+   called after the last round, where nothing it decided would be tried.
 
 ### When the conjecture is settled
 
@@ -134,9 +136,11 @@ disables reasoning for exactly the calls that carry a schema.
 The prover is never extracted: a reply that does not parse as its JSON
 object is a *model error*, never taken as the proof. A model error — a
 reply that does not parse, an empty result, or one citing lemmas, axioms or
-scripts it may not — is retried with the same prompt and does not count as
-a prover round; after `run.max_model_errors` (default 3) in a row the lemma
-is given up for the pass, and kept off the reject list. Every other agent's (the planner's, the generator's,
+scripts it may not — is sent back to the prover, which is shown its reply
+and what was wrong with it and corrects it within the round
+(`proofs/loops/model_errors.py`); it does not count as a prover round. After
+`run.max_model_errors` (default 3) unusable replies in a row the lemma is
+given up for the pass, and kept off the reject list. Every other agent's (the planner's, the generator's,
 the verifiers', the reviser's, the librarian's) goes
 to extraction when its reply does not parse. The parse
 (`proofs/loops/json_repair.py`) is forgiving where models commonly slip:
@@ -163,7 +167,7 @@ summary, its text extends the verbatim answer, and the model resumes from
 the new cut.
 
 The rescue is bounded to two compaction-and-resume passes
-(`MAX_COMPACTION_PASSES`): the first usually finishes an answer that merely
+(`llm.max_compaction_passes`): the first usually finishes an answer that merely
 ran long, the second covers the genuinely long proofs. Still unfinished then
 — or when a pass leaves nothing to build on, or no headroom is left —
 `reason()` reports the ceiling and hands back the partial work. The proof
@@ -173,7 +177,7 @@ reviser, which decides as for any failure. Keeping or revising the
 statement sends the prover back with its partial work: a fresh call starts
 again from its prompt, so this is one more rescue, not a repeat of the
 overflow. A new lemma starts the prover on the new statement. An overflow
-that captured no work at all is a model error, retried.
+that captured no work at all is a model error, for the prover to correct.
 
 All of that assumes the server *answers* the call and merely cuts it off.
 Each call asks for `max_tokens` = the context budget (`--ctx-budget`, default
@@ -653,7 +657,8 @@ server options.
 | `--backend {auto,llamacpp,openai,anthropic}` | `auto` | Which dialect of the OpenAI-compatible endpoint to speak: the full llama.cpp option set (with thinking suppressed for schema calls), or the standard OpenAI set. `auto` takes the probe's answer; `llamacpp` and `openai` force it, for when the probe can't see the real server. `anthropic` speaks the Anthropic Messages API instead, with `--host` defaulting to `https://api.anthropic.com` — see [Backend](#backend). |
 | `--max-iterations N` | `run.max_iterations`, -1 | Loop iterations before the run stops (per loop). `-1` runs until the conjecture is settled or you interrupt it. See [Settings](#settings). |
 | `--max-proof-attempts N` | `run.max_proof_attempts`, 3 | Prover rounds per lemma before it is given up. `-1` never gives a lemma up. |
-| `--max-model-errors N` | `run.max_model_errors`, 3 | Unusable prover replies in a row (unreadable, empty, bad citations or script references) one round may have before the lemma is given up for the pass. They are retried with the same prompt and do not count as rounds. Also taken by `proofs repair`. |
+| `--max-model-errors N` | `run.max_model_errors`, 3 | Unusable prover replies in a row (unreadable, empty, bad citations or script references) one round may have before the lemma is given up for the pass. Each is sent back to the prover, with what was wrong, to correct; none counts as a round. Also taken by `proofs repair`. |
+| `--max-new-lemmas N` | `run.max_new_lemmas`, 3 | How many times the reviser may replace a loop's lemma with a new one, each replacement restarting the prover rounds; `0` never. Also taken by `proofs repair`. |
 | `--max-rejected-lemmas N` | `run.max_rejected_lemmas`, 4 | How many of the most recently rejected lemmas — ones that went through every prover round without being proved — the planning agents are shown, by statement only. `0` shows none. |
 | `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which does not take `--max-proof-attempts`). |
 | `--strategy NAME[,DIAL]` | `recent` | Which proved lemmas the agents see in full: `recent`, `random,BETA`, `depth,JITTER`, `breadth`, `relevance` or `popular`. See [The lemma window and tools](#the-lemma-window-and-tools). Also taken by `proofs repair`. |
@@ -891,7 +896,7 @@ script beside its last run's stdout, stderr and `<name>.run.json` (tool
 version and path, platform, limits, wall time, peak memory, exit status,
 `RESULT`, output hashes). A file lives only while its text is in a context
 that can edit it: a reviser's and a verifier's go when their call ends, the
-prover keeps only the scripts its last proof cited from one attempt to the
+prover keeps only the scripts its last result cited from one attempt to the
 next, and the loop directory goes when the lemma settles (proved, out of
 attempts, or given up). A stopped loop keeps its directory; the checkpoint
 names it, so the resumed loop continues in it.
@@ -963,7 +968,7 @@ supply the proof:
    `alice/3f9a2c1b4d5e6f70/5e02bd, eoinm/0c1d2e3f4a5b6c7d/c3917f, ref_3`, or paste the
    prover's JSON (`{"cited_lemmas": [...], "cited_axioms": [...]}`).
    An empty line means none. If you paste the prover's whole output object
-   (with a `"proof"` field) as the proof, its citations are taken from it. A
+   (with a `"result"` field) as the proof, its citations are taken from it. A
    citation that does not parse, or that names a lemma that does not exist or
    is suspended, or an axiom not in `axioms.toml`, is reported as an
    error and asked for again; your proof is kept.
@@ -1311,7 +1316,7 @@ first in, first out, by arrival order — and the claim is made under lock, so
 two loops never work on one id. A claim released by a crashed loop keeps its
 place in the queue. A
 claimed lemma keeps its slot until it is settled — proved or given up after
-`MAX_PROOF_ATTEMPTS` rounds — or the operator proves it from the menu.
+`run.max_proof_attempts` rounds — or the operator proves it from the menu.
 
 A loop keeps the id it claimed until the lemma is settled, even when the
 reviser revises the statement or replaces it with a new lemma; the slot
@@ -1683,7 +1688,9 @@ planner's reject list (`rejected_lemmas`: the statements of the last
 `run.max_rejected_lemmas` lemmas that spent every prover round unproved),
 and the lemma in flight — its prover round, the step it reached (`prove`,
 `verify`, `citations` or `revise`), the prover's output for that round,
-the selected citation rechecks, and the verdict of every verifier that finished. It is written after every step, and
+the selected citation rechecks, the verdict of every verifier that finished,
+and the prover's latest output (`last_result`: its text, its kind and the
+statement it answered), kept for you to read. It is written after every step, and
 deleted when the conjecture resolves; any other exit keeps it, with nothing
 in flight after a clean one.
 
@@ -1694,7 +1701,7 @@ another process is running it, in which case a new run starts beside it;
 The budget continues rather than resets, the saved plan stands in for the
 planner, and a lemma in flight resumes at its step: the verifiers that had
 not finished, or the reviser, without re-running the prover. A run may
-resume on another model. A saved proof keeps the model that wrote it, which
+resume on another model. A saved result keeps the model that wrote it, which
 the committed lemma names. A saved verdict counts only while the proof's
 hash is the one it checked and it came from the model the run uses — the
 model the server reports (a llama-server's weights file, whatever
@@ -1722,7 +1729,7 @@ keys it changes; it wins key by key over the workspace's. Each key's flag
 beats both files for one command. The same files hold the
 [model routes](#model-routing). `proofs run`
 takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
-`proofs repair` those, `--max-proof-attempts` and `--max-model-errors`. Every key but
+`proofs repair` those, `--max-proof-attempts`, `--max-model-errors` and `--max-new-lemmas`. Every key but
 `run.max_rejected_lemmas` and `run.citation_recheck_base` takes `-1` for no limit, in the file or a flag
 (tool rounds are then bounded by the context window alone).
 
@@ -1730,7 +1737,8 @@ takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 | --- | --- | --- | --- |
 | `run.max_iterations` | -1 | `--max-iterations` | Loop iterations before the run stops; per loop. `-1` runs until the conjecture is settled or the run is interrupted. |
 | `run.max_proof_attempts` | 3 | `--max-proof-attempts` | Prover rounds one iteration may spend on a lemma. |
-| `run.max_model_errors` | 3 | `--max-model-errors` | Unusable prover replies in a row one round may have; retried, not counted as rounds. |
+| `run.max_model_errors` | 3 | `--max-model-errors` | Unusable prover replies in a row one round may have; each is sent back to the prover to correct, not counted as a round. |
+| `run.max_new_lemmas` | 3 | `--max-new-lemmas` | Times the reviser may replace a loop's lemma with a new one, each restarting its prover rounds; `0` never. |
 | `run.max_rejected_lemmas` | 4 | `--max-rejected-lemmas` | Rejected lemmas the planning agents are shown. |
 | `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Restarts in a row of a crashed thread before it is given up. |
 | `run.citation_recheck_base` | 2 | `--citation-recheck-base` | Direct citation check probability `p^(-d)`; `1` always, `-1` off. |
@@ -1792,7 +1800,7 @@ How the run uses them:
   must be pushed rather than searched for.
 - **Prover** cites an axiom by its id in `cited_axioms`, exactly as it
   cites a proved lemma in `cited_lemmas`. A citation of an id that is in
-  neither is a model error, and the reply is asked for again.
+  neither is a model error, and the prover is asked to correct its reply.
 - **Verifiers** see only the statements of the axioms and lemmas the proof
   cites; anything else the proof leans on reads as an unjustified leap.
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -17,7 +18,7 @@ from ..validity import verdicts
 from ..validity.citations import check_citations, scan_citations
 from ..validity.steps import role_of, verifier_steps
 from ..workspace import settings as settings_mod
-from . import citation_checks, strategies
+from . import citation_checks, model_errors, strategies
 from .json_repair import parse_failure, parse_json_or_none
 from .prompts import (
     _fit_prompt, agent_tools, computations_block, planner_dag_view,
@@ -74,11 +75,11 @@ def _parse_reviser_decision(ctx, revision_text: str, verbose: bool) -> Dict[str,
 
 
 def _restore_failed(ctx, flight, why: str, verbose: bool) -> None:
-    """A resumed loop's saved proof does not stand any more: say so. The
-    caller re-runs the prover round, at no cost to the budget."""
+    """A resumed loop's saved prover result does not stand any more: say
+    so. The caller re-runs the prover round, at no cost to the budget."""
     citation_checks.recover_checks(ctx, [flight])
     ctx.ui.log(
-        f"The saved proof of {flight['lemma_id']} no longer stands ({why}); re-running "
+        f"The saved result of {flight['lemma_id']} no longer stands ({why}); re-running "
         f"the prover round.",
         verbose,
     )
@@ -136,6 +137,203 @@ def _prover_status(reply: Dict[str, Any]) -> str:
     return PROVED if raw in ("", PROVED) else OTHER
 
 
+@dataclass
+class _ProverReply:
+    """A prover reply that passed _check_prover_reply: its result (a proof,
+    or an investigation when status is OTHER), the lemmas and axioms it
+    cites, and the computations it rests on, read back from the prover's
+    directory (code, with code_sources where their scripts are; code_runs
+    the script ids as cited)."""
+
+    result: str
+    status: str
+    cited_lemmas: List[str]
+    cited_axioms: List[str]
+    code: List[Dict[str, Any]]
+    code_sources: Dict[str, Path]
+    code_runs: List[Any]
+
+
+@dataclass
+class _Overflow:
+    """A prover call that ran out of its context window, with partial work
+    worth handing on: report is that work, compacted (_incomplete_report)."""
+
+    report: str
+
+
+# What the prover is told when its reply is not the JSON object its
+# instructions ask for.
+_JSON_FIX = (
+    "Reply with exactly that object and nothing else (no markdown fences, "
+    "no text before or after it). Inside its strings, write every double "
+    'quote as \\" and every backslash as \\\\ (LaTeX \\frac becomes '
+    "\\\\frac)."
+)
+
+
+def _check_prover_reply(
+    ctx,
+    text: str,
+    status: str,
+    partial: Optional[Dict[str, str]],
+    *,
+    verbose: bool,
+    dag: Any,
+    axioms: List[Dict[str, Any]],
+    axiom_ids: Set[str],
+    suspended: Any,
+    cite_suspended: Any,
+) -> Any:
+    """The prover's reply checked before anything reads it: a _ProverReply,
+    an _Overflow, or model_errors.Rejected with what the prover must
+    correct.
+
+    A reply is rejected when it is not the JSON object prover.md asks for,
+    when its result is empty, when it cites a lemma or axiom that does not
+    exist or a lemma that may not be built on (cite_suspended; the
+    complete DAG, not only the lemmas the prompt showed), or when its
+    computations do not stand: [code:...] references with no code_runs, a
+    script id that is not the current text of one of its files, a script
+    whose last run is not ok or that is not deterministic, or a reference
+    to a script it does not cite. The citation and computation problems
+    are reported together, so one correction can fix them all. An
+    overflow is an _Overflow when it left partial work, and rejected when
+    it left none.
+
+    A reply with neither citation list ignored its format; its citations
+    are recovered from the text (scan_citations, against suspended),
+    which only ever names something that exists."""
+    if status == "ceiling":
+        report = _incomplete_report(ctx, "prover", partial or {}, verbose)
+        if report:
+            return _Overflow(report)
+        return model_errors.Rejected(
+            ["You ran out of your context window before writing anything "
+             "that could be kept. Keep your reasoning and your answer within "
+             "the room you have."],
+            summary="ran out of context and left no work",
+        )
+
+    res = parse_json_or_none(text, expect=("result",))
+    if res is None:
+        # Never taken as the result itself: the verifiers would be shown
+        # the JSON, wrapper and all, and the DAG would store it.
+        why = parse_failure(text, ("result",))
+        return model_errors.Rejected(
+            [f"It could not be read as the JSON object your instructions "
+             f"ask for: {why}. {_JSON_FIX}"],
+            summary=f"not readable as the JSON object asked for: {why}",
+        )
+    # "result" is the prover's field, and the field a restored round's
+    # saved output keeps it under. An object without a usable result is a
+    # reply with no result, never the object's own text taken as one.
+    candidate = res.get("result")
+    result = candidate.strip() if isinstance(candidate, str) else ""
+    if not result:
+        return model_errors.Rejected(
+            ['Its "result" is empty. Write your proof, or the result of '
+             'your investigation, in "result".'],
+            summary="an empty result",
+        )
+    raw_cited_lemmas: Any = res.get("cited_lemmas")
+    raw_cited_axioms: Any = res.get("cited_axioms")
+    raw_code_runs: Any = res.get("code_runs")
+    errors: List[str] = []
+    summaries: List[str] = []
+
+    # The DAG's edges come from here, in the two stored fields.
+    if not (isinstance(raw_cited_lemmas, list) or isinstance(raw_cited_axioms, list)):
+        cited_lemmas, cited_axioms = scan_citations(result, dag, axioms, suspended)
+        if cited_lemmas or cited_axioms:
+            ctx.ui.log(
+                f"  Prover declared no citations; recovered "
+                f"{', '.join(str(d) for d in [*cited_lemmas, *cited_axioms])} "
+                f"from the result text.",
+                verbose,
+            )
+    else:
+        cited_lemmas, cited_axioms, unmatched = check_citations(
+            raw_cited_lemmas, raw_cited_axioms, dag, axiom_ids, cite_suspended,
+        )
+        suspended_labels = [label for label, kind in unmatched if kind == "suspended"]
+        unknown_labels = [label for label, kind in unmatched if kind != "suspended"]
+        missing_axioms = [label for label, kind in unmatched if kind == "axiom"]
+        if unknown_labels:
+            errors.append(
+                f"It cites result(s) that are neither a proved lemma nor an "
+                f"axiom: {', '.join(unknown_labels)}. Cite only proved lemmas "
+                f"and axioms you were given (or found with your lemma tools), "
+                f"each by its exact id; cited_lemmas holds only lemma ids, "
+                f"cited_axioms only axiom ids."
+            )
+            summaries.append(f"cites unknown {', '.join(unknown_labels)}")
+        if suspended_labels:
+            errors.append(
+                f"It cites lemma(s) that are suspended — refuted, "
+                f"uncertified, or standing on one that is — and may not be "
+                f"built on: {', '.join(suspended_labels)}. Prove what you need "
+                f"from them yourself, or use other results."
+            )
+            summaries.append(f"cites suspended {', '.join(suspended_labels)}")
+        if missing_axioms:
+            ctx.ui.log(
+                f"  none of these is in axioms.toml: "
+                f"{', '.join(missing_axioms)} — this run cannot add axioms. "
+                f"If one is needed, ask the conjecture's maintainer to add "
+                f"it, or have it proved as a lemma.",
+                verbose,
+            )
+
+    # The computations the result rests on: each cited script id read back
+    # from the prover's directory (files.Scripts.resolve), so what the node
+    # records as a script's output is the harness's record, never the
+    # model's.
+    code: List[Dict[str, Any]] = []
+    code_sources: Dict[str, Path] = {}
+    if not raw_code_runs and computations.unknown_references(result, []):
+        errors.append(
+            "It refers to computations ([code:...]) but lists no script in "
+            "code_runs. List the script id of every script the result rests "
+            "on, or remove the references."
+        )
+        summaries.append("refers to computations it does not cite")
+    elif raw_code_runs:
+        if ctx.loop.code_dir is None:
+            code_problems = ["this run has no code tools, so it can cite no scripts"]
+        else:
+            code, code_sources, code_problems, _names = files.Scripts(
+                ctx.loop.code_dir / "prover"
+            ).resolve(_as_list(raw_code_runs))
+        if not code_problems:
+            code_problems = computations.unknown_references(result, code)
+        if code_problems:
+            errors.append(
+                f"Its code_runs: {'; '.join(code_problems)}. List only the "
+                f"script ids of scripts whose last run is ok, as run_code "
+                f"reported them."
+            )
+            summaries.append(f"code_runs: {'; '.join(code_problems)}")
+
+    if errors:
+        return model_errors.Rejected(errors, summary="; ".join(summaries))
+    if code:
+        ctx.ui.log(
+            f"  The result rests on {len(code)} computation(s): "
+            + ", ".join(f"{computations.short(e)} ({e['lang']})" for e in code),
+            verbose,
+        )
+    return _ProverReply(
+        result=result,
+        status=_prover_status(res),
+        cited_lemmas=list(cited_lemmas or []),
+        cited_axioms=list(cited_axioms or []),
+        code=code,
+        code_sources=code_sources,
+        code_runs=_as_list(raw_code_runs),
+    )
+
+
 def _proof_loop(
     ctx,
     *,
@@ -163,9 +361,11 @@ def _proof_loop(
     The prover investigates the statement and sets its status: "Proved",
     and its result goes to the verifiers; or "Other" — reported not proved
     by the prover — and its result, the investigation, skips the verifiers
-    and goes straight to the reviser. Either way the result's citations
-    and computations are checked first, and the round counts as an
-    attempt.
+    and goes straight to the reviser. Either way the reply is checked
+    first (_check_prover_reply): its format, its citations and its
+    computations. A reply that fails the check is a model error, which the
+    prover corrects within the round (model_errors.ask) at no cost to the
+    budget; a usable reply's round counts as an attempt.
 
     The loop keeps one lemma id from start to finish. The reviser's
     revise_statement and new_lemma both replace the statement under that
@@ -178,7 +378,9 @@ def _proof_loop(
     repair it is the repaired lemma's, and the repair re-verifies its
     dependents against whatever statement the loop ends on.
 
-    `should_stop`, when given, is polled before every prover round: the
+    `should_stop`, when given, is polled before every prover round,
+    between the prover's corrections, and while an unreachable server is
+    waited out: the
     run's workers pass its stop test so a resolution or a Ctrl-C
     stops a loop between rounds instead of letting it spend the rest of its
     prover budget on a lemma no one will keep. A stop returns the current
@@ -196,8 +398,10 @@ def _proof_loop(
     passes their completed checks to on_proof for publication with the node.
 
     The engine never touches the DAG or the checkpoint itself: `on_round` is
-    called at each prover round with the in-flight state that round
-    establishes (the caller publishes it and checkpoints it), and `on_proof`
+    called at the start of each prover round and at each step within it
+    (the prover's output, an overflow's partial work, each verdict, the
+    citation audit) with the in-flight state as it then stands (the caller
+    publishes it and checkpoints it), and `on_proof`
     is called with the lemma's DAG node when a proof survives all three
     verifier checks, and with the node's hash as the verifiers checked it
     (_verified_hash), which the caller hands to commit_lemma_to_dag (the
@@ -215,11 +419,16 @@ def _proof_loop(
     repair re-accepting it.
 
     Returns {"proved", "exhausted", "lemma_id", "committed_id", "target",
-    "proof", "attempt_notes"}. exhausted is True when the final target
+    "result", "attempt_notes", "rounds", "stopped"}. result is the prover's
+    last result (a proof or an investigation; on a stop, the text of
+    last_result). rounds is the number of prover rounds the call ran, over
+    every statement it tried. exhausted is True when the final target
     (after any new or revised statements) went through all
     run.max_proof_attempts prover rounds unproved — the one outcome the
-    caller puts on the reject list; a lemma given up early (an overflow the
-    reviser could not rescue) or stopped is not. committed_id is the id the
+    caller puts on the reject list, whatever ended the last round (a
+    rejected proof, a report of no proof, or an overflow). A lemma given up
+    early (run.max_model_errors unusable replies in a row, or a prompt too
+    large to send) or stopped is not. committed_id is the id the
     proof was committed under (None when not proved); the caller's on_proof
     decides it. lemma_id is the id the loop started with, and the caller
     frees its buffer slot by it. The caller records the final target when
@@ -228,7 +437,7 @@ def _proof_loop(
     """
     resuming = initial is not None
     in_flight = initial if initial is not None else {}
-    proof = ""  # bound before the return; the overflow-break paths skip the assignment
+    result = ""  # bound before the return; the overflow-break paths skip the assignment
     committed_id: Optional[str] = None  # set when on_proof commits
 
     if resuming:
@@ -249,76 +458,64 @@ def _proof_loop(
     # an overflow (prev_kind) — with prev_statement, the statement it was an
     # attempt at (an earlier one, after a revision); review, the verifier's
     # rejection of it ("" when no verifier ran); and feedback, the
-    # reviser's message (settle()). A new lemma clears all but the
-    # feedback. model_errors counts the unusable replies in a row the
-    # current round has had (model_error()); new_lemmas, the times the
-    # reviser has replaced the lemma (run.max_new_lemmas).
+    # reviser's message (apply_revision()). A new lemma clears all but the
+    # feedback. new_lemmas counts the times the reviser has replaced the
+    # lemma (run.max_new_lemmas). An unusable prover reply never reaches
+    # any of this: the prover corrects it within its round (model_errors).
     if resuming:
         prev_attempt = str(in_flight.get("prev_attempt") or "")
         prev_kind = str(in_flight.get("prev_kind") or "")
         prev_statement = str(in_flight.get("prev_statement") or "")
         review = str(in_flight.get("review") or "")
         feedback = str(in_flight.get("feedback") or "")
-        model_errors = int(in_flight.get("model_errors") or 0)
         new_lemmas = int(in_flight.get("new_lemmas") or 0)
         attempt_notes: List[str] = list(in_flight.get("attempt_notes") or [])
         first_attempt = in_flight["attempt"]
-        last_proof = str(in_flight.get("last_proof") or "")
-        # The scripts the last proof cited (their ids), which the next
-        # prover round is shown again (the carry-over), until the
-        # statement changes.
+        last_result: Optional[Dict[str, str]] = in_flight.get("last_result")
+        # The scripts the last result cited (their ids), which the next
+        # prover round is shown again (the carry-over), until the reviser
+        # replaces the lemma with a new one.
         last_code_runs: List[Any] = _as_list(in_flight.get("last_code_runs"))
     else:
         prev_attempt = prev_kind = prev_statement = ""
         review = ""
         feedback = ""
-        model_errors = 0
         new_lemmas = 0
         attempt_notes: List[str] = []
         first_attempt = 1
-        last_proof = ""
+        last_result = None
         last_code_runs: List[Any] = []
     # A loop resuming past its prover call (stage verify or revise; see
     # core/checkpoint.py): the prover's saved output stands in for the
     # call, once, and the verdicts saved with it for the verifiers that
-    # had finished. If the saved proof no longer stands — a citation that
+    # had finished. If the saved result no longer stands — a citation that
     # stopped resolving, a script gone from the scratch directory — the
     # round is re-run from the prover, at no cost to the lemma's budget.
     restore: Optional[Dict[str, Any]] = None
     if resuming and in_flight.get("stage") in ("verify", "revise", "citations") \
-            and in_flight.get("proof"):
+            and in_flight.get("result"):
         restore = dict(in_flight, prover_model=str(in_flight.get('prover_model') or ''),
                        verdicts=list(in_flight.get('verdicts') or []))
     proved = False
     attempt = first_attempt
+    # The prover rounds this call has run (a usable reply or an overflow
+    # each; corrections are not rounds), across every statement the loop
+    # tried, for the caller's report.
+    rounds = 0
     # `attempt` is a while-loop counter rather than a for-range because the
     # reviser can reset it: a new lemma starts its own prover rounds from 1
-    # (settle()), and a model error retries the round without advancing it.
+    # (apply_revision()).
 
-    def model_error(why: str) -> bool:
-        """An unusable prover reply — unreadable, empty, or citing what it
-        may not — is the model's slip, not the lemma's: noted, and the
-        round retried with the same prompt, at no cost to the lemma's
-        budget. False once run.max_model_errors replies in a row have been
-        unusable: the lemma is then given up for this pass, and kept off
-        the reject list, since its statement was never really tried."""
-        nonlocal model_errors
-        model_errors += 1
-        attempt_notes.append(f"Prover attempt {attempt}: model error ({why}).")
-        count = settings_mod.of_limit(model_errors, ctx.settings.max_model_errors)
-        if settings_mod.below(model_errors, ctx.settings.max_model_errors):
-            ctx.ui.log(
-                f"Prover's reply for {lemma_id} is unusable ({why}); retrying "
-                f"(model error {count}).",
-                verbose,
-            )
-            return True
-        ctx.ui.log(
-            f"Prover's reply for {lemma_id} is unusable ({why}); model error "
-            f"{count}, so the lemma is given up for this pass.",
-            verbose,
-        )
-        return False
+    def record_result(text: str, kind: str) -> None:
+        """Keep the prover's latest output for the operator, who reads it
+        in the checkpoint (last_result): its text, its kind ("proof",
+        "investigation" or "partial") and the statement it answered. Set in
+        this round's in-flight state; the caller's next on_round saves it.
+        No code reads it, and it is never cleared while the loop runs."""
+        nonlocal last_result
+        last_result = {"result": text, "kind": kind,
+                       "statement": target["statement"]}
+        in_flight_state["last_result"] = last_result
 
     def last_round() -> bool:
         """Whether this is the lemma's last prover round: a reviser's
@@ -349,7 +546,7 @@ def _proof_loop(
         )
         attempt += 1
 
-    def settle(action: str, text: str, new_stmt: str, result: str,
+    def apply_revision(action: str, text: str, new_stmt: str, result: str,
                kind: str, verdict: str) -> None:
         """Set up the next prover round from the reviser's decision on this
         one: result (of kind prev_kind), the verifier's verdict ("" when
@@ -361,9 +558,7 @@ def _proof_loop(
         same id, with a fresh budget, and the prover is shown only the
         feedback."""
         nonlocal target, prev_attempt, prev_kind, prev_statement, review
-        nonlocal feedback, attempt, attempt_notes, last_code_runs, model_errors
-        nonlocal new_lemmas
-        model_errors = 0
+        nonlocal feedback, attempt, attempt_notes, last_code_runs, new_lemmas
         feedback = text
         if action == "new_lemma" and new_stmt \
                 and not settings_mod.below(new_lemmas, ctx.settings.max_new_lemmas):
@@ -429,8 +624,9 @@ def _proof_loop(
                 "lemma_id": lemma_id,
                 "committed_id": None,
                 "target": target,
-                "proof": last_proof,
+                "result": last_result["result"] if last_result else "",
                 "attempt_notes": attempt_notes,
+                "rounds": rounds,
                 "stopped": True,
             }
         dag = get_dag()
@@ -459,14 +655,13 @@ def _proof_loop(
             "prev_statement": prev_statement,
             "review": review,
             "feedback": feedback,
-            "model_errors": model_errors,
             "new_lemmas": new_lemmas,
             "attempt_notes": attempt_notes,
-            "last_proof": last_proof,
+            "last_result": last_result,
             "last_code_runs": last_code_runs,
             "code_dir": ctx.loop.code_dir.name if ctx.loop.code_dir else "",
             "stage": saved["stage"] if restoring else "prove",
-            "proof": saved["proof"] if restoring else None,
+            "result": saved["result"] if restoring else None,
             "prover_model": saved["prover_model"] if restoring else "",
             "verdicts": saved["verdicts"] if restoring else [],
         }
@@ -491,18 +686,45 @@ def _proof_loop(
         # "Proved" (result is a proof) or "Other" (result is the prover's
         # investigation). We parse that JSON locally
         # rather than via a second model call, so the proof text can never
-        # be abridged or paraphrased; a reply that does not parse is a
-        # model error (model_error()), retried, never taken as the proof. A restored round's saved output keeps the result
-        # under "proof", with its status beside it.
+        # be abridged or paraphrased. Every reply goes through
+        # _check_prover_reply: one the code cannot use is a model error,
+        # which the prover corrects within this round (model_errors.ask),
+        # shown its reply and what was wrong with it; a correction never
+        # costs the lemma a round. A restored round's saved output keeps
+        # the result under "proof", with its status beside it, and is
+        # checked the same way: one that no longer stands re-runs the round
+        # from the prover.
+        def check(text: str, status: str, partial: Optional[Dict[str, str]]) -> Any:
+            return _check_prover_reply(
+                ctx, text, status, partial, verbose=verbose, dag=dag,
+                axioms=axioms, axiom_ids=axiom_ids, suspended=suspended,
+                # A proof resumed at its citation checks already passed its
+                # verifiers with these edges, and a suspension since
+                # (perhaps from its own recheck) is inherited at commit.
+                # Any earlier step re-checks them, so a newly suspended
+                # citation sends the round back to the prover.
+                cite_suspended=(
+                    () if audit_citations and restoring
+                    and saved['stage'] == 'citations' else suspended
+                ),
+            )
+
         if restoring:
             ctx.ui.log(
                 f"Resuming {lemma_id} at its {saved['stage']} step, with "
                 f"the prover's saved output.",
                 verbose,
             )
-            answer = (json.dumps(saved["proof"]), "", None)
+            reply = check(json.dumps(saved["result"]), "", None)
+            if isinstance(reply, model_errors.Rejected):
+                _restore_failed(ctx, in_flight_state, reply.short(), verbose)
+                continue
+            # The model that wrote this proof, for the lemma record: the
+            # one saved with it, which a resumed run on another model did
+            # not write ("" when not known).
+            prover_model = saved["prover_model"]
         else:
-            # The carry-over: the scripts the last proof cited, shown again
+            # The carry-over: the scripts the last result cited, shown again
             # so the prover can cite them unchanged or edit them. They are
             # the only files the prover's directory keeps from earlier
             # rounds — no other file's text is in the new call's context.
@@ -543,9 +765,11 @@ def _proof_loop(
                     + (f"\n\n{ctx.code.answer_note}" if ctx.code.answer_note else ""),
                     agent_tools(ctx, "prover", dag, suspended),
                 )
-            prover_user, prover_tools = _fit_prompt(
-                ctx,
-                "prover", prover_sys, build_prover, verbose,
+            # An unreachable server is waited out, not counted; a stop
+            # while waiting, or between corrections, re-runs the round from
+            # the top, where it is noticed.
+            outcome = model_errors.ask(
+                ctx, "prover", prover_sys, build_prover, check,
                 parts={
                     "the conjecture": conjecture,
                     "the axioms block": axiom_block,
@@ -555,65 +779,66 @@ def _proof_loop(
                     "the feedback": feedback,
                     "the carried computations": carry,
                 },
+                should_stop=should_stop, verbose=verbose,
+                after_call=toggle_hotkey, label=f"for {lemma_id}",
             )
-            # An unreachable server is waited out, not counted: the round
-            # re-runs from the top (where a stop is noticed) once it answers.
-            answer = _reason_until_answered(
-                ctx,
-                should_stop, verbose,
-                prover_sys, prover_user, "prover",
-                tools=prover_tools,
+            attempt_notes.extend(
+                f"Prover attempt {attempt}: model error ({r.short()})."
+                for r in outcome.history
             )
-        if answer is None:
-            continue
-        proof_text, prover_status, prover_partial = answer
-        if not restoring:
-            toggle_hotkey()
-        # The model that wrote this proof, for the lemma record: a restored
-        # round's is the one saved with its proof, which a resumed run on
-        # another model did not write ("" from a checkpoint that predates
-        # the field: not known).
-        prover_model = (saved["prover_model"] if restoring
-                        else _served_model(ctx, "prover"))
+            if outcome.stopped:
+                continue
+            if outcome.too_large:
+                # The prompt, not the lemma, is what does not fit: the
+                # lemma was never attempted, so it is not put on the reject
+                # list, and re-sending the same prompt would fail the same
+                # way. Given up for this pass, with a note that says why.
+                ctx.ui.log(
+                    f"The prover's prompt for {lemma_id} does not fit the "
+                    f"context window even with no lemmas shown in full (its "
+                    f"largest parts are logged above); giving the lemma up "
+                    f"for now, unattempted.",
+                    verbose,
+                )
+                attempt_notes.append(
+                    f"Prover attempt {attempt}: not attempted — the prover's "
+                    f"prompt did not fit the context window. This says "
+                    f"nothing about the lemma itself."
+                )
+                break
+            if outcome.rejected is not None:
+                # No usable reply, corrections and all: the statement was
+                # never really tried, so the lemma is given up for this
+                # pass and kept off the reject list.
+                ctx.ui.log(
+                    f"Giving {lemma_id} up for this pass: none of the "
+                    f"prover's replies could be used.",
+                    verbose,
+                )
+                attempt_notes.append(
+                    f"Prover attempt {attempt}: given up after "
+                    f"{len(outcome.history)} unusable replies in a row. This "
+                    f"says nothing about the lemma itself."
+                )
+                break
+            reply = outcome.value
+            prover_model = _served_model(ctx, "prover")
+        rounds += 1
 
-        if prover_status == "too_large":
-            # The prompt, not the lemma, is what does not fit: the lemma
-            # was never attempted, so it is not put on the reject list,
-            # and re-sending the same prompt would fail the same way. Given
-            # up for this pass, with a note that says why.
-            ctx.ui.log(
-                f"The prover's prompt for {lemma_id} does not fit the "
-                f"context window even with no lemmas shown in full (its "
-                f"largest parts are logged above); giving the lemma up for "
-                f"now, unattempted.",
-                verbose,
-            )
-            attempt_notes.append(
-                f"Prover attempt {attempt}: not attempted — the prover's "
-                f"prompt did not fit the context window. This says nothing "
-                f"about the lemma itself."
-            )
-            break
-
-        if prover_status == "ceiling":
+        if isinstance(reply, _Overflow):
             # The prover exhausted the window and the compaction rescue
             # (bounded by llm.max_compaction_passes) could not finish it. The
-            # partial work is still worth reading: compact it one last time
-            # and let the reviser decide from it as from any failure. A new
-            # call starts again from its prompt, so keeping the statement
-            # and sending the prover back with its partial work is another
-            # rescue, not a repeat of the overflow.
-            report = _incomplete_report(
-                ctx,
-                "prover", prover_partial or {}, verbose,
-            )
-            if not report:
-                # An overflow that captured no thinking and no answer says
-                # nothing about the lemma: a model error, retried.
-                if model_error("ran out of context and left no work"):
-                    continue
-                break
-            model_errors = 0
+            # partial work, compacted one last time (_check_prover_reply),
+            # is still worth reading: the reviser decides from it as from
+            # any failure. A new call starts again from its prompt, so
+            # keeping the statement and sending the prover back with its
+            # partial work is another rescue, not a repeat of the overflow.
+            report = reply.report
+            # Saved now, so the operator can read the partial work in the
+            # checkpoint while the reviser works from it. The stage stays
+            # "prove": a resumed run re-runs this round from the prover.
+            record_result(report, "partial")
+            on_round(in_flight_state)
             if last_round():
                 ctx.ui.log(
                     f"Lemma {lemma_id} overflowed the context window after "
@@ -652,7 +877,7 @@ def _proof_loop(
                     "the conjecture": conjecture,
                     "the axioms block": reviser_axiom_block,
                     "the lemma": json.dumps(target, indent=2),
-                    "the partial proof": report,
+                    "the partial work": report,
                 },
             )
             answer = _reason_until_answered(
@@ -681,7 +906,7 @@ def _proof_loop(
             attempt_notes.append(
                 f"Prover attempt {attempt}: overflowed the context window."
             )
-            settle(
+            apply_revision(
                 action,
                 str(revision_res.get("feedback") or "").strip(),
                 str(revision_res.get("new_statement") or "").strip(),
@@ -689,202 +914,48 @@ def _proof_loop(
             )
             continue
 
-        cited_lemmas: List[str] = []
-        cited_axiom_ids: List[str] = []
-        prover_res = parse_json_or_none(proof_text, expect=("result", "proof"))
-        if prover_res is None:
-            # A reply that cannot be read as the prover's JSON object is
-            # never taken as the proof itself: the verifiers would be shown
-            # the JSON, wrapper and all, and the DAG would store it. It is a
-            # model error, retried with the same prompt.
-            why = parse_failure(proof_text, ("result",))
-            if restoring:
-                _restore_failed(ctx, in_flight_state,
-                                f"its saved reply cannot be read ({why})", verbose)
-                continue
-            if model_error(f"not readable as the JSON object asked for: {why}"):
-                continue
-            break
-        # "result" is the prover's field; "proof" is where a restored
-        # round's saved output keeps it.
-        candidate = prover_res.get("result", prover_res.get("proof"))
-        # An object without a usable result is a reply with no result
-        # (below), never the object's own text taken as one.
-        proof = candidate.strip() if isinstance(candidate, str) else ""
-        status = _prover_status(prover_res)
-        # The prover did not claim a proof: its result is an investigation,
-        # checked for its citations and computations like a proof, then
-        # taken to the reviser without the verifiers.
+        # The reply is usable: the prover's result for this round (a proof,
+        # or an investigation when it reported the lemma not proved) — what
+        # the verifiers check, or the reviser reads, and what the
+        # checkpoint records.
+        result = reply.result
+        status = reply.status
         reported = status == OTHER
-        raw_cited_lemmas: Any = prover_res.get("cited_lemmas")
-        raw_cited_axioms: Any = prover_res.get("cited_axioms")
-        raw_code_runs: Any = prover_res.get("code_runs")
+        cited_lemmas, cited_axiom_ids = reply.cited_lemmas, reply.cited_axioms
+        code, code_sources = reply.code, reply.code_sources
+        last_code_runs = reply.code_runs
+        record_result(result, "investigation" if reported else "proof")
 
-        if not proof and restoring:
-            _restore_failed(ctx, in_flight_state, "it holds no result", verbose)
-            continue
-        if not proof:
-            # The model's failure, not the server's (an outage was waited
-            # out above): a model error, retried with the same prompt.
-            if model_error("an empty result"):
-                continue
-            break
-
-        # The DAG's edges now come from here, in the two stored fields:
-        # cited_lemmas, a list of lemma ids, and cited_axioms, a list
-        # of axiom ids. A response with neither list means the
-        # prover ignored its format, and scanning the text beats recording
-        # a lemma as standing on nothing; the scan only ever names
-        # something that exists, so what it recovers cannot be a phantom.
-        if not (
-            isinstance(raw_cited_lemmas, list)
-            or isinstance(raw_cited_axioms, list)
-        ):
-            cited_lemmas, cited_axiom_ids = scan_citations(
-                proof, dag, axioms, suspended
-            )
-            if cited_lemmas or cited_axiom_ids:
-                ctx.ui.log(
-                    f"  Prover declared no citations; recovered "
-                    f"{', '.join(str(d) for d in [*cited_lemmas, *cited_axiom_ids])} "
-                    f"from the proof text.",
-                    verbose,
-                )
-        else:
-            # Every cited pair is checked against the complete DAG and
-            # every id against the axioms; a reply citing anything that
-            # matches nothing is a model error, retried, so a proof that
-            # claims a result nobody has proved never reaches the verifiers
-            # to be rejected there instead.
-            cited_lemmas, cited_axiom_ids, unmatched = check_citations(
-                raw_cited_lemmas, raw_cited_axioms, dag, axiom_ids,
-                # A proof resumed at its citation checks already passed its
-                # verifiers with these edges, and a suspension since (perhaps
-                # from its own recheck) is inherited at commit. Any earlier
-                # step re-checks them, so a newly suspended citation sends
-                # the round back to the prover.
-                () if audit_citations and restoring and saved['stage'] == 'citations' else suspended,
-            )
-            if unmatched and restoring:
-                _restore_failed(
-                    ctx, in_flight_state,
-                    "it cites " + ", ".join(label for label, _ in unmatched)
-                    + ", which can no longer be cited",
-                    verbose,
-                )
-                continue
-            if unmatched:
-                unmatched_labels = [label for label, _ in unmatched]
-                suspended_labels = [
-                    label for label, kind in unmatched if kind == "suspended"
-                ]
-                unknown_labels = [
-                    label for label, kind in unmatched if kind != "suspended"
-                ]
-                if unknown_labels:
-                    ctx.ui.log(
-                        f"  Prover cited {len(unknown_labels)} result(s) "
-                        f"that match no lemma and no axiom: "
-                        f"{', '.join(unknown_labels)}.",
-                        verbose,
-                    )
-                if suspended_labels:
-                    ctx.ui.log(
-                        f"  Prover cited {len(suspended_labels)} "
-                        f"suspended lemma(s): {', '.join(suspended_labels)} "
-                        f"— not to be built on.",
-                        verbose,
-                    )
-                missing_axioms = [
-                    label for label, kind in unmatched
-                    if kind == "axiom"
-                ]
-                if missing_axioms:
-                    ctx.ui.log(
-                        f"  none of these is in axioms.toml: "
-                        f"{', '.join(missing_axioms)} — this run cannot add "
-                        f"axioms. If one is needed, ask the conjecture's "
-                        f"maintainer to add it, or have it proved as a lemma.",
-                        verbose,
-                    )
-                if model_error(
-                    f"cites {len(unmatched)} unknown or suspended result(s): "
-                    f"{', '.join(unmatched_labels)}"
-                ):
-                    continue
-                break
-
-        # The computations the proof rests on: each cited script id read
-        # back from the prover's directory (files.Scripts.resolve), so what
-        # the node records as a script's output is the harness's record,
-        # never the model's. A bad citation is a model error, like a bad
-        # lemma citation, before any verifier sees the proof.
-        code: List[Dict[str, Any]] = []
-        code_sources: Dict[str, Path] = {}
-        if restoring and not raw_code_runs \
-                and computations.unknown_references(proof, []):
-            _restore_failed(ctx, in_flight_state, "its computations are not cited", verbose)
-            continue
-        if not raw_code_runs and computations.unknown_references(proof, []):
-            if model_error("refers to computations ([code:...]) but cites "
-                           "no run in code_runs"):
-                continue
-            break
-        if raw_code_runs:
-            if ctx.loop.code_dir is None:
-                code_problems = ["this run has no code tools, so it can cite no scripts"]
-            else:
-                code, code_sources, code_problems, _names = files.Scripts(
-                    ctx.loop.code_dir / "prover"
-                ).resolve(_as_list(raw_code_runs))
-            if not code_problems:
-                code_problems = computations.unknown_references(proof, code)
-            if code_problems and restoring:
-                _restore_failed(ctx, in_flight_state, "; ".join(code_problems), verbose)
-                continue
-            if code_problems:
-                if model_error(f"code_runs: {'; '.join(code_problems)}"):
-                    continue
-                break
-            ctx.ui.log(
-                f"  The proof rests on {len(code)} computation(s): "
-                + ", ".join(f"{computations.short(e)} ({e['lang']})" for e in code),
-                verbose,
-            )
-
-        # The reply is usable: the round's model errors are over, and this
-        # is the last proof of the lemma — what the verifiers are about to
-        # check, what the reviser will judge, and what the checkpoint
-        # records beside the in-flight state.
-        model_errors = 0
-        last_proof = proof
-        last_code_runs = _as_list(raw_code_runs)
-
-        # The proof as the verifiers will check it, and its hash over the
-        # DAG they are shown (_verified_hash): what every verdict records,
-        # and what the commit certifies.
-        proved_node = {
-            "statement": target["statement"],
-            "proof": proof,
-            "cited_lemmas": list(cited_lemmas or []),
-            "cited_axioms": list(cited_axiom_ids or []),
-        }
-        if code:
-            proved_node["code"] = code
-            # Not stored: where the scripts are until the commit copies
-            # them into code/ (computations.store).
-            proved_node["_code_sources"] = code_sources
-        # Not hashed: the model the lemma record names (dag._record).
-        proved_node["_model"] = prover_model
-        verified_hash = _verified_hash(dag, proved_node)
+        # A proof: the lemma record it would be committed as, and the
+        # record's hash over the DAG the verifiers are shown
+        # (_verified_hash) — what every verdict records, and what the
+        # commit certifies. An investigation is never verified or
+        # committed, so it has neither.
+        proof_node: Optional[Dict[str, Any]] = None
+        verified_hash: Optional[str] = None
+        if not reported:
+            proof_node = {
+                "statement": target["statement"],
+                "proof": result,
+                "cited_lemmas": list(cited_lemmas or []),
+                "cited_axioms": list(cited_axiom_ids or []),
+            }
+            if code:
+                proof_node["code"] = code
+                # Not stored: where the scripts are until the commit copies
+                # them into code/ (computations.store).
+                proof_node["_code_sources"] = code_sources
+            # Not hashed: the model the lemma record names (dag._record).
+            proof_node["_model"] = prover_model
+            verified_hash = _verified_hash(dag, proof_node)
 
         # Checkpoint: the prover's output for this round, so a cancelled
         # run resumes at the verifiers (or, for a result reported not
         # proved, at the reviser) instead of re-running the prover.
         if not restoring:
             in_flight_state["stage"] = "revise" if reported else "verify"
-            in_flight_state["proof"] = dict(proof=proof, status=status, cited_lemmas=cited_lemmas,
-                                            cited_axioms=cited_axiom_ids, code_runs=last_code_runs)
+            in_flight_state["result"] = dict(result=result, status=status, cited_lemmas=cited_lemmas,
+                                             cited_axioms=cited_axiom_ids, code_runs=last_code_runs)
             in_flight_state["prover_model"] = prover_model
             in_flight_state["verdicts"] = []
             on_round(in_flight_state)
@@ -893,14 +964,14 @@ def _proof_loop(
         what = "Investigation (reported not proved)" if reported else "Proof"
         if all_cited:
             ctx.ui.log(
-                f"{what} generated for {lemma_id} ({len(proof)} chars, "
+                f"{what} generated for {lemma_id} ({len(result)} chars, "
                 f"cites: "
                 f"{', '.join(str(d) for d in all_cited)}).",
                 verbose,
             )
         else:
             ctx.ui.log(
-                f"{what} generated for {lemma_id} ({len(proof)} chars, "
+                f"{what} generated for {lemma_id} ({len(result)} chars, "
                 f"no citations).",
                 verbose,
             )
@@ -917,7 +988,7 @@ def _proof_loop(
             f"axioms the proof declares it used):\n"
             f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
             f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
-            f"Proposed proof:\n{proof}"
+            f"Proposed proof:\n{result}"
             + computations_block(ctx, {"code": code}, code_sources)
         )
         steps = verifier_steps({"code": code})
@@ -1073,22 +1144,23 @@ def _proof_loop(
             )
             # The model the check ran on, for its certificate: the
             # fallback's, if the check was restarted there.
-            proved_node["_verifier_model"] = _recorded_model(ctx, VERIFIER_ROLE)
+            proof_node["_verifier_model"] = _recorded_model(ctx, VERIFIER_ROLE)
             if audit_citations and (in_flight_state['stage'] == 'citations' or
                                     (cited_lemmas and ctx.settings.citation_recheck_base != -1)):
                 # Canonical edges also for pre-feature prover checkpoints.
-                in_flight_state['proof'].update(cited_lemmas=cited_lemmas, cited_axioms=cited_axiom_ids)
+                in_flight_state['result'].update(cited_lemmas=cited_lemmas, cited_axioms=cited_axiom_ids)
                 ready = citation_checks.run_checks(
-                    ctx, in_flight_state, on_round, proved_node, verified_hash,
+                    ctx, in_flight_state, on_round, proof_node, verified_hash,
                     conjecture, verifier_sys, verbose, should_stop,
                 )
                 if not ready:
                     return dict(proved=False, exhausted=False, stopped=True, lemma_id=lemma_id,
                                 committed_id=None, target=target,
-                                proof=proof, attempt_notes=attempt_notes)
-                committed_id = on_proof(lemma_id, proved_node, verified_hash, in_flight_state['checks'])
+                                result=result, attempt_notes=attempt_notes,
+                                rounds=rounds)
+                committed_id = on_proof(lemma_id, proof_node, verified_hash, in_flight_state['checks'])
             else:
-                committed_id = on_proof(lemma_id, proved_node, verified_hash)
+                committed_id = on_proof(lemma_id, proof_node, verified_hash)
             ctx.status(event=f"committed {committed_id}")
             proved = True
             break
@@ -1119,7 +1191,7 @@ def _proof_loop(
             )
             failure_block = (
                 f"The prover's investigation of this lemma (reported not "
-                f"proved by the prover; not verified):\n{proof}"
+                f"proved by the prover; not verified):\n{result}"
             )
         else:
             ctx.ui.log(
@@ -1129,7 +1201,7 @@ def _proof_loop(
             )
             failure_block = (
                 f"The last proof of this lemma (the one just rejected; judge "
-                f"the lemma's difficulty from it):\n{proof}\n\n"
+                f"the lemma's difficulty from it):\n{result}\n\n"
                 f"Verifier's reasoning (why the proof failed):\n{reject_just}"
             )
 
@@ -1149,7 +1221,7 @@ def _proof_loop(
                 "the conjecture": conjecture,
                 "the axioms block": reviser_axiom_block,
                 "the lemma": json.dumps(target, indent=2),
-                "the investigation" if reported else "the proof": proof,
+                "the investigation" if reported else "the proof": result,
                 "the verifier's reasoning": reject_just or "",
             },
         )
@@ -1188,11 +1260,11 @@ def _proof_loop(
         if action not in ("keep", "revise_statement", "new_lemma"):
             action = "keep"
         attempt_notes.append(failed_note)
-        settle(
+        apply_revision(
             action,
             str(revision_res.get("feedback") or "").strip(),
             str(revision_res.get("new_statement") or "").strip(),
-            proof, "investigation" if reported else "proof", reject_just or "",
+            result, "investigation" if reported else "proof", reject_just or "",
         )
 
     return {
@@ -1204,7 +1276,8 @@ def _proof_loop(
         "lemma_id": lemma_id,
         "committed_id": committed_id,
         "target": target,
-        "proof": proof,
+        "result": result,
         "attempt_notes": attempt_notes,
+        "rounds": rounds,
         "stopped": False,
     }

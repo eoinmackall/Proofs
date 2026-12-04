@@ -87,8 +87,10 @@ run.max_proof_attempts prover rounds per lemma per iteration
 (--max-proof-attempts), then gives the lemma up and asks the planner again;
 the statement it gave up on goes on the reject list the planner reads. A
 reply the code cannot use (unreadable, empty, citing what it may not) is a
-model error: retried with the same prompt, not counted as a round, until
-run.max_model_errors in a row give the lemma up for the pass.
+model error (loops/model_errors.py): the prover is shown its reply and what
+was wrong with it, and corrects it within the round, at no cost to the
+lemma's budget; after run.max_model_errors unusable replies in a row the
+lemma is given up for the pass.
 
 When a call runs into the context wall
 --------------------------------------
@@ -113,7 +115,7 @@ _incomplete_report() and sends the summary plus the partial answer to the
 reviser (the overflow case of reviser.md), which decides as for any
 failure: keeping or revising the statement sends the prover back with the
 partial work. An overflow that captured no work at all is a model error,
-retried.
+for the prover to correct.
 
 Room for the reply
 ------------------

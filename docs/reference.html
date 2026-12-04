@@ -182,6 +182,8 @@
             <tbody>
               <tr><td><code>run.max_iterations</code></td><td><code>-1</code></td><td><code>--max-iterations</code></td><td>Iterations before stopping (per worker); <code>-1</code> runs until settled or interrupted.</td></tr>
               <tr><td><code>run.max_proof_attempts</code></td><td><code>3</code></td><td><code>--max-proof-attempts</code></td><td>Prover rounds per lemma before giving up.</td></tr>
+              <tr><td><code>run.max_model_errors</code></td><td><code>3</code></td><td><code>--max-model-errors</code></td><td>Unusable prover replies in a row one round may have; each is sent back to the prover to correct, and none counts as a round.</td></tr>
+              <tr><td><code>run.max_new_lemmas</code></td><td><code>3</code></td><td><code>--max-new-lemmas</code></td><td>Times the reviser may replace a lemma with a new one, each restarting its prover rounds; <code>0</code> never.</td></tr>
               <tr><td><code>run.max_rejected_lemmas</code></td><td><code>4</code></td><td><code>--max-rejected-lemmas</code></td><td>Recent rejected statements shown to planning agents (<code>0</code> hides; bounded, no <code>-1</code>).</td></tr>
               <tr><td><code>run.max_loop_restarts</code></td><td><code>3</code></td><td><code>--max-loop-restarts</code></td><td>Consecutive restarts of a crashed worker before retiring it.</td></tr>
               <tr><td><code>run.replan_every</code></td><td><code>5</code></td><td><code>--replan-every</code></td><td>Lemmas committed under a plan before replanning. With <code>-1</code>, replan only on request.</td></tr>

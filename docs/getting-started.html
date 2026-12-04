@@ -244,9 +244,9 @@ proofs run parity --backend anthropic --model claude-opus-4-6 \
           A model’s context window has to fit both the question (including earlier lemmas) and its answer. <code>--ctx-budget TOKENS</code>, or <code>ctx_budget</code> on a named model, sets their combined budget for one call. It does not enlarge the model’s window. Where the server reports a lower limit, Proofs uses that instead.
         </p>
         <ul>
-          <li><strong>Reading an answer:</strong> Agents are asked for JSON. Proofs first parses the reply locally. For a role such as the planner, it can make an <code>extract</code> call if the reply does not parse. The prover is an exception: Proofs keeps its text rather than asking another model to rephrase a proof.</li>
+          <li><strong>Reading an answer:</strong> Agents are asked for JSON. Proofs first parses the reply locally. For a role such as the planner, it can make an <code>extract</code> call if the reply does not parse. The prover is an exception: Proofs keeps its text rather than asking another model to rephrase a proof. A prover reply that cannot be used is sent back to the prover with what was wrong, to correct.</li>
           <li><strong>Continuing a partial answer</strong>: if a reply reaches the token limit, Proofs summarizes the model’s reasoning but keeps the answer so far word for word. The model can then continue where it stopped. <code>llm.max_compaction_passes</code> limits how often this can happen (default <code>2</code>).</li>
-          <li><strong>If the proof still does not fit</strong>: the reviser uses the summary and partial proof to suggest a smaller lemma or correct the statement.</li>
+          <li><strong>If the answer still does not fit</strong>: the reviser reads the summary and the partial answer and decides as for any failure. Keeping or revising the statement sends the prover back with its partial work; otherwise the reviser chooses a new lemma.</li>
           <li><strong>If the server refuses the request:</strong> A context-length error with a reported ceiling is not a truncated answer. Set the budget to that ceiling and resume. If the prompt <em>alone</em> is too large, reduce the <a href="miscellaneous.html#lemma-window">lemma window</a> or use a model with more room; retrying the same request won’t help.</li>
         </ul>
 

@@ -160,9 +160,8 @@ class _Repairer:
             "prev_statement": str(node.get("statement") or ""),
             "review": justification or "",
             "feedback": "",
-            "model_errors": 0,
             "attempt_notes": [],
-            "last_proof": "",
+            "last_result": None,
         }
 
         def on_proof(
@@ -196,12 +195,13 @@ class _Repairer:
         )
         if not result["proved"]:
             ctx.ui.log(
-                f"{lid} could not be re-proved"
-                + ("" if ctx.settings.max_proof_attempts < 0
-                   else f" after {ctx.settings.max_proof_attempts} prover round(s)")
-                + "; the stored "
-                "proof stays, with its refutation counting against "
-                "it.",
+                f"{lid} could not be re-proved in {result['rounds']} prover "
+                f"round(s)"
+                + ("" if result["exhausted"]
+                   else ", given up before its rounds ran out (see the notes "
+                        "below)")
+                + "; the stored proof stays, with its refutation counting "
+                "against it.",
                 verbose,
             )
             for note in result["attempt_notes"]:

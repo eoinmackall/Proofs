@@ -141,7 +141,7 @@
         <ul>
           <li><code>proofs verify parity LEMMA_ID</code> checks just that argument. Add <code>--full</code> to check everything it relies on, dependencies first, stopping at the first rejection. <code>--parallel 3</code> runs up to three verifier checks on each lemma at once.</li>
           <li><code>proofs verify parity --uncertified</code> works from the roots up on lemmas missing a valid certificate. It skips those blocked by a still-suspended dependency.</li>
-          <li><code>proofs repair</code> takes the path to a particular refutation JSON file. Alternatively, <code>proofs repair --all parity</code> tries the current refutations in dependency order. A repair that changes a statement also revisits affected proofs above it.</li>
+          <li><code>proofs repair</code> takes the path to a particular refutation JSON file. Alternatively, <code>proofs repair --all parity</code> tries the current refutations in dependency order. The reviser may keep the statement, revise it, or replace it with a new lemma under the same ID; a repair that changes the statement also revisits affected proofs above it.</li>
           <li>Reviewing a computation normally means reading the saved script and result. To reproduce a cited Python script on a conjecture with Python declared, use <code>proofs verify parity LEMMA_ID --tools python --run-code</code>. You see the script and must confirm before execution; see <a href="miscellaneous.html#computation-contract">the computation contract</a>.</li>
         </ul>
         <p>

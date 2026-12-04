@@ -101,7 +101,7 @@
             <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> turns the plan into candidate lemmas in a shared buffer.
           </li> 
           <li>
-            <strong>Prover (<code>prover.md</code>):</strong> investigates the candidate lemma, which may be true or false. It sets <code>status</code> to <code>Proved</code> and gives a proof as its <code>result</code>, or sets it to <code>Other</code> and gives the result of its investigation. Either way it lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) that the result relies on. A result marked <code>Other</code> skips the verifiers and goes straight to the reviser.
+            <strong>Prover (<code>prover.md</code>):</strong> investigates the candidate lemma, which may be true or false. It sets <code>status</code> to <code>Proved</code> and gives a proof as its <code>result</code>, or sets it to <code>Other</code> and gives the result of its investigation. Either way it lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) that the result relies on. A result marked <code>Other</code> skips the verifiers and goes straight to the reviser. A reply Proofs cannot use (not the JSON asked for, an empty result, citations of lemmas or axioms that do not exist or may not be built on, scripts that did not run cleanly) goes back to the prover with what was wrong, to correct; it does not count as a round.
           </li>
           <li>
             <strong>Verifiers:</strong> an LLM reviews the proof with three (or more) different prompts:
@@ -113,11 +113,11 @@
             </ul>
           </li>
           <li>
-            <strong>Reviser (<code>reviser.md</code>):</strong> reviews a rejected proof, a partial proof that reached the context limit, or an investigation reported not proved by the prover, and chooses one of three actions:
+            <strong>Reviser (<code>reviser.md</code>):</strong> reviews a rejected proof, the partial work of a prover that ran out of context, or an investigation reported not proved by the prover, and chooses one of three actions:
             <ul>
-              <li><code>keep</code> — keep the statement and tell the prover how to close each gap the verifier or the prover identified. The prover's next attempt sees the verifier's rejection (if a verifier ran) as its <em>review</em> and the reviser's diagnosis as its <em>feedback</em>.</li>
-              <li><code>revise_statement</code> — if concrete evidence shows the statement is false or badly posed, correct it.</li>
-              <li><code>new_lemma</code> — replace with a smaller (sub)lemma, if needed.</li>
+              <li><code>keep</code> — keep the statement and tell the prover how to close each gap the verifier or the prover identified. The prover's next attempt is shown its previous attempt, the verifier's rejection (if a verifier ran), and the reviser's <em>feedback</em>.</li>
+              <li><code>revise_statement</code> — if concrete evidence shows the statement is false or badly posed, correct it. The prover is shown the same as for <code>keep</code>, with the attempt marked as one at the earlier statement.</li>
+              <li><code>new_lemma</code> — replace the target with a different lemma the reviser chooses, under the same ID, with a fresh round budget; the prover is shown only the new statement and the feedback. This can happen at most <code>run.max_new_lemmas</code> times per lemma.</li>
             </ul>
           </li>
         </ol>
@@ -172,19 +172,19 @@
           A useful lemma need not settle the original question. Even if the planner says “we’re done,” Proofs looks for an accepted proof of the actual target. It computes the answer from the current graph:
         </p>
         <ul>
-          <li>A candidate can request <code>"settles": "conjecture"</code>. Proofs pins its statement to the text in <code>conjecture.md</code>, so the reviser cannot weaken it to get a proof through. For <code>conjecture_negation</code>, the pinned text asks for an explicit counterexample and proof that it is one. You can request either target as a statement in manual mode.</li>
+          <li>A candidate can request <code>"settles": "conjecture"</code>. Proofs pins its statement to the text in <code>conjecture.md</code>. The reviser may revise or replace it like any other statement, but what it then proves is an ordinary lemma: only a proof of the pinned text settles the conjecture. For <code>conjecture_negation</code>, the pinned text asks for an explicit counterexample and proof that it is one. You can request either target as a statement in manual mode.</li>
           <li>The candidate gets the same review as any other. The run stops as settled if someone’s usable lemma states the pinned text (apart from whitespace normalization) and its dependencies are usable all the way down.</li>
           <li>If the target changes or its only proof relies on a now-refuted lemma, the question is open again. If the graph supports <em>both</em> outcomes, Proofs warns rather than choosing one.</li>
         </ul>
 
         <h3 id="checkpointing">Checkpointing &amp; Resuming</h3>
         <p>
-          You can stop a long run without losing the lemmas it has already added. Those belong to the conjecture. Work <em>in progress</em> belongs to the run: its local <code>checkpoints/&lt;user_id&gt;/&lt;run_id&gt;/</code> holds the plan, the stage reached on each unfinished lemma, and any completed verifier verdicts. The run ID is the 16-digit hex string in the startup banner.
+          You can stop a long run without losing the lemmas it has already added. Those belong to the conjecture. Work <em>in progress</em> belongs to the run: its local <code>checkpoints/&lt;user_id&gt;/&lt;run_id&gt;/</code> holds the plan, the stage reached on each unfinished lemma, any completed verifier verdicts, and the prover's latest output for each unfinished lemma (<code>last_result</code>), for you to read. The run ID is the 16-digit hex string in the startup banner.
         </p>
         <ul>
           <li><strong>Pause and continue:</strong> Press Ctrl-C once and let Proofs finish any commit in progress. Repeat your run command to continue from the checkpoint. The iteration count continues too: if you stopped at <code>--max-iterations 1</code>, raise the limit to do more work.</li>
           <li><strong>Choose a run:</strong> By default Proofs resumes your latest checkpoint for this conjecture. If another process holds its lock, a new run starts alongside it. Use <code>--resume RUN_ID</code> to select a particular checkpoint, or <code>--fresh</code> for a new plan and budget. Neither clears the shared graph.</li>
-          <li><strong>Switch models:</strong> A saved proof keeps the name of the model that wrote it. A completed verifier step can be reused only if the proof hash and verifying model still match; otherwise that step runs again.</li>
+          <li><strong>Switch models:</strong> A saved result keeps the name of the model that wrote it. A completed verifier step can be reused only if the proof hash and verifying model still match; otherwise that step runs again.</li>
         </ul>
 
         <h2 id="byom">Bring Your Own Model</h2>

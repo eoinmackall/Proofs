@@ -16,7 +16,7 @@ one, and run_code with base and edits rewrites one in place — or, with
 new_file, writes the edited copy under a new name. A file is only worth
 keeping while its text is in a context that can edit it, so a reviser's
 and a verifier's files go when the call that wrote them ends, and at each
-prover attempt the prover's directory keeps only the files the last proof
+prover attempt the prover's directory keeps only the files the last result
 cited (the carry-over, which shows them to the prover again). The loop
 directory goes when the lemma settles; its name is saved with the loop's
 in-flight state, so a resumed run finds it again.
@@ -242,12 +242,12 @@ class Scripts:
 
 def carried_block(entries: List[Mapping[str, Any]], names: List[str],
                   sources: Mapping[str, Path]) -> str:
-    """The carry-over: the scripts the last proof cited, as the next prover
+    """The carry-over: the scripts the last result cited, as the next prover
     attempt reads them. "" for none."""
     if not entries:
         return ""
     by_hash = {e["hash"]: e for e in entries}
-    lines = ["Computations your last proof cited:"]
+    lines = ["Computations your last result cited:"]
     seen = set()
     for name in names:
         h = next((h for h, p in sources.items() if p.stem == name), None)

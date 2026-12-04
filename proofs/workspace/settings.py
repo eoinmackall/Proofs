@@ -24,7 +24,8 @@ overrides, and need not exist. The keys:
     run.max_model_errors      unusable prover replies in a row (unreadable,
                               empty, bad citations) one round may have
                               before the lemma is given up for the pass;
-                              they are retried, not counted as rounds
+                              each is sent back to the prover to correct,
+                              not counted as a round
     run.max_new_lemmas        times the reviser may replace a loop's lemma
                               with a new one (each replacement restarts the
                               prover rounds); 0 never

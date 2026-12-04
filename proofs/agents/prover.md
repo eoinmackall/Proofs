@@ -42,6 +42,11 @@ Rules (they apply to "result" whatever its status):
   suggested route, lemmas likely to be useful, and mistakes to avoid. Weigh
   it, but it is advice, not part of the statement; you still investigate
   exactly the statement.
+- If "Your previous reply to this task could not be used" is provided, your
+  last reply to this same task broke a rule the system checks (its format,
+  its citations, or its scripts); it is shown verbatim with every problem
+  found. Answer again in full, correcting every problem and keeping what was
+  right.
 - "cited_lemmas" must list every provided lemma your result actually relies
   on, and nothing else, each by its id copied from its entry;
   "cited_axioms" must list every axiom your result actually relies
