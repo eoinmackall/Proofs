@@ -24,6 +24,13 @@ _SETTINGS_HELP = {
     "run.max_proof_attempts":
         "How many prover rounds the proof loop may spend on one lemma per "
         "iteration",
+    "run.max_model_errors":
+        "How many unusable prover replies in a row (unreadable, empty, bad "
+        "citations) one round may have before the lemma is given up for the "
+        "pass; they are retried and do not count as rounds",
+    "run.max_new_lemmas":
+        "How many times the reviser may replace a loop's lemma with a new "
+        "one, each replacement restarting the prover rounds; 0 never",
     "run.max_rejected_lemmas":
         "How many of the most recently rejected lemmas (lemmas that went "
         "through every prover round unproved) the planner is shown",

@@ -294,9 +294,9 @@ class LemmaBuffer:
         return released
 
     def consume(self, lemma_id: str) -> None:
-        """Free the slot a settled lemma occupied. Proved, disproved by
-        decomposition, or abandoned, the lemma has left the list either
-        way; the id's territory is the generator's to offer again.
+        """Free the slot a settled lemma occupied. Proved, replaced by a
+        new or revised statement, or abandoned, the lemma has left the list
+        either way; the id's territory is the generator's to offer again.
         No-op when the id is not in the buffer (a written lemma)."""
         with self.cond:
             for i, e in enumerate(self.slots):
@@ -451,8 +451,8 @@ class ParallelState:
 
     def has_work(self) -> bool:
         """Whether a live worker has work, or can get some without a new
-        batch: a lemma it holds (claimed, or in flight — a decomposition's
-        smaller lemma is in no slot), or one in the buffer it may claim. A
+        batch: a lemma it holds (claimed, or in flight), or one in the
+        buffer it may claim. A
         given-up worker's round stays in flight for the next run, and a
         marked lemma waits for a coding loop: neither counts once no live
         worker can take it."""
@@ -797,11 +797,12 @@ class ParallelState:
 
     def in_flight_statements(self) -> Set[str]:
         """The normalized statements the loops are proving right now — each
-        in-flight target as the reviser last left it, a decomposition's
-        smaller lemma included, which the buffer never held. The generator
-        drops a candidate that restates one (LemmaBuffer.fill): a resumed
-        run's buffer starts without the lemmas its loops resume, and a
-        decomposed target is in no slot at all."""
+        in-flight target as the reviser last left it, whose statement the
+        buffer may not hold: its slot keeps the statement the loop claimed.
+        The generator drops a candidate that restates one
+        (LemmaBuffer.fill): a resumed run's buffer starts without the
+        lemmas its loops resume, and a new or revised statement is in no
+        slot at all."""
         with self.state_lock:
             return {
                 merkle.normalize(d["in_flight"]["target"]["statement"])
@@ -915,7 +916,7 @@ class ParallelState:
         # A claim survives only where its loop holds the lemma in flight;
         # any other claim (taken, but no round published) is released.
         held = {
-            lid: (slot["in_flight"] or {}).get("claimed_id")
+            lid: (slot["in_flight"] or {}).get("lemma_id")
             for lid, slot in self.loops.items()
         }
         return self.buffer.restore([
@@ -1154,6 +1155,7 @@ def _generate_round(
     verbose: bool,
     generator_sys: str,
     conjecture: str,
+    plan_axiom_block: str,
     needed: int,
     focus: Optional[int],
 ) -> None:
@@ -1191,7 +1193,8 @@ def _generate_round(
             f"Current plan (follow its priorities; these are the lemmas the "
             f"loops are working toward):\n{json.dumps(plan, indent=2)}\n\n"
             f"Proved lemmas so far (already in the DAG; never restate "
-            f"them):\n{json.dumps(planner_dag_view(ctx, dag, susp.suspended), indent=2)}\n\n"
+            f"them):\n{json.dumps(planner_dag_view(ctx, dag, susp.suspended), indent=2)}"
+            f"{plan_axiom_block}\n\n"
             f"Possible lemmas currently in the buffer (claimed_by marks the "
             f"loop that has picked one up; never duplicate any of "
             f"these):\n{json.dumps(buffer_snapshot, indent=2)}\n\n"
@@ -1207,6 +1210,7 @@ def _generate_round(
         "lemma_generator", generator_sys, build_gen, verbose,
         parts={
             "the conjecture": conjecture,
+            "the axioms block": plan_axiom_block,
             "the plan": json.dumps(plan, indent=2),
             "the buffer": json.dumps(buffer_snapshot, indent=2),
             "the rejected lemmas": rejected,
@@ -1471,7 +1475,7 @@ def _run_generate(ctx, state: ParallelState, verbose: bool, steering: Dict[str, 
     however the round ends, if the round did not fill it."""
     try:
         _generate_round(ctx, state, verbose, steering["generator_sys"],
-                        conjecture, needed, focus)
+                        conjecture, steering["plan_axiom_block"], needed, focus)
     finally:
         state.end_generating(ctx.loop.agent)
 
@@ -1498,7 +1502,8 @@ def _parallel_worker(
     the shared proof engine on it — until the worker spends its iteration
     budget, the run resolves, or it is stopped. steering holds the plan and
     generate tasks' prompts: planner_sys, generator_sys, comments_block and
-    plan_axiom_block.
+    plan_axiom_block (the axioms both the planner and the generator are
+    shown).
 
     Loop 0 is the operator's while --mode manual: each lemma it proves is
     picked at the menu (the buffer is the shortlist), and the hotkey still
@@ -1527,7 +1532,7 @@ def _parallel_worker(
             if uncertified is not None:
                 state.set_in_flight(loop_id, None)
                 state.buffer.consume(
-                    pending.get("claimed_id") or pending["lemma_id"]
+                    pending["lemma_id"]
                 )
                 ctx.ui.log(_uncertified_message(ctx, uncertified))
                 continue
@@ -1538,7 +1543,7 @@ def _parallel_worker(
                 # about the next lemma (the spent iteration is spent).
                 state.set_in_flight(loop_id, None)
                 state.buffer.consume(
-                    pending.get("claimed_id") or pending["lemma_id"]
+                    pending["lemma_id"]
                 )
                 ctx.ui.log(
                     f"{loop_id}'s in-flight {pending['lemma_id']} is "
@@ -1662,14 +1667,13 @@ def _parallel_worker(
         # The lemma is settled one way or another: clear the resumable
         # position (the engine's last on_round may still hold it), free the
         # buffer slot the claim occupied, and record the failure where the
-        # planner and the other loops can see it. The slot is keyed on the
-        # claim id, not on the final target: a decomposition settles on a
-        # lemma the buffer never held, so freeing by the final id would
-        # leak the claim's slot and the generator would never be told the
-        # claimed id is free. The rejection, by contrast, records the final
-        # target — that is the statement that was actually tried.
+        # planner and the other loops can see it. The loop keeps its id
+        # from claim to settle, so the slot is freed by it; the rejection
+        # records the final statement, which a new or revised statement
+        # may have replaced — that is the statement that was actually
+        # tried.
         state.set_in_flight(loop_id, None)
-        state.buffer.consume(result["claimed_id"])
+        state.buffer.consume(result["lemma_id"])
         state.note_progress(loop_id)
         if result["exhausted"]:
             state.record_rejection(
@@ -1881,7 +1885,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                     # slot would stay claimed for the rest of the run.
                     pending = state.take_in_flight(lid)
                     keep = (
-                        (pending.get("claimed_id") or pending["lemma_id"])
+                        pending["lemma_id"]
                         if pending is not None else None
                     )
                     released = state.buffer.release_claims(lid, keep=keep)

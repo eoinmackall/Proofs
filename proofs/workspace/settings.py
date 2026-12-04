@@ -21,6 +21,13 @@ overrides, and need not exist. The keys:
                               interrupted. Per loop.
     run.max_proof_attempts    prover rounds one iteration may spend on a
                               lemma before it is given up and re-planned
+    run.max_model_errors      unusable prover replies in a row (unreadable,
+                              empty, bad citations) one round may have
+                              before the lemma is given up for the pass;
+                              they are retried, not counted as rounds
+    run.max_new_lemmas        times the reviser may replace a loop's lemma
+                              with a new one (each replacement restarts the
+                              prover rounds); 0 never
     run.max_rejected_lemmas   how many of the most recently rejected lemmas
                               the planner is shown
     run.max_loop_restarts     restarts in a row of a crashed
@@ -72,6 +79,8 @@ LOCAL_FILENAME = limits.LOCAL_FILENAME
 DEFAULTS: Dict[str, int] = {
     "run.max_iterations": -1,
     "run.max_proof_attempts": 3,
+    "run.max_model_errors": 3,
+    "run.max_new_lemmas": 3,
     "run.max_rejected_lemmas": 4,
     "run.max_loop_restarts": 3,
     "run.replan_every": 5,
@@ -126,6 +135,8 @@ ROUTING_TEMPLATE: Dict[str, Any] = {
 FIELDS: Dict[str, str] = {
     "run.max_iterations": "max_iterations",
     "run.max_proof_attempts": "max_proof_attempts",
+    "run.max_model_errors": "max_model_errors",
+    "run.max_new_lemmas": "max_new_lemmas",
     "run.max_rejected_lemmas": "max_rejected_lemmas",
     "run.max_loop_restarts": "max_loop_restarts",
     "run.replan_every": "replan_every",
@@ -159,6 +170,8 @@ class Settings:
 
     max_iterations: int = DEFAULTS["run.max_iterations"]
     max_proof_attempts: int = DEFAULTS["run.max_proof_attempts"]
+    max_model_errors: int = DEFAULTS["run.max_model_errors"]
+    max_new_lemmas: int = DEFAULTS["run.max_new_lemmas"]
     max_rejected_lemmas: int = DEFAULTS["run.max_rejected_lemmas"]
     max_loop_restarts: int = DEFAULTS["run.max_loop_restarts"]
     replan_every: int = DEFAULTS["run.replan_every"]
@@ -197,6 +210,8 @@ class Settings:
 FLAGS: Dict[str, str] = {
     "run.max_iterations": "--max-iterations",
     "run.max_proof_attempts": "--max-proof-attempts",
+    "run.max_model_errors": "--max-model-errors",
+    "run.max_new_lemmas": "--max-new-lemmas",
     "run.max_rejected_lemmas": "--max-rejected-lemmas",
     "run.max_loop_restarts": "--max-loop-restarts",
     "run.replan_every": "--replan-every",
@@ -244,7 +259,7 @@ def flag_values(args: Any) -> Dict[str, Any]:
 
 
 # The smallest value each key takes, -1 (no limit) aside.
-_MINIMUM: Dict[str, int] = {"run.max_rejected_lemmas": 0}
+_MINIMUM: Dict[str, int] = {"run.max_rejected_lemmas": 0, "run.max_new_lemmas": 0}
 # The keys that do not take -1: the reject list is written into the
 # planner's prompt and the checkpoint, so it stays bounded.
 BOUNDED = frozenset({"run.max_rejected_lemmas"})

@@ -17,7 +17,7 @@ A proof may rest a step on a computation, if the step is an exact, finite check 
 
 ## reviser
 
-A computation is evidence for your diagnosis: a counterexample shows a statement is false and should be revised; a pattern in small cases can suggest the right statement.
+A computation is evidence for your feedback: a counterexample shows a statement is false and should be revised; a pattern in small cases can suggest the right statement. Your scripts are deleted when you answer, and the prover cannot see or cite them: put what a computation found (the counterexample, the cases checked, the pattern) in your feedback in full.
 
 ## verifier
 

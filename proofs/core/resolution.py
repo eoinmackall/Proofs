@@ -14,7 +14,9 @@ text (pin()), the verbatim contents of conjecture.md, or that text
 wrapped in NEGATION_PREFIX. It is otherwise a candidate like any other,
 with an id like any other: it can be picked like the rest, the prover
 writes its proof from the lemmas in the DAG, and the three verifiers
-check it. A pinned statement is never revised (is_pinned).
+check it. The reviser may revise or replace it like any other statement;
+what it then proves is an ordinary lemma, since only a proof of the
+pinned text settles the conjecture.
 
 Whether the conjecture is settled is computed, never stored, the way
 suspension is (suspension.py): find() looks for a lemma, anyone's, that
@@ -48,7 +50,6 @@ __all__ = [
     "SETTLES",
     "NEGATION_PREFIX",
     "Resolution",
-    "is_pinned",
     "pinned_statement",
     "pin",
     "find",
@@ -82,13 +83,6 @@ def pinned_statement(settles: Any, conjecture: str) -> Optional[str]:
     if settles == DISPROVE:
         return NEGATION_PREFIX + text
     return None
-
-
-def is_pinned(statement: Any, conjecture: str) -> bool:
-    """Whether statement is the conjecture or its negation (up to
-    whitespace): a statement the code wrote, never to be revised."""
-    s = merkle.normalize(statement)
-    return any(s == merkle.normalize(pinned_statement(k, conjecture)) for k in SETTLES)
 
 
 def pin(candidate: Dict[str, Any], conjecture: str) -> Dict[str, Any]:

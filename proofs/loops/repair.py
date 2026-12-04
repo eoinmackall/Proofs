@@ -115,11 +115,11 @@ class _Repairer:
     def reprove(self, lid: str, justification: Optional[str]) -> bool:
         """The repair's re-proof of the stored lemma lid:
         the engine's prover -> verifier -> reviser rounds on the
-        lemma's statement as it stands in the file, the rejection's
-        justification as the prover's first review, decomposition
-        off — the repair re-proves the lemma and the lemma keeps its
-        id, so the reviser's choices are keep and revise only. An
-        accepted proof is committed as a reproof under the same id,
+        lemma's statement as it stands in the file, the prover first shown
+        the stored proof and the rejection's justification. The reviser has
+        all of its choices: a revised statement or a new lemma replaces
+        the statement under the same id. An accepted proof is committed
+        as a reproof under that id, whatever statement it proves,
         certified the way an acceptance certifies, and the lemma's
         refutations dismissed. Returns
         whether the proof was accepted; a failure leaves the stored
@@ -147,18 +147,20 @@ class _Repairer:
         # lemmas that are not — the lemma cannot cite itself.
         initial = {
             "lemma_id": lid,
-            "claimed_id": lid,
             "target": {
                 "id": lid,
                 "statement": str(node.get("statement") or ""),
             },
             "attempt": 1,
-            # The rejection's justification is the prover's first
-            # review, the engine's most-recent-failure-only as it
-            # was when the lemma's proof was last rejected.
+            # The stored proof and the rejection's justification are
+            # what the prover is shown first, as after any rejected
+            # proof the reviser has not yet answered.
+            "prev_attempt": str(node.get("proof") or ""),
+            "prev_kind": "proof",
+            "prev_statement": str(node.get("statement") or ""),
             "review": justification or "",
-            "feedback": [],
-            "guidance": "",
+            "feedback": "",
+            "model_errors": 0,
             "attempt_notes": [],
             "last_proof": "",
         }
@@ -167,6 +169,9 @@ class _Repairer:
             _proof_lid: str, proof_node: Dict[str, Any],
             verified_hash: Optional[str],
         ) -> str:
+            # Always under the repaired lemma's id, whatever statement the
+            # loop ended on: the climb re-verifies its dependents against
+            # it.
             with _commit_section(ctx):
                 commit_reproof(ctx, lid, proof_node, verified_hash, verbose)
             return lid
@@ -188,7 +193,6 @@ class _Repairer:
             on_proof=on_proof,
             get_dag=lambda: ctx.dag,
             toggle_hotkey=lambda: None,
-            allow_decomposition=False,
         )
         if not result["proved"]:
             ctx.ui.log(
@@ -282,7 +286,7 @@ class _Repairer:
         # The re-verification rejected the stored proof and wrote a new
         # refutation for the rejection. The repair's next step:
         # re-prove the lemma through the prover, verifier and reviser,
-        # the rejection's justification as the prover's first review,
+        # the prover first shown the stored proof and the rejection,
         # and on acceptance commit the new proof as a reproof under the
         # same id.
         ctx.ui.log(
@@ -305,7 +309,8 @@ class _Repairer:
         # A new proof under the same statement changes only the lemma's
         # own hash: a dependent's hash covers the statements it cites,
         # not their proofs, so its certificate still matches and nothing
-        # above needs verifying. A statement the reviser revised does
+        # above needs verifying. A statement the reviser revised or
+        # replaced does
         # change the hash of every lemma citing it, and those lose their
         # certificates. Climb the dependency chain in dependency order,
         # re-verifying each dependent whose certificate no longer matches
@@ -475,19 +480,18 @@ def repair_entry(
 
     If it is rejected, a new refutation file is written for the new
     rejection, and the lemma is re-proven through the prover, verifier
-    and reviser, the rejection's justification as the prover's first
-    feedback. The repair re-proves the lemma, and the lemma keeps its
-    id, so the engine runs with decomposition off: the reviser's options
-    are keep and revise only. An accepted proof is committed as a reproof
-    of the lemma — a new version under the same id, superseding the one
+    and reviser, the prover first shown the stored proof and the
+    rejection's justification. The lemma keeps its id throughout: the reviser may keep the
+    statement, revise it or replace it with a new lemma, and an accepted
+    proof is committed as a reproof of the lemma — a new version under the same id, superseding the one
     rejected, in this run's own stream (core/dag.py) — certified, and the
     lemma's refutations dismissed.
 
     A new proof under the same statement changes only the lemma's own
     hash — a dependent's hash covers the statements it cites, not their
     proofs (see merkle.py) — so its dependents keep their certificates.
-    When the reviser revised the statement, the lemmas citing it lose
-    theirs the moment the reproof is committed. The repair therefore
+    When the reviser revised or replaced the statement, the lemmas citing
+    it lose theirs the moment the reproof is committed. The repair therefore
     climbs the dependency chain in dependency order, re-verifying each
     dependent whose certificate no longer matches and re-proving a
     rejected one the same way, its own rejection as the justification. A

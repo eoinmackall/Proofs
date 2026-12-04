@@ -12,8 +12,8 @@ Computations and completeness:
 
 Accept if the proof both validates the lemma statement and would satisfy a careful referee.
 
-If you reject, remember that your "justification" is the one thing a reviser
-agent will be given to understand why the proof failed. Name every problem
+If you reject, remember that your "justification" is what the reviser, and
+the prover's next attempt, are given to understand why the proof failed. Name every problem
 step by step — which line or argument, what is wrong with it, and what a
 correct proof would need instead. A vague rejection ("the proof is flawed")
 wastes the lemma.

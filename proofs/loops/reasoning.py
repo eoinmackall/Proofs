@@ -666,8 +666,8 @@ def _resume_compacted(
     when the work is still unfinished after `max_passes` passes (or a pass can
     no longer go on). `state` is {"summary", "thinking", "answer"}, the
     partial work for the caller to hand on — the proof loop compacts it a
-    final time and sends it to the reviser to pick a smaller lemma or
-    revise the statement.
+    final time and sends it to the reviser, which decides as for any
+    failure.
     """
     if max_passes is None:
         max_passes = ctx.settings.max_compaction_passes
@@ -781,7 +781,8 @@ def _incomplete_report(
     The two bounded compaction passes left the last (cut-off) trace not yet
     summarised; fold it into the running summary the way a continuation pass
     would have, and pair the summary with the verbatim partial answer. The
-    result is what the reviser reads to pick a smaller lemma or revise the
+    result is the prover's partial work: what the reviser reads, and what
+    the next prover round is shown when the reviser keeps or revises the
     statement. Returns the report text, or "" when there is nothing to
     report.
     """
@@ -794,23 +795,17 @@ def _incomplete_report(
         ctx,
         role, thinking, answer[-COMPACT_TAIL_CHARS:], verbose, summary,
     )
-    parts = [
-        "The prover ran out of its context window and did not finish: after "
-        f"{compaction_passes(ctx, 'compaction-and-resume passes')} the proof was "
-        "still incomplete. Read its work below and choose a smaller lemma it "
-        "should try instead — or a corrected statement, if its work shows "
-        "the statement is false or badly posed.",
-    ]
+    parts: List[str] = []
     if summary.strip():
         parts += [
-            "Summary of its reasoning trace (what it established, where it "
+            "Summary of the reasoning trace (what was established, where it "
             "stopped, what it cited):",
             summary,
         ]
     if answer.strip():
         parts += [
-            "The partial answer it wrote, verbatim, ending exactly where it "
-            "was cut off:",
+            "The partial answer, verbatim, ending exactly where it was cut "
+            "off:",
             answer,
         ]
     return "\n\n".join(parts)
@@ -923,7 +918,7 @@ def _reason(
     becomes the next pass's input, and once the passes are spent (or a pass
     leaves nothing to build on, or no headroom is left) the partial work is
     returned for the caller to decide what to do — for the prover, handing it
-    to the reviser to pick a smaller lemma or revise the statement.
+    to the reviser, which decides as for any failure.
 
     tools, when given, is what the agent may call before it answers
     (tools/): natively, through the request's `tools` field, or — on a

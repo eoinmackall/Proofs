@@ -43,14 +43,20 @@ replaces it.) Every candidate carries the permanent id it was given when propose
 (core.dag.new_lemma_id); a resumed run reserves all of them, so it never
 draws one again. An in-flight record is one loop's lemma:
 
-    lemma_id, claimed_id, target      the lemma, the claim it started from,
-                                      and its statement as the reviser last
-                                      left it
+    lemma_id, target                  the lemma, and its statement as the
+                                      reviser last left it
     attempt                           the prover round
-    review, feedback, guidance,       what the next prover round is told
-    attempt_notes                     (review: the verifier's rejection of
-                                      the last attempt; feedback: the
-                                      reviser's diagnosis of it)
+    prev_attempt, prev_kind,          what the next prover round is shown:
+    prev_statement, review, feedback  the previous attempt, its kind
+                                      ("proof", "investigation" or
+                                      "partial") and the statement it was
+                                      an attempt at; the verifier's
+                                      rejection of it; the reviser's
+                                      feedback
+    model_errors                      unusable replies in a row this round
+    new_lemmas                        times the reviser has replaced the
+                                      lemma with a new one
+    attempt_notes                     the log of the lemma's attempts
     last_proof                        the last proof of it (what the reviser
                                       judges its difficulty by)
     last_code_runs                    the script ids that proof cited (the
@@ -283,7 +289,7 @@ def _reserve_ids(ctx, in_flight: List[Any], rejected: List[Dict[str, str]],
     ids = [str(e.get("id") or "") for e in [*rejected, *candidates]]
     for f in in_flight:
         if f is not None:
-            ids += [f["lemma_id"], f["claimed_id"]]
+            ids.append(f["lemma_id"])
     with ctx.run.id_lock:
         ctx.run.issued_ids.update(i for i in ids if i)
 
@@ -422,12 +428,19 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
         **({'checks': checks, 'audit_hash': raw.get('audit_hash')} if checks is not None else {}),
         **({'abandoned_checks': abandoned} if abandoned else {}),
         "lemma_id": lemma_id,
-        "claimed_id": str(raw.get("claimed_id") or lemma_id),
         "target": {"id": lemma_id, "statement": statement},
         "attempt": attempt,
+        "prev_attempt": str(raw.get("prev_attempt") or ""),
+        "prev_kind": str(raw.get("prev_kind") or ""),
+        "prev_statement": str(raw.get("prev_statement") or ""),
         "review": str(raw.get("review") or ""),
-        "feedback": [n for n in (raw.get("feedback") or []) if isinstance(n, str)],
-        "guidance": str(raw.get("guidance") or ""),
+        "feedback": str(raw.get("feedback") or ""),
+        "model_errors": (raw.get("model_errors")
+                         if isinstance(raw.get("model_errors"), int)
+                         and raw.get("model_errors") >= 0 else 0),
+        "new_lemmas": (raw.get("new_lemmas")
+                       if isinstance(raw.get("new_lemmas"), int)
+                       and raw.get("new_lemmas") >= 0 else 0),
         "attempt_notes": [
             n for n in (raw.get("attempt_notes") or []) if isinstance(n, str)
         ],

@@ -412,7 +412,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_parallel_flag(p)
     flags.add_lemma_window_flags(p)
     flags.add_tool_flags(p)
-    flags.add_settings_flags(p, ("run.max_proof_attempts",) + _VERIFY_SETTINGS)
+    flags.add_settings_flags(p, ("run.max_proof_attempts", "run.max_model_errors",
+                                 "run.max_new_lemmas") + _VERIFY_SETTINGS)
     code_setup.add_code_flags(p)
     p.set_defaults(func=_cmd_repair, parser=p)
 

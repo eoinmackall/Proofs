@@ -65,24 +65,27 @@ With the default single worker, that comes to:
    logic and computations, `verifier_2.md` specializes in logic (definitions,
    cited results, the conclusion), and `verifier_3.md` in computations and
    completeness.
-6. **Reviser** (`reviser.md`) handles a reject, judging the lemma's
-   difficulty from the rejected proof itself (the *last proof*), which it
-   sees alongside the lemmas already proved and the axioms. A result
-   reported not proved by the prover (`status: Other`) skips the verifiers
-   and comes straight here, with the prover's investigation in place of a
-   proof and no verdict. The reviser decides
-   whether the fault is in the *proof* (keep the statement; send the prover
-   back with the verdict as its *review*, if a verifier ran, and the
-   reviser's diagnosis as its *feedback*), in the *statement* (return a revised
-   statement as the prover's new target), or whether the lemma is *too hard*
-   to prove as stated (decompose it into a smaller lemma — a sub-statement
-   the last proof left unjustified, under a new id the code draws — and start
-   the prover on that with a fresh budget). After `MAX_PROOF_ATTEMPTS` (default 3) prover
-   rounds the lemma is given up and goes on the reject list the planner and
-   the generator read. When the
-   prover instead overflows the context window, the same reviser does the
-   same job from the partial proof — see
-   [When a call hits the context wall](#when-a-call-hits-the-context-wall).
+6. **Reviser** (`reviser.md`) handles a reject, reading the rejected proof
+   and the verifier's reasons alongside the lemmas already proved and the
+   axioms. A result reported not proved by the prover (`status: Other`)
+   skips the verifiers and comes straight here, with the prover's
+   investigation in place of a proof and no verdict; an overflow of the
+   context window comes here too, with the prover's partial work (see
+   [When a call hits the context wall](#when-a-call-hits-the-context-wall)).
+   The reviser chooses one of three actions and writes *feedback* for the
+   next prover round:
+   - **keep** the statement: the prover is shown its previous attempt, the
+     verifier's rejection (if a verifier ran) and the feedback;
+   - **revise** the statement: the same, with the attempt marked as one at
+     the earlier statement;
+   - **new lemma**: a different statement replaces the target under the
+     same id, with a fresh budget, and the prover is shown only the
+     feedback.
+
+   A loop keeps one lemma id from start to finish. After
+   `MAX_PROOF_ATTEMPTS` (default 3) prover rounds the lemma is given up and
+   its final statement goes on the reject list the planner and the
+   generator read.
 
 ### When the conjecture is settled
 
@@ -100,7 +103,9 @@ is always written by the code, not by the model: the verbatim text of
 `conjecture.md`, or that text after the fixed prefix "The following
 conjecture is false. Exhibit an explicit counterexample…". From there it is
 an ordinary candidate. It is picked like any other, with no priority, the prover assembles its proof from the DAG, and the three
-verifiers check it. The reviser may not revise a pinned statement.
+verifiers check it. The reviser may revise or replace it like any other
+statement; what is then proved is an ordinary lemma, since only a proof of
+the pinned text settles the conjecture.
 
 Whether the conjecture is settled is computed, never stored
 (`proofs/core/resolution.py`). It is settled while some lemma, anyone's, meets
@@ -127,8 +132,11 @@ silently voids the grammar — is handled inside `proofs/llm/openai_compat.py`, 
 disables reasoning for exactly the calls that carry a schema.
 
 The prover is never extracted: a reply that does not parse as its JSON
-object is sent back to it with what was wrong (the round is spent), never
-taken as the proof. Every other agent's (the planner's, the generator's,
+object is a *model error*, never taken as the proof. A model error — a
+reply that does not parse, an empty result, or one citing lemmas, axioms or
+scripts it may not — is retried with the same prompt and does not count as
+a prover round; after `run.max_model_errors` (default 3) in a row the lemma
+is given up for the pass, and kept off the reject list. Every other agent's (the planner's, the generator's,
 the verifiers', the reviser's, the librarian's) goes
 to extraction when its reply does not parse. The parse
 (`proofs/loops/json_repair.py`) is forgiving where models commonly slip:
@@ -161,16 +169,11 @@ ran long, the second covers the genuinely long proofs. Still unfinished then
 `reason()` reports the ceiling and hands back the partial work. The proof
 loop compacts it a final time (folding the last cut-off trace into the
 summary) and sends the summary plus the verbatim partial answer to the
-reviser, which now reads an overflow instead of a rejected proof and picks
-a smaller lemma the partial work was building toward — or, if the partial
-work shows the statement itself is false or badly posed, returns a
-corrected statement. If it finds a smaller lemma, the overflowing lemma is
-set aside — its history recorded under its own id — and the prover starts
-on the smaller lemma with a fresh budget; a corrected statement keeps the
-lemma's id and the prover re-runs on it. Only when there is nothing left
-to build on, or the reviser has neither a usable smaller lemma nor a usable
-revision, does the lemma fall back to the planner's decomposition escape
-hatches.
+reviser, which decides as for any failure. Keeping or revising the
+statement sends the prover back with its partial work: a fresh call starts
+again from its prompt, so this is one more rescue, not a repeat of the
+overflow. A new lemma starts the prover on the new statement. An overflow
+that captured no work at all is a model error, retried.
 
 All of that assumes the server *answers* the call and merely cuts it off.
 Each call asks for `max_tokens` = the context budget (`--ctx-budget`, default
@@ -650,6 +653,7 @@ server options.
 | `--backend {auto,llamacpp,openai,anthropic}` | `auto` | Which dialect of the OpenAI-compatible endpoint to speak: the full llama.cpp option set (with thinking suppressed for schema calls), or the standard OpenAI set. `auto` takes the probe's answer; `llamacpp` and `openai` force it, for when the probe can't see the real server. `anthropic` speaks the Anthropic Messages API instead, with `--host` defaulting to `https://api.anthropic.com` — see [Backend](#backend). |
 | `--max-iterations N` | `run.max_iterations`, -1 | Loop iterations before the run stops (per loop). `-1` runs until the conjecture is settled or you interrupt it. See [Settings](#settings). |
 | `--max-proof-attempts N` | `run.max_proof_attempts`, 3 | Prover rounds per lemma before it is given up. `-1` never gives a lemma up. |
+| `--max-model-errors N` | `run.max_model_errors`, 3 | Unusable prover replies in a row (unreadable, empty, bad citations or script references) one round may have before the lemma is given up for the pass. They are retried with the same prompt and do not count as rounds. Also taken by `proofs repair`. |
 | `--max-rejected-lemmas N` | `run.max_rejected_lemmas`, 4 | How many of the most recently rejected lemmas — ones that went through every prover round without being proved — the planning agents are shown, by statement only. `0` shows none. |
 | `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which does not take `--max-proof-attempts`). |
 | `--strategy NAME[,DIAL]` | `recent` | Which proved lemmas the agents see in full: `recent`, `random,BETA`, `depth,JITTER`, `breadth`, `relevance` or `popular`. See [The lemma window and tools](#the-lemma-window-and-tools). Also taken by `proofs repair`. |
@@ -1170,14 +1174,16 @@ first three kinds hold, as far as the proofs allow.
 - **`proofs repair path_to_refutation`** first re-verifies the lemma the
   refutation names, with the objection in front of the verifiers. If the
   proof is accepted, the refutation is dismissed and the repair stops.
-  Otherwise the lemma is re-proved through the prover, verifiers and
-  reviser — without decomposition, since it must keep its id — and the new
-  proof is committed as a reproof under the same id, in the repair's own
-  run stream. A new proof under the same statement leaves every dependent's
-  certificate valid. If the reviser revised the statement, the lemmas
-  citing it lose their certificates, so the repair then climbs the
-  dependents in dependency order, re-verifying each one whose certificate
-  no longer matches and re-proving any that are rejected. Repair refuses a
+  Otherwise the lemma is re-proved through the same prover, verifier and
+  reviser loop as `proofs run`, the prover first shown the stored proof and
+  the rejection, and the new proof is committed as a reproof under the same
+  id, in the repair's own run stream. A new proof under the same statement
+  leaves every dependent's certificate valid. If the reviser revised the
+  statement or replaced it with a new lemma, the lemmas citing it lose their
+  certificates, so the repair then climbs the dependents in dependency
+  order, re-verifying each one whose certificate no longer matches and
+  re-proving any that are rejected; one that cannot be re-proved stays
+  suspended. Repair refuses a
   [forked](#streams) lemma, the one named or one the climb reaches, since a
   reproof would supersede only one of its versions: if one of them is
   certified, `proofs prune` resolves the fork; otherwise delete all but one
@@ -1307,9 +1313,11 @@ place in the queue. A
 claimed lemma keeps its slot until it is settled — proved or given up after
 `MAX_PROOF_ATTEMPTS` rounds — or the operator proves it from the menu.
 
-The buffer is not the only source of lemmas: a reviser that decomposes a
-hard lemma starts the prover on a smaller one, under a new id the code
-draws for it. Every id is drawn once, so two loops never commit under one.
+A loop keeps the id it claimed until the lemma is settled, even when the
+reviser revises the statement or replaces it with a new lemma; the slot
+keeps the statement that was claimed, and the generator is also shown what
+each loop is proving now, so it does not propose it again. Every id is
+drawn once, so two loops never commit under one.
 
 ### The planner and the generator
 
@@ -1714,7 +1722,7 @@ keys it changes; it wins key by key over the workspace's. Each key's flag
 beats both files for one command. The same files hold the
 [model routes](#model-routing). `proofs run`
 takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
-`proofs repair` those and `--max-proof-attempts`. Every key but
+`proofs repair` those, `--max-proof-attempts` and `--max-model-errors`. Every key but
 `run.max_rejected_lemmas` and `run.citation_recheck_base` takes `-1` for no limit, in the file or a flag
 (tool rounds are then bounded by the context window alone).
 
@@ -1722,6 +1730,7 @@ takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 | --- | --- | --- | --- |
 | `run.max_iterations` | -1 | `--max-iterations` | Loop iterations before the run stops; per loop. `-1` runs until the conjecture is settled or the run is interrupted. |
 | `run.max_proof_attempts` | 3 | `--max-proof-attempts` | Prover rounds one iteration may spend on a lemma. |
+| `run.max_model_errors` | 3 | `--max-model-errors` | Unusable prover replies in a row one round may have; retried, not counted as rounds. |
 | `run.max_rejected_lemmas` | 4 | `--max-rejected-lemmas` | Rejected lemmas the planning agents are shown. |
 | `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Restarts in a row of a crashed thread before it is given up. |
 | `run.citation_recheck_base` | 2 | `--citation-recheck-base` | Direct citation check probability `p^(-d)`; `1` always, `-1` off. |
@@ -1783,7 +1792,7 @@ How the run uses them:
   must be pushed rather than searched for.
 - **Prover** cites an axiom by its id in `cited_axioms`, exactly as it
   cites a proved lemma in `cited_lemmas`. A citation of an id that is in
-  neither is sent back as feedback.
+  neither is a model error, and the reply is asked for again.
 - **Verifiers** see only the statements of the axioms and lemmas the proof
   cites; anything else the proof leans on reads as an unjustified leap.
 

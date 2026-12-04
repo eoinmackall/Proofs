@@ -26,16 +26,19 @@ The script:
   Carlo method, for any claim the proof relies on. A randomized search is
   fine only for finding an object whose property the script then checks
   exactly.
-- The produced_output must be what the script prints, and must say what
-  the proof claims it says. A script shown as MISSING is an unchecked step.
+- The produced_output is the RESULT line recorded from the script's run.
+  Read the script and check that it would plausibly print that output
+  (the keys and values follow from what the code computes), and that the
+  output says what the proof claims it says. A script shown as MISSING is
+  an unchecked step.
 - Library calls must mean what the proof takes them to mean (conventions
   for normalization, indexing, sign, the ring a computation happens in).
 
 Accept if a careful referee who reads the code would agree that each
 computation establishes the step that cites it.
 
-If you reject, remember that your "justification" is the one thing a reviser
-agent will be given to understand why the proof failed. Name every problem
+If you reject, remember that your "justification" is what the reviser, and
+the prover's next attempt, are given to understand why the proof failed. Name every problem
 — which computation (by its id), what is wrong with it, and what a correct
 computation or argument would need instead.
 

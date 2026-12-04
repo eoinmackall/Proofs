@@ -13,8 +13,9 @@ Logical soundness:
   gap; reject it only if it is misstated, misapplied, its hypotheses are
   unverified, or it is not in fact standard. A cited result is available even
   though its proof is not shown: rejecting a correctly applied citation as
-  "unproved" is wrong, and accepting a citation the proof never declared is
-  an error of the prover you are checking.
+  "unproved" is wrong. A proof that relies on a lemma or axiom it did not
+  declare (one whose statement is not among the cited results) has a gap:
+  reject it and name the missing citation.
 - Whether quantifiers, edge cases, and boundary conditions are handled
   correctly.
 - Whether the conclusion actually matches the exact statement of the target
@@ -30,8 +31,8 @@ Computations and completeness:
 
 Accept if the proof both validates the lemma statement and would satisfy a careful referee.
 
-If you reject, remember that your "justification" is the one thing a reviser
-agent will be given to understand why the proof failed. Name every problem
+If you reject, remember that your "justification" is what the reviser, and
+the prover's next attempt, are given to understand why the proof failed. Name every problem
 step by step — which line or argument, what is wrong with it, and what a
 correct proof would need instead. A vague rejection ("the proof is flawed")
 wastes the lemma.

@@ -73,19 +73,21 @@ REVISER_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         # Which of the three revisions the reviser has chosen.
-        #   keep              -> the statement is kept; the prover re-tries it
-        #                        with the diagnosis as feedback (and the
-        #                        verdict as review, if a verifier ran).
-        #   revise_statement  -> the statement is corrected (same id).
-        #   new_lemma         -> the target is too hard as stated; a smaller
-        #                        lemma (new_statement, under a new id the
-        #                        code draws) is tried instead.
+        #   keep              -> the statement is kept; the prover re-tries it,
+        #                        shown its previous attempt, the verdict (if
+        #                        a verifier ran) and the feedback.
+        #   revise_statement  -> the statement is corrected (same id); the
+        #                        prover is shown the same as for keep.
+        #   new_lemma         -> the target is not worth pursuing as
+        #                        stated; a different lemma (new_statement)
+        #                        replaces it under the same id, with a
+        #                        fresh attempt budget.
         "action": {
             "type": "string",
             "enum": ["keep", "revise_statement", "new_lemma"],
         },
-        "diagnosis": {"type": "string"},
+        "feedback": {"type": "string"},
         "new_statement": {"type": "string"},
     },
-    "required": ["action", "diagnosis", "new_statement"],
+    "required": ["action", "feedback", "new_statement"],
 }

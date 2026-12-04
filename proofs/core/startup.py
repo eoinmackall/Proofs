@@ -72,16 +72,23 @@ verifier's reasoning about the failure, along with the rejected proof itself
 may instead report the lemma not proved (status "Other"): its
 investigation then skips the verifiers and goes to the reviser in place of
 a rejected proof, with no verdict. The
-reviser decides where the fault lies: a fault in the
-argument keeps the statement and sends the prover back with the verdict as
-feedback; a fault in the statement comes back as a revised statement, which
-becomes the prover's new target; and a lemma judged too hard to prove as
-stated — from the shape of its last proof — is decomposed into a smaller
-lemma (a fresh id, a sub-statement the last proof left unjustified), which
-the prover then starts on with a fresh budget. The loop allows
+reviser decides where the fault lies and writes feedback for the prover: a
+fault in the argument keeps the statement, and the prover is shown its
+previous attempt, the verdict and the feedback; a fault in the statement
+comes back as a revised statement, which becomes the prover's new target,
+with the same shown, the attempt marked as one at the earlier statement;
+and a lemma not worth pursuing as stated is replaced by a new lemma the
+reviser chooses (under the same id), which the prover then starts on with
+a fresh budget and only the feedback — at most run.max_new_lemmas times
+per loop. The reviser is not called after the last prover round: nothing
+it decided there would be tried. A loop keeps one id from start to
+finish, in proofs run and proofs repair alike. The loop allows
 run.max_proof_attempts prover rounds per lemma per iteration
 (--max-proof-attempts), then gives the lemma up and asks the planner again;
-the statement it gave up on goes on the reject list the planner reads.
+the statement it gave up on goes on the reject list the planner reads. A
+reply the code cannot use (unreadable, empty, citing what it may not) is a
+model error: retried with the same prompt, not counted as a round, until
+run.max_model_errors in a row give the lemma up for the pass.
 
 When a call runs into the context wall
 --------------------------------------
@@ -103,9 +110,10 @@ pass that leaves nothing to build on, or no headroom left — degrades to the
 "ceiling" with the partial work ({"summary", "thinking", "answer"}) for the
 caller to hand on: the proof loop compacts it a final time via
 _incomplete_report() and sends the summary plus the partial answer to the
-reviser (the overflow case of reviser.md) to pick a smaller lemma or revise
-the statement; only when there is nothing to build on, or the reviser has
-nothing usable, does the planner decompose.
+reviser (the overflow case of reviser.md), which decides as for any
+failure: keeping or revising the statement sends the prover back with the
+partial work. An overflow that captured no work at all is a model error,
+retried.
 
 Room for the reply
 ------------------

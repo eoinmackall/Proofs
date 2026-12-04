@@ -8,7 +8,7 @@ needs to be explored before a proof will work; concrete cases of the conjecture.
 The lemma generator reads exactly what you write here and turns it into
 concrete candidate lemmas.
 
-Analyze the conjecture, the lemmas proved so far, and any recently
+Analyze the conjecture, lemmas proved so far, and any recently
 rejected lemmas (statements the loops failed to prove --- they may be incorrect
 or out-of-reach of available methods). 
 Your priorities should steer the prover loops: name the

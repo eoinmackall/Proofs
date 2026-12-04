@@ -334,7 +334,7 @@ def review_stored(
     verifier_user = (
         f"Conjecture:\n{conjecture_text}\n\n"
         "Cited results (statements of exactly the lemmas and axioms "
-        "the proof declares it used; nothing else is available to it):\n"
+        "the proof declares it used):\n"
         f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axioms, axioms), indent=2)}\n\n"
         f"{refutation_block}"
         "Target lemma:\n"

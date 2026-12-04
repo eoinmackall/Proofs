@@ -113,8 +113,7 @@ def _verify_operator_proof(
     verifier_user = (
         f"Conjecture:\n{conjecture}\n\n"
         f"Cited results (statements of exactly the lemmas and "
-        f"axioms the proof declares it used; nothing else is "
-        f"available to it):\n"
+        f"axioms the proof declares it used):\n"
         f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
         f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
         f"Proposed proof:\n{proof}"
