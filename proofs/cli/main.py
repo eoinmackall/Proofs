@@ -11,7 +11,8 @@
     proofs status DIR LEMMA_ID        a lemma's closure: hashes, certificates
     proofs export DIR [LEMMA_ID] [--user USER_ID] -o OUT_DIR [-n NAME] --format latex|html|png [--theme THEME] [--suspended]
                                     write the DAG as LaTeX, an interactive graph or an image
-    proofs limits DIR                 show the code limits in effect, and their sources
+    proofs limits [--settings FILE]   show the code limits in effect, and their sources
+    proofs settings --template        print a settings file holding every key, for --settings
     proofs tools lock DIR             write DIR's tools.lock from its flake (maintainer)
     proofs tools check DIR            check DIR's declared tools and the sandbox
     proofs axioms lock DIR            pin DIR's new axioms in axioms.lock (maintainer)
@@ -220,8 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Make DIR (default: the current directory) a proofs workspace.",
         description=(
             "Make DIR a proofs workspace: create DIR/conjectures/, write "
-            "the .proofs marker and a .proofs-local.json holding the default "
-            "code limits and run settings (and empty model routes), and "
+            "the .proofs marker, and "
             "write or update the proofs block of "
             "DIR/.gitignore (lines outside the block are left alone). Safe "
             "to re-run: existing files other than the block are kept. A DIR "
@@ -268,19 +268,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "limits",
-        help="Show the code limits in effect for DIR on this machine.",
+        help="Show the code limits a run would use.",
         description=(
             "Show each code limit (code.timeout, code.memory, code.loops, "
-            "...) in effect for runs on DIR, and where it comes from: "
-            "conjectures/NAME/.proofs-local.json, conjectures/NAME/limits.json "
-            "(its older name), the workspace's .proofs-local.json, or the "
-            "built-in default. The files are gitignored JSON objects holding "
-            "only the keys they override; --code-* flags override them all "
-            "for one run."
+            "...) a run given the same --settings would use, and where it "
+            "comes from: the settings file or the built-in default. "
+            "--code-* flags override both for one run."
         ),
     )
-    p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
+    flags.add_settings_file_flag(p)
     p.set_defaults(func=_cmd_limits, parser=p)
+
+    p = sub.add_parser(
+        "settings",
+        help="Print a settings file to start from, for --settings.",
+        description=(
+            "--template: print a settings file holding every key, as JSON "
+            "on stdout: the code limits and run settings at their built-in "
+            "defaults, and two model entries and every route as blank "
+            "fields to fill in (a blank value is unset, so the file works "
+            "as it stands). Save it, edit it, delete the keys you leave at "
+            "their defaults if you like, and pass it with --settings FILE: "
+            "proofs settings --template > exp.json."
+        ),
+    )
+    p.add_argument(
+        "--template", action="store_true", required=True,
+        help="Print the template settings file.",
+    )
+    p.set_defaults(func=_cmd_settings, parser=p)
 
     p = sub.add_parser(
         "tools",
@@ -378,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Needs --tools. Read other people's code before you run it."
         ),
     )
+    flags.add_settings_file_flag(p)
     flags.add_settings_flags(p, _VERIFY_SETTINGS)
     code_setup.add_code_flags(p)
     p.set_defaults(func=_cmd_verify, parser=p)
@@ -412,8 +429,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_parallel_flag(p)
     flags.add_lemma_window_flags(p)
     flags.add_tool_flags(p)
+    flags.add_settings_file_flag(p)
     flags.add_settings_flags(p, ("run.max_proof_attempts", "run.max_model_errors",
-                                 "run.max_new_lemmas") + _VERIFY_SETTINGS)
+                                 "run.max_new_lemmas", "run.split_after_overflows")
+                             + _VERIFY_SETTINGS)
     code_setup.add_code_flags(p)
     p.set_defaults(func=_cmd_repair, parser=p)
 
@@ -689,6 +708,7 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         parser=parser,
         parallel=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
+        settings_file=args.settings,
     )
     if args.uncertified:
         rc = verify.verify_uncertified_entry(**common)
@@ -734,6 +754,7 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         code=code,
         parallel=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
+        settings_file=args.settings,
         lemmas_all=args.lemmas_all,
         my_lemmas=args.my_lemmas,
         tool_mode=args.tool_mode,
@@ -760,6 +781,7 @@ def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         code=code,
         parallel=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
+        settings_file=args.settings,
         lemmas_all=args.lemmas_all,
         my_lemmas=args.my_lemmas,
         tool_mode=args.tool_mode,
@@ -796,16 +818,17 @@ def _cmd_migrate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
 
 
 def _cmd_limits(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    root = _require_conjecture_dir(
-        args.dir, args.workspace_root, parser
-    )
     try:
-        lim = limits_mod.resolve(workspace.find_root(root), root)
+        lim = limits_mod.resolve(args.settings)
     except limits_mod.LimitsError as e:
         parser.error(str(e))
     print(lim.describe())
     for w in limits_mod.check(lim):
         print(f"warning: {w}")
+
+
+def _cmd_settings(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    print(json.dumps(settings_mod.template(), indent=2))
 
 
 def _cmd_axioms(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -910,9 +933,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     # The run's user, resolved before any subcommand (see config.py):
     # the config's user.id, and a run without one fails
     # and names the command that sets it. The config subcommand acts on
-    # the config itself, and init and new only lay out files, so they run
-    # without a resolved user.
-    if args.command not in ("config", "init", "new", "migrate"):
+    # the config itself, init and new only lay out files, and limits and
+    # settings only print, so they run without a resolved user.
+    if args.command not in ("config", "init", "new", "migrate", "limits",
+                            "settings"):
         try:
             args.user_id = config.ensure_user_id()
         except config.UserConfigError as e:
@@ -920,9 +944,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             sys.exit(1)
 
     # The workspace root, found once here and handed to the commands, so
-    # the transition warning is printed once. config is per-user and init
-    # makes the workspace, so neither looks for one.
-    if args.command not in ("config", "init", "migrate"):
+    # the transition warning is printed once. config is per-user, init
+    # makes the workspace, and limits and settings read only the --settings
+    # file, so none looks for one.
+    if args.command not in ("config", "init", "migrate", "limits", "settings"):
         args.workspace_root = _workspace_root()
 
     try:

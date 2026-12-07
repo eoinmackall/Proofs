@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CLI &amp; Settings — Proofs Docs</title>
-  <meta name="description" content="Every proofs subcommand and flag, .proofs-local.json settings with defaults, export formats, and the workspace layout.">
+  <meta name="description" content="Every proofs subcommand and flag, --settings file keys with defaults, export formats, and the workspace layout.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <script>(function(){try{var t=localStorage.getItem("proofs-docs-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t;}catch(e){}})();</script>
   <link rel="stylesheet" href="assets/style.css">
@@ -72,7 +72,7 @@
             <ul class="nav-sub">
               <li><a href="#subcommands">Subcommands</a></li>
               <li><a href="#cli-flags">CLI Flags</a></li>
-              <li><a href="#settings">.proofs-local.json Settings</a></li>
+              <li><a href="#settings">Settings files</a></li>
               <li><a href="#exports">Exports &amp; Status Board</a></li>
               <li><a href="#layout">Directory Layouts</a></li>
             </ul>
@@ -101,7 +101,7 @@
             </thead>
             <tbody>
               <tr><td><code>proofs config [--global] KEY [VALUE]</code></td><td>Read, set, or remove <code>user.id</code>, <code>user.name</code>, and <code>user.email</code> in <code>~/.config/proofs/config</code>. Use <code>--list</code> to see current values.</td></tr>
-              <tr><td><code>proofs init [DIR]</code></td><td>Initialize a workspace: creates <code>conjectures/</code>, <code>.proofs</code>, <code>.proofs-local.json</code> (defaults, plus blank model entries and routes to fill in), and updates the managed <code>.gitignore</code> block.</td></tr>
+              <tr><td><code>proofs init [DIR]</code></td><td>Initialize a workspace: creates <code>conjectures/</code> and <code>.proofs</code>, and updates the managed <code>.gitignore</code> block.</td></tr>
               <tr><td><code>proofs new NAME</code></td><td>Create <code>conjectures/NAME/</code> with a blank statement and notes, an empty <code>references/</code> directory, and an <code>axioms.toml</code> holding only a comment on its format. An existing name is refused.</td></tr>
               <tr><td><code>proofs run DIR [FLAGS]</code></td><td>Run the proving loop on a conjecture, with one worker or <code>--parallel N</code>.</td></tr>
               <tr><td><code>proofs verify DIR LEMMA_ID [--full]</code></td><td>Check a stored lemma. Add <code>--full</code> to check everything it depends on, <code>--tools ... --run-code</code> to rerun its scripts, or <code>--parallel N</code> to run verifier checks in parallel.</td></tr>
@@ -111,7 +111,8 @@
               <tr><td><code>proofs prune DIR [--with-dependents]</code></td><td>Remove refuted lemmas, compact reproof chains, merge duplicate certificates, and clear stale scratch.</td></tr>
               <tr><td><code>proofs status DIR LEMMA_ID</code></td><td>Print the lemma's citation closure: Merkle hashes, stream files, certificates, computations, suspension, and settlement.</td></tr>
               <tr><td><code>proofs export DIR [LEMMA_ID] -o OUT --format ...</code></td><td>Export the whole DAG, one <code>--user</code>, or a lemma's closure as <code>latex</code>, interactive <code>html</code>, or <code>png</code>. Add <code>--suspended</code> to include suspended lemmas, marked in red.</td></tr>
-              <tr><td><code>proofs limits DIR</code></td><td>Display active <code>code.*</code> limits and which config layer each value came from.</td></tr>
+              <tr><td><code>proofs settings --template</code></td><td>Print a settings file holding every key, the defaults plus blank model entries and routes, to save and pass with <code>--settings</code>: <code>proofs settings --template &gt; exp.json</code>.</td></tr>
+              <tr><td><code>proofs limits [--settings FILE]</code></td><td>Display the <code>code.*</code> limits a run with the same <code>--settings</code> would use, and whether each came from the file or the default.</td></tr>
               <tr><td><code>proofs tools lock|check DIR</code></td><td><code>lock</code> writes <code>tools.lock</code> from <code>flake.nix</code> via <code>nix eval</code>; <code>check</code> verifies installed tools and sandbox availability.</td></tr>
               <tr><td><code>proofs axioms lock|update DIR</code></td><td>Maintainer tool: pin <code>axioms.toml</code> in <code>axioms.lock</code>. <code>lock</code> takes new axioms only; <code>update</code> also edited and removed ones, after listing the lemmas they affect (<code>--yes</code> to skip the question).</td></tr>
               <tr><td><code>proofs library update|build DIR</code></td><td>Index the conjecture’s <code>references/</code> for <code>search_library</code>: new and changed files (<code>update</code>) or everything from scratch (<code>build</code>). <code>--no-context</code> skips the librarian model; otherwise backend flags or the <code>librarian</code> route pick it.</td></tr>
@@ -163,15 +164,15 @@
           </table>
         </div>
 
-        <h2 id="settings"><code>.proofs-local.json</code> Settings</h2>
+        <h2 id="settings">Settings files</h2>
         <p>
-          For a lasting change on this machine, edit the workspace’s <code>.proofs-local.json</code>. For just one conjecture, use the same filename beside its <code>conjecture.md</code> and include only the keys that differ. Keys like <code>"run.max_iterations"</code> are literal JSON keys, not nested objects. Neither file belongs in Git. For example, this entire conjecture-level file gives the run a three-iteration budget:
+          Settings resolve as built-in defaults &lt; the file given with <code>--settings FILE</code> &lt; flags. No file is read unless you name one. <code>FILE</code> is relative to the current directory or absolute, and holds only the keys that differ from the defaults, so you can keep several (per machine, per experiment) and swap them. <code>proofs settings --template &gt; exp.json</code> writes one with every key to start from. Keys like <code>"run.max_iterations"</code> are literal JSON keys, not nested objects. For example, this entire file gives the run a three-iteration budget:
         </p>
 <pre><code>{
   "run.max_iterations": 3
 }</code></pre>
         <p>
-          With a default route set, <code>proofs run parity --max-iterations 5</code> overrides that value for one invocation, without editing either file. A resumed run counts iterations already spent toward the five. For the integer settings below, <code>-1</code> means no limit unless noted otherwise. See <a href="miscellaneous.html#sandbox-limits">machine limits</a> for <code>code.*</code> keys and <a href="getting-started.html#backends">routing</a> for model entries.
+          With a default route set, <code>proofs run parity --settings short.json --max-iterations 5</code> overrides that value for one invocation, without editing the file. A resumed run counts iterations already spent toward the five. For the integer settings below, <code>-1</code> means no limit unless noted otherwise. See <a href="miscellaneous.html#sandbox-limits">machine limits</a> for <code>code.*</code> keys and <a href="getting-started.html#backends">routing</a> for model entries.
         </p>
 
         <div class="table-wrap">
@@ -224,7 +225,6 @@
 <pre><code># Workspace root (e.g. ~/my-proofs/)
 .proofs                                  # workspace marker (format = 3)
 .gitignore                               # managed proofs ignore block + your rules
-.proofs-local.json                       # gitignored: machine limits, settings &amp; llm.models/routes
 conjectures/
   parity/
     conjecture.md                        # required: conjecture statement

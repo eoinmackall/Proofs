@@ -111,11 +111,10 @@ def setup_code(
         names = codetools.requested(args.tools, lock, paths.root)
         found = {n: codetools.find(n, lock, paths.root) for n in names}
         workspace_root = workspace.find_root(paths.root) or paths.root
-        lim = limits_mod.resolve(workspace_root, paths.root,
-                                 code_limit_flags(args))
+        settings_file = getattr(args, "settings", None)
+        lim = limits_mod.resolve(settings_file, code_limit_flags(args))
         code_rounds = settings_mod.resolve(
-            workspace_root, settings_mod.flag_values(args),
-            paths.root).code_tool_rounds
+            settings_file, settings_mod.flag_values(args)).code_tool_rounds
     except (config.UserConfigError, workspace.ConjectureNotFound,
             codetools.ToolError, limits_mod.LimitsError,
             settings_mod.SettingsError) as e:
@@ -144,6 +143,7 @@ def setup_code(
                     [config.config_path().parent, *(f.prefix for f in found.values())],
                     limits_mod.total_memory(lim, code.loops),
                     limits_mod.total_tasks(lim, code.loops),
+                    files=[settings_file] if settings_file is not None else [],
                 )
             except sandbox.SandboxError as e:
                 parser.error(str(e))

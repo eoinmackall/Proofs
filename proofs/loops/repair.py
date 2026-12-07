@@ -24,7 +24,7 @@ from ..validity import verdicts
 from ..workspace.settings import (
     DEFAULT_STRATEGY, DEFAULT_TOOL_MODE, DEFAULT_WINDOW_SIZE,
 )
-from .prompts import _build_axiom_blocks
+from .prompts import REVISER_ACTIONS, _build_axiom_blocks, reviser_system
 from .reasoning import VERIFIER_ROLES
 from .proof import run_proof_loop
 from .verify import (
@@ -92,6 +92,11 @@ class _Repairer:
             ]
             if empty:
                 self.parser.error(f"no prompt text for: {', '.join(empty)}")
+            try:
+                # Its {{if ...}} markers are rendered per round.
+                reviser_system(reviser_sys, REVISER_ACTIONS)
+            except ValueError as e:
+                self.parser.error(str(e))
             axioms, axiom_block, _planner_axiom_block, reviser_axiom_block = (
                 _build_axiom_blocks(ctx)
             )
@@ -433,6 +438,7 @@ def _session(
     my_lemmas: Optional[int], tool_mode: str, strategy: Tuple[str, float],
     window_size: int, parallel: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
+    settings_file: Optional[Path] = None,
 ) -> None:
     """The verify session, with the re-proof's lemma window and tool mode."""
     _verify_session(
@@ -443,6 +449,7 @@ def _session(
         roles=(*VERIFIER_ROLES, "prover", "reviser"),
         verbose=verbose, parser=parser, parallel=parallel,
         settings_flags=settings_flags,
+        settings_file=settings_file,
     )
     ctx.settings.lemmas_all, ctx.settings.my_lemmas = lemmas_all, my_lemmas
     ctx.settings.strategy, ctx.settings.strategy_dial = strategy
@@ -465,6 +472,7 @@ def repair_entry(
     code: Optional[Code] = None,
     parallel: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
+    settings_file: Optional[Path] = None,
 ) -> int:
     """proofs repair path_to_refutation (see refutations.py,
     repair_entry()): the refutation file supplies the lemma's id, so
@@ -549,6 +557,7 @@ def repair_entry(
         tool_mode=tool_mode, strategy=strategy, window_size=window_size,
         parallel=parallel,
         settings_flags=settings_flags,
+        settings_file=settings_file,
     )
     dag = ctx.dag
     if lemma_id not in dag.lemmas:
@@ -599,6 +608,7 @@ def repair_all_entry(
     code: Optional[Code] = None,
     parallel: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
+    settings_file: Optional[Path] = None,
 ) -> int:
     """proofs repair --all DIR: repair every lemma a refutation counts
     against, each the way proofs repair repairs the one its file names,
@@ -636,6 +646,7 @@ def repair_all_entry(
         tool_mode=tool_mode, strategy=strategy, window_size=window_size,
         parallel=parallel,
         settings_flags=settings_flags,
+        settings_file=settings_file,
     )
     name = Path(ctx.paths.conjecture_root).name
     dag = ctx.dag

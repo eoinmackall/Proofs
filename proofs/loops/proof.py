@@ -21,11 +21,11 @@ from ..workspace import settings as settings_mod
 from . import citation_checks, model_errors, strategies
 from .json_repair import parse_failure, parse_json_or_none
 from .prompts import (
-    _fit_prompt, agent_tools, computations_block, planner_dag_view,
-    prover_context, verifier_context,
+    REVISER_ACTIONS, _fit_prompt, agent_tools, computations_block,
+    planner_dag_view, prover_context, reviser_system, verifier_context,
 )
 from .reasoning import (
-    VERIFIER_ROLE, _incomplete_report, _reason_until_answered,
+    VERIFIER_ROLE, _incomplete_report, _reason_until_answered, lemmas_relied_on,
     _recorded_model, _requested_model, _same_model, _served_model,
     _wait_for_server, compaction_passes, extract, pinned,
 )
@@ -45,11 +45,24 @@ _PREVIOUS_HEADS = {
 }
 
 
-def _parse_reviser_decision(ctx, revision_text: str, verbose: bool) -> Dict[str, Any]:
+# How the extraction fallback tells each reviser action apart.
+_ACTION_CLAUSES = {
+    "keep": "'keep' if the statement is kept unchanged",
+    "revise_statement": "'revise_statement' only if the text proposes a "
+                        "changed statement for the same lemma",
+    "new_lemma": "'new_lemma' only if the text proposes a different lemma "
+                 "to prove instead",
+}
+
+
+def _parse_reviser_decision(ctx, revision_text: str, verbose: bool,
+                            actions: Tuple[str, ...] = REVISER_ACTIONS,
+                            ) -> Dict[str, Any]:
     """Parse a reviser's JSON decision, with an extraction fallback.
 
     reviser.md demands raw JSON; when the model wraps it in prose, extract()
-    recovers the fields. Returns {} when there is nothing to recover — the
+    recovers the fields, its action limited to `actions`, the ones the
+    reviser was offered. Returns {} when there is nothing to recover — the
     caller treats that as "no usable decision".
     """
     if not revision_text:
@@ -57,21 +70,33 @@ def _parse_reviser_decision(ctx, revision_text: str, verbose: bool) -> Dict[str,
     res = parse_json_or_none(
         revision_text, expect=("action", "new_statement"))
     if res is None:
+        schema = {**REVISER_SCHEMA, "properties": {
+            **REVISER_SCHEMA["properties"],
+            "action": {"type": "string", "enum": list(actions)},
+        }}
         res = extract(
             ctx,
-            "Extract the revision decision. action is one of 'keep', "
-            "'revise_statement' or 'new_lemma': 'keep' if the statement is "
-            "kept unchanged, 'revise_statement' only if the text proposes a "
-            "changed statement for the same lemma, 'new_lemma' only if the "
-            "text proposes a different lemma to prove instead. Copy "
-            "new_statement and feedback verbatim; new_statement is the "
-            "empty string when the statement is kept.",
+            "Extract the revision decision. action is one of "
+            + ", ".join(f"'{a}'" for a in actions) + ": "
+            + "; ".join(_ACTION_CLAUSES[a] for a in actions)
+            + ". Copy new_statement and feedback verbatim"
+            + ("; new_statement is the empty string when the statement is "
+               "kept." if "keep" in actions else "."),
             revision_text,
-            REVISER_SCHEMA,
+            schema,
             "reviser",
             verbose,
         )
     return res or {}
+
+
+def _relied_on(revision_res: Dict[str, Any]) -> List[str]:
+    """The lemma ids a reviser's decision names for the next prover round
+    (lemmas_relied_on); [] when it names none."""
+    ids = revision_res.get("lemmas_relied_on")
+    if not isinstance(ids, list):
+        return []
+    return [str(i).strip() for i in ids if str(i).strip()]
 
 
 def _restore_failed(ctx, flight, why: str, verbose: bool) -> None:
@@ -372,7 +397,12 @@ def _proof_loop(
     id: a revision keeps the attempt budget, a new lemma starts it again
     from 1 with a clean slate — at most run.max_new_lemmas times; past that
     the reviser is told new_lemma is not available, and one it chooses
-    anyway is taken as a revised statement. The reviser is not called
+    anyway is taken as a revised statement. Once the lemma has run out of
+    context run.split_after_overflows times since it was last replaced (the
+    prover's call, or a verifier's with no verdict), a round that overflows
+    may only be answered with a new lemma; with none left, the lemma is
+    given up for this pass. The reviser's prompt shows only the actions it
+    is offered (prompts.reviser_system). The reviser is not called
     after the last prover round, where nothing it decided would be tried.
     In proofs run the id is a candidate's, which nothing cites; in proofs
     repair it is the repaired lemma's, and the repair re-verifies its
@@ -460,7 +490,10 @@ def _proof_loop(
     # rejection of it ("" when no verifier ran); and feedback, the
     # reviser's message (apply_revision()). A new lemma clears all but the
     # feedback. new_lemmas counts the times the reviser has replaced the
-    # lemma (run.max_new_lemmas). An unusable prover reply never reaches
+    # lemma (run.max_new_lemmas); overflows, the rounds since then that ran
+    # out of context (run.split_after_overflows); relied_on, the lemmas the
+    # reviser named for the next prover round, its whole lemma window ([]:
+    # the strategy chooses). An unusable prover reply never reaches
     # any of this: the prover corrects it within its round (model_errors).
     if resuming:
         prev_attempt = str(in_flight.get("prev_attempt") or "")
@@ -469,6 +502,9 @@ def _proof_loop(
         review = str(in_flight.get("review") or "")
         feedback = str(in_flight.get("feedback") or "")
         new_lemmas = int(in_flight.get("new_lemmas") or 0)
+        overflows = int(in_flight.get("overflows") or 0)
+        relied_on: List[str] = [str(i) for i in _as_list(
+            in_flight.get("lemmas_relied_on"))]
         attempt_notes: List[str] = list(in_flight.get("attempt_notes") or [])
         first_attempt = in_flight["attempt"]
         last_result: Optional[Dict[str, str]] = in_flight.get("last_result")
@@ -481,6 +517,8 @@ def _proof_loop(
         review = ""
         feedback = ""
         new_lemmas = 0
+        overflows = 0
+        relied_on = []
         attempt_notes: List[str] = []
         first_attempt = 1
         last_result = None
@@ -522,17 +560,54 @@ def _proof_loop(
         decision on it would never be tried, so none is asked for."""
         return not settings_mod.below(attempt, ctx.settings.max_proof_attempts)
 
-    def new_lemma_note() -> str:
-        """What the reviser is told once the loop has used up its new
-        lemmas: "" while new_lemma is still open to it."""
-        if settings_mod.below(new_lemmas, ctx.settings.max_new_lemmas):
-            return ""
-        return (
-            "\n\n\"new_lemma\" is not available: this lemma has already "
-            "been replaced with a new one "
-            f"{new_lemmas} time(s), the most allowed. Choose \"keep\" or "
-            "\"revise_statement\"."
+    def must_split(overflowed: bool) -> bool:
+        """Whether this round may only be answered with a new lemma: it
+        overflowed (the prover's call, or a verifier's with no verdict) and
+        the lemma has overflowed run.split_after_overflows times since it
+        was last replaced, this round included."""
+        return overflowed and not settings_mod.below(
+            overflows, ctx.settings.split_after_overflows)
+
+    def offered_actions(overflowed: bool) -> Tuple[str, ...]:
+        """The reviser's actions this round, the only ones its prompt shows
+        (prompts.reviser_system): "keep" and "revise_statement" unless the
+        round must be split (must_split), "new_lemma" until the loop has used
+        up its new lemmas (run.max_new_lemmas). Empty when the round must be
+        split and no new lemma is left."""
+        split = must_split(overflowed)
+        new_left = settings_mod.below(new_lemmas, ctx.settings.max_new_lemmas)
+        return tuple(a for a in REVISER_ACTIONS
+                     if (new_left if a == "new_lemma" else not split))
+
+    def give_up_unsplit(failed_note: str) -> None:
+        """The round must be split but the loop has no new lemma left: note
+        it and give the lemma up for this pass, without a reviser call it
+        could not answer. The caller breaks out of the loop."""
+        ctx.ui.log(
+            f"{lemma_id} must be replaced with a new lemma after running out "
+            f"of context (run.split_after_overflows), but it has been "
+            f"replaced {new_lemmas} time(s) already (run.max_new_lemmas); "
+            f"giving it up for this pass.",
+            verbose,
         )
+        attempt_notes.append(failed_note)
+        attempt_notes.append(
+            "The lemma had to be replaced with a new one after running out "
+            "of context, and no new lemma was left; it was given up for "
+            "this pass.")
+
+    def chosen_action(revision_res: Dict[str, Any],
+                      offered: Tuple[str, ...]) -> str:
+        """The reviser's action: one it was not offered is logged, and one
+        that is not an action at all (or none) is taken as "keep"."""
+        action = str(revision_res.get("action") or "").strip().lower()
+        if action not in offered:
+            ctx.ui.log(
+                f"The reviser's action {action or '(none)'!r} is not one it "
+                f"was offered ({', '.join(offered)}).",
+                verbose,
+            )
+        return action if action in REVISER_ACTIONS else "keep"
 
     def give_up_without_reviser(note: str) -> None:
         """The last round failed: note it and end the loop, without a
@@ -547,7 +622,7 @@ def _proof_loop(
         attempt += 1
 
     def apply_revision(action: str, text: str, new_stmt: str, result: str,
-               kind: str, verdict: str) -> None:
+               kind: str, verdict: str, lemmas: List[str]) -> None:
         """Set up the next prover round from the reviser's decision on this
         one: result (of kind prev_kind), the verifier's verdict ("" when
         none ran), and the reviser's feedback, text. keep, or a decision
@@ -556,10 +631,13 @@ def _proof_loop(
         attempt at the earlier statement; the lemma keeps its id and its
         budget. new_lemma: the new statement replaces the target under the
         same id, with a fresh budget, and the prover is shown only the
-        feedback."""
+        feedback. In every case the next round's lemma window is `lemmas`,
+        the ones the reviser named, or the strategy's choice for none."""
         nonlocal target, prev_attempt, prev_kind, prev_statement, review
         nonlocal feedback, attempt, attempt_notes, last_code_runs, new_lemmas
+        nonlocal overflows, relied_on
         feedback = text
+        relied_on = list(lemmas)
         if action == "new_lemma" and new_stmt \
                 and not settings_mod.below(new_lemmas, ctx.settings.max_new_lemmas):
             ctx.ui.log(
@@ -579,6 +657,7 @@ def _proof_loop(
             target = {"id": lemma_id, "statement": new_stmt}
             prev_attempt = prev_kind = prev_statement = review = ""
             last_code_runs = []
+            overflows = 0
             attempt_notes = [
                 f"The reviser replaced the statement with a new lemma "
                 f"({settings_mod.of_limit(new_lemmas, ctx.settings.max_new_lemmas)})."
@@ -636,9 +715,10 @@ def _proof_loop(
         # land, changes it between rounds, and a lemma suspended since the
         # last round must not be offered to the prover in this one.
         suspended = dag.suspension().suspended
-        # The lemmas this prover round, and the reviser after it, are shown
-        # (strategies.py), chosen now.
-        strategies.for_prover(ctx, dag, suspended, str(target.get("statement") or ""))
+        # The lemmas this prover round is shown (strategies.py): only the
+        # ones the last reviser named, none at first; it finds the rest with
+        # the tools.
+        strategies.for_prover(ctx, relied_on)
         # Checkpoint: this prover round is now the resumable position, and
         # every step of it below publishes where it got to (stage, the
         # prover's output, each verdict). If the run is cancelled inside
@@ -656,6 +736,8 @@ def _proof_loop(
             "review": review,
             "feedback": feedback,
             "new_lemmas": new_lemmas,
+            "overflows": overflows,
+            "lemmas_relied_on": relied_on,
             "attempt_notes": attempt_notes,
             "last_result": last_result,
             "last_code_runs": last_code_runs,
@@ -748,7 +830,6 @@ def _proof_loop(
 
             def build_prover() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
                 return (
-                    f"Conjecture:\n{conjecture}\n\n"
                     f"Available proved lemmas:\n"
                     f"{json.dumps(prover_context(ctx, dag, suspended), indent=2)}"
                     f"{axiom_block}\n\n"
@@ -771,7 +852,6 @@ def _proof_loop(
             outcome = model_errors.ask(
                 ctx, "prover", prover_sys, build_prover, check,
                 parts={
-                    "the conjecture": conjecture,
                     "the axioms block": axiom_block,
                     "the lemma": json.dumps(target, indent=2),
                     "the previous attempt": previous,
@@ -826,6 +906,7 @@ def _proof_loop(
         rounds += 1
 
         if isinstance(reply, _Overflow):
+            overflows += 1
             # The prover exhausted the window and the compaction rescue
             # (bounded by llm.max_compaction_passes) could not finish it. The
             # partial work, compacted one last time (_check_prover_reply),
@@ -848,6 +929,14 @@ def _proof_loop(
                 give_up_without_reviser(
                     f"Prover attempt {attempt}: overflowed the context window.")
                 continue
+            offered = offered_actions(overflowed=True)
+            if not offered:
+                give_up_unsplit(
+                    f"Prover attempt {attempt}: overflowed the context window.")
+                break
+            rev_sys = reviser_system(reviser_sys, offered)
+            # The reviser is shown the lemmas the partial work relied on.
+            strategies.for_reviser(ctx, lemmas_relied_on(report) or [])
             ctx.ui.log(
                 f"Lemma {lemma_id} overflowed the context window after "
                 f"{compaction_passes(ctx)}; asking the reviser how to go on "
@@ -867,12 +956,12 @@ def _proof_loop(
                     f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
                     f"{reviser_axiom_block}\n\n"
                     f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
-                    f"{overflow_block}{new_lemma_note()}",
+                    f"{overflow_block}",
                     agent_tools(ctx, "reviser", dag, suspended),
                 )
             overflow_user, overflow_tools = _fit_prompt(
                 ctx,
-                "reviser", reviser_sys, build_overflow, verbose,
+                "reviser", rev_sys, build_overflow, verbose,
                 parts={
                     "the conjecture": conjecture,
                     "the axioms block": reviser_axiom_block,
@@ -883,7 +972,7 @@ def _proof_loop(
             answer = _reason_until_answered(
                 ctx,
                 should_stop, verbose,
-                reviser_sys, overflow_user, "reviser",
+                rev_sys, overflow_user, "reviser",
                 tools=overflow_tools,
             )
             if answer is None:
@@ -899,10 +988,9 @@ def _proof_loop(
                     "largest parts are logged above).",
                     verbose,
                 )
-            revision_res = _parse_reviser_decision(ctx, revision_text, verbose)
-            action = str(revision_res.get("action") or "").strip().lower()
-            if action not in ("keep", "revise_statement", "new_lemma"):
-                action = "keep"
+            revision_res = _parse_reviser_decision(
+                ctx, revision_text, verbose, offered)
+            action = chosen_action(revision_res, offered)
             attempt_notes.append(
                 f"Prover attempt {attempt}: overflowed the context window."
             )
@@ -910,7 +998,7 @@ def _proof_loop(
                 action,
                 str(revision_res.get("feedback") or "").strip(),
                 str(revision_res.get("new_statement") or "").strip(),
-                report, "partial", "",
+                report, "partial", "", _relied_on(revision_res),
             )
             continue
 
@@ -983,7 +1071,6 @@ def _proof_loop(
         # reasoning to the reviser; only a proof that survives all three
         # is accepted.
         verifier_user = (
-            f"Conjecture:\n{conjecture}\n\n"
             f"Cited results (statements of exactly the lemmas and "
             f"axioms the proof declares it used):\n"
             f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
@@ -993,9 +1080,10 @@ def _proof_loop(
         )
         steps = verifier_steps({"code": code})
 
-        def run_check() -> Tuple[Optional[str], bool, Optional[Tuple[int, str]]]:
+        def run_check() -> Tuple[Optional[str], bool, Optional[Tuple[int, str, str]]]:
             """The round's verifier checks: (the rejection's justification,
-            whether a stop came while waiting, the first missing verdict).
+            whether a stop came while waiting, the first missing verdict:
+            its step, justification and decision).
             Run again from the start on the fallback model when a
             verifier's call fails over (with_verifier_failover); the
             verdicts the verifiers' own model gave are then dropped by the
@@ -1026,7 +1114,7 @@ def _proof_loop(
             # A saved rejection (or missing verdict) settles the round as it
             # did when it came in; any other saved verdict stands in for its
             # verifier, and the rest run.
-            missing: Optional[Tuple[int, str]] = None
+            missing: Optional[Tuple[int, str, str]] = None
             for step, agent in enumerate(steps, 1):
                 prior = saved_verdicts.get(agent)
                 if prior is None:
@@ -1041,7 +1129,7 @@ def _proof_loop(
                     reject_just = justification
                     ctx.status(event=f"verifier {step}/{len(steps)} rejected")
                 elif decision != verdicts.ACCEPT and missing is None:
-                    missing = (step, justification)
+                    missing = (step, justification, decision)
             to_run = [] if reject_just is not None or missing is not None else [
                 agent for agent in steps if agent not in saved_verdicts
             ]
@@ -1116,7 +1204,7 @@ def _proof_loop(
                         reject_just = justification
                         break
                     if decision != verdicts.ACCEPT and missing is None:
-                        missing = (step, justification)
+                        missing = (step, justification, decision)
                         results.drain()
             return reject_just, stopped, missing
 
@@ -1127,12 +1215,28 @@ def _proof_loop(
         else:
             reject_just, stopped, missing = with_verifier_failover(
                 ctx, run_check, verbose)
-        if reject_just is None and missing is not None and not stopped:
-            step, reject_just = missing
+        no_verdict = reject_just is None and missing is not None
+        # A verifier that ran out of context, or whose prompt did not fit
+        # (verdicts.OVERFLOWS): an overflow, counted for
+        # run.split_after_overflows. Any other missing verdict is not.
+        verifier_overflow = no_verdict and missing[2] in verdicts.OVERFLOWS
+        if no_verdict and not stopped:
+            step, reject_just, _decision = missing
             ctx.status(event=f"verifier {step}/{len(steps)} gave no verdict")
         if stopped:
             # The top of the loop returns the published round as stopped.
             continue
+        if verifier_overflow:
+            overflows += 1
+            # What the reviser, and any next prover, is told in place of a
+            # verifier's reasons.
+            reject_just = (
+                "The verifier exhausted its token budget without reaching a "
+                "verdict; the proof is likely too long to review."
+                if missing[2] == verdicts.EXHAUSTED else
+                "The verifier's prompt did not fit its context window; the "
+                "proof and the results it cites are too long to review."
+            )
 
         if reject_just is None and not reported:
             # ---------------- Step 4: DAG update ----------------
@@ -1193,6 +1297,15 @@ def _proof_loop(
                 f"The prover's investigation of this lemma (reported not "
                 f"proved by the prover; not verified):\n{result}"
             )
+        elif verifier_overflow:
+            ctx.ui.log(
+                f"No verdict on {lemma_id}: a verifier ran out of context. "
+                f"Sending the proof to the reviser.",
+                verbose,
+            )
+            failure_block = (
+                f"The last proof of this lemma:\n{result}\n\n{reject_just}"
+            )
         else:
             ctx.ui.log(
                 f"Proof rejected for {lemma_id}. Sending the proof and the "
@@ -1205,18 +1318,26 @@ def _proof_loop(
                 f"Verifier's reasoning (why the proof failed):\n{reject_just}"
             )
 
+        offered = offered_actions(overflowed=verifier_overflow)
+        if not offered:
+            give_up_unsplit(failed_note)
+            break
+        rev_sys = reviser_system(reviser_sys, offered)
+        # The reviser is shown the lemmas the failed attempt cited.
+        strategies.for_reviser(ctx, list(cited_lemmas or []))
+
         def build_reviser() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
             return (
                 f"Conjecture:\n{conjecture}\n\n"
                 f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
                 f"{reviser_axiom_block}\n\n"
                 f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
-                f"{failure_block}{new_lemma_note()}",
+                f"{failure_block}",
                 agent_tools(ctx, "reviser", dag, suspended),
             )
         reviser_user, reviser_tools = _fit_prompt(
             ctx,
-            "reviser", reviser_sys, build_reviser, verbose,
+            "reviser", rev_sys, build_reviser, verbose,
             parts={
                 "the conjecture": conjecture,
                 "the axioms block": reviser_axiom_block,
@@ -1228,7 +1349,7 @@ def _proof_loop(
         answer = _reason_until_answered(
             ctx,
             should_stop, verbose,
-            reviser_sys, reviser_user, "reviser",
+            rev_sys, reviser_user, "reviser",
             tools=reviser_tools,
         )
         if answer is None:
@@ -1238,7 +1359,8 @@ def _proof_loop(
 
         revision_res: Dict[str, Any] = {}
         if revision_text:
-            revision_res = _parse_reviser_decision(ctx, revision_text, verbose)
+            revision_res = _parse_reviser_decision(
+                ctx, revision_text, verbose, offered)
         elif _revision_status == "too_large":
             # Not re-sent: the same prompt would not fit any better. The
             # prover's next round, a different prompt, goes ahead.
@@ -1256,15 +1378,14 @@ def _proof_loop(
             )
 
         # A decision with no usable action keeps the statement.
-        action = str(revision_res.get("action") or "").strip().lower()
-        if action not in ("keep", "revise_statement", "new_lemma"):
-            action = "keep"
+        action = chosen_action(revision_res, offered)
         attempt_notes.append(failed_note)
         apply_revision(
             action,
             str(revision_res.get("feedback") or "").strip(),
             str(revision_res.get("new_statement") or "").strip(),
             result, "investigation" if reported else "proof", reject_just or "",
+            _relied_on(revision_res),
         )
 
     return {

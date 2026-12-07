@@ -307,7 +307,7 @@ proofs run algebra_example --backend anthropic --model claude-opus-5-5 \
 A run need not use one model for everything: each agent role can be served
 by a model of its own — a strong hosted model for the prover and the
 verifiers, say, and a local one for planning and for copying prose into
-JSON. Routes live in the gitignored `.proofs-local.json` files, beside the
+JSON. Routes live in the `--settings` file, beside the
 [settings](#settings), as two keys (`proofs/llm/routing.py`):
 
 ```json
@@ -376,15 +376,13 @@ split, with verifiers routed to different models, is refused at startup.
 
 Routes are resolved key by key, the last of these that sets one winning:
 
-1. the workspace's `.proofs-local.json`;
-2. the conjecture's, `conjectures/NAME/.proofs-local.json`;
-3. `--host`/`--model` (with `--api-key`, `--backend`, `--ctx-budget`), which
+1. the `--settings` file;
+2. `--host`/`--model` (with `--api-key`, `--backend`, `--ctx-budget`), which
    describe one more model and make it the `default`;
-4. `--route ROLE=NAME`, repeatable, for this command only.
+3. `--route ROLE=NAME`, repeatable, for this command only.
 
-Within one file an exact role beats a glob; across layers the later one
-wins, whichever form either takes. A model entry is replaced whole by a
-later file's entry of the same name. So a command line from before routing
+Within one layer an exact role beats a glob; across layers the later one
+wins, whichever form either takes. So a command line from before routing
 works unchanged, a file that routes a `default` needs no server flags at
 all, and `--model` with a file that routes the prover elsewhere replaces
 every role but the prover's.
@@ -485,7 +483,7 @@ One command, twelve subcommands:
 | Subcommand | Takes | Does |
 | --- | --- | --- |
 | `proofs config KEY [VALUE]` | a config key, an optional value | Gets or sets the user's config, git-style: `user.id`, `user.name`, `user.email`. |
-| `proofs init [DIR]` | a directory (default `.`) | Makes `DIR` a proofs workspace: creates `DIR/conjectures/`, writes the `.proofs` marker (`format = 3`) and a `.proofs-local.json` holding the default code limits and run settings (and the model routes as blank fields to fill in), and writes or updates the proofs block of `DIR/.gitignore` (between `# >>> proofs >>>` and `# <<< proofs <<<`; lines outside it are never touched). Safe to re-run; refuses a `DIR` inside another workspace. |
+| `proofs init [DIR]` | a directory (default `.`) | Makes `DIR` a proofs workspace: creates `DIR/conjectures/`, writes the `.proofs` marker (`format = 3`), and writes or updates the proofs block of `DIR/.gitignore` (between `# >>> proofs >>>` and `# <<< proofs <<<`; lines outside it are never touched). Safe to re-run; refuses a `DIR` inside another workspace. |
 | `proofs new NAME` | a directory name | Lays out a blank conjecture, `conjectures/NAME/` under the workspace root: an empty `references/` directory, an empty `conjecture.md` and `comments.md`, and an `axioms.toml` holding only a comment on its format. Refuses a `NAME` that already exists. |
 | `proofs run DIR` | `DIR`, then the loop's options | Runs the proof loop on the conjecture. |
 | `proofs axioms lock\|update DIR` | `DIR` (`update`: `--yes`) | The maintainer's tool: pins `axioms.toml` in `axioms.lock`. `lock` takes new axioms only; `update` also edited and removed ones, after listing the lemmas they affect. See [Axioms](#axioms). |
@@ -500,7 +498,8 @@ One command, twelve subcommands:
 | `proofs prune DIR [--with-dependents]` | a conjecture directory | Removes every lemma whose refutation still counts, with its certificates and refutation files (and, with `--with-dependents`, everything citing it); compacts repaired lemmas to their current version and drops certificates that match no current hash; and clears scratch no run needs. See [Pruning](#pruning). |
 | `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts a format-2 workspace (`references.md`) to format 3 (axioms). A format-1 workspace needs proofs as of commit `3a912fd` first. See [Migrating an older workspace](#migrating-an-older-workspace). |
 | `proofs status DIR LEMMA_ID` | a conjecture, a lemma id | Lists the lemma's citation closure: each lemma's hash, stream file, valid certificates with how many times each was issued, and suspension; then whether the conjecture is settled. |
-| `proofs limits DIR` | a conjecture directory | Prints the [code limits](#limits) in effect on this machine and where each comes from. |
+| `proofs limits [--settings FILE]` | an optional settings file | Prints the [code limits](#limits) a run given the same `--settings` would use, and where each comes from. |
+| `proofs settings --template` | — | Prints a [settings file](#settings) holding every key: the code limits and run settings at their defaults, and the [model routes](#model-routing) as blank fields to fill in. Save it and pass it with `--settings`: `proofs settings --template > exp.json`. |
 | `proofs tools lock\|check DIR` | a conjecture directory | `lock`: the maintainer's tool — writes `tools.lock` from the conjecture's `flake.nix`. `check`: whether each declared tool is on PATH at its version, and whether the sandbox starts. See [Code tools](#code-tools-sage-python). |
 | `proofs export DIR [LEMMA_ID] [--user USER_ID] -o OUT_DIR [-n NAME] --format latex\|html\|png [--theme THEME] [--suspended]` | a conjecture, an optional lemma id or user, the output directory, an optional file name, the format | Writes the DAG into OUT_DIR as a LaTeX document in dependency order, an interactive citation graph, or a static image of it. Suspended lemmas are left out unless `--suspended` is given. |
 
@@ -586,7 +585,7 @@ proofs init
 # inside the workspace; a path (conjectures/algebra_example, /abs/path)
 # works too, and outside a workspace only a path does
 # --host and --model name the model every run, parse, verify and repair
-# talks to, unless .proofs-local.json routes one (see Model routing)
+# talks to, unless a --settings file routes one (see Model routing)
 proofs run algebra_example --host http://localhost:8081/v1 --model qwen3.8-27b
 proofs run algebra_example --host http://localhost:8081/v1 --model qwen3.8-27b --mode manual
 proofs run algebra_example --host http://localhost:8081/v1 --model qwen3.8-27b --parallel 2
@@ -601,10 +600,10 @@ proofs run algebra_example \
     --host https://generativelanguage.googleapis.com/v1beta/openai \
     --model YOUR_GEMINI_MODEL --api-key "$GEMINI_API_KEY"
 
-# with routes in .proofs-local.json, no server flags; --route changes one
+# with routes in a settings file, no server flags; --route changes one
 # role's model for one command
-proofs run algebra_example
-proofs run algebra_example --route prover=strong
+proofs run algebra_example --settings settings/strong.json
+proofs run algebra_example --settings settings/strong.json --route prover=strong
 
 # the maintainer, after editing axioms.toml: pin it, then commit both files
 proofs axioms lock algebra_example
@@ -647,7 +646,7 @@ server options.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `DIR` | — | The conjecture directory: a name under the workspace root's `conjectures/` holding a `conjecture.md`, or a path to it. Taken by `run` and `parse`. |
-| `--model NAME` | required unless routed | Sent as the `model` field of every request. On a hosted API, the model to use (e.g. `gpt-4o`); a llama-server ignores it and serves the model it loaded. Not what certificates record — see [Backend](#backend). With `--host`, it serves every role `.proofs-local.json` does not route elsewhere; with a routed `default`, neither is needed. See [Model routing](#model-routing). |
+| `--model NAME` | required unless routed | Sent as the `model` field of every request. On a hosted API, the model to use (e.g. `gpt-4o`); a llama-server ignores it and serves the model it loaded. Not what certificates record — see [Backend](#backend). With `--host`, it serves every role the `--settings` file does not route elsewhere; with a routed `default`, neither is needed. See [Model routing](#model-routing). |
 | `--host URL` | required unless routed | The API's base URL as its docs give it, version path included — nothing is appended but the route (`chat/completions`, `models`): `http://localhost:8080/v1` for a llama-server or vLLM, `https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, `https://generativelanguage.googleapis.com/v1beta/openai` for Gemini. A llama-server's `/props` is probed at the base without its final `/v1`. With `--backend anthropic` it defaults to `https://api.anthropic.com` (a host with or without its `/v1`). Given with `--model`. |
 | `--temperature T` | none | Sampling temperature for every call to the `--model` model. By default none is sent and the server's own applies, which is almost always right. A model in `llm.models` takes a `temperature` field instead. |
 | `--effort LEVEL` | none | Reasoning effort for every call to the `--model` model, where its API takes one — see [Model routing](#model-routing) for the levels. By default none is sent and the server's own applies. |
@@ -667,6 +666,7 @@ server options.
 | `--my-lemmas N` | ⌊`--window-size`/2⌋ | `--strategy recent`: how many of your own most recently proved lemmas the agents also see, overlap with `--lemmas-all` shown once. `-1` shows all. Also taken by `proofs repair`. |
 | `--tool-mode {auto,json}` | `auto` | How agents call tools such as `search_lemmas`. `auto` uses the server's native tool calling and falls back to a JSON protocol the first time the server refuses it (llama-server needs `--jinja` for native calls); `json` uses the protocol from the start. Also taken by `proofs repair`. |
 | `--tools LIST` | off | Let the prover and the reviser run code: a comma-separated list of tools the conjecture's `tools.lock` declares (`sage`, `python`), or `all`. The whole run is then sandboxed. See [Code tools](#code-tools-sage-python); with `--parallel`, see [Coding loops](#coding-loops). |
+| `--settings FILE` | none | A JSON [settings file](#settings), relative to the current directory or absolute: code limits, run settings and model routes, over the built-in defaults; every flag overrides it. Also taken by `verify`, `repair`, `library update`/`build` and `limits`. |
 | `--code-timeout`, `--code-memory`, `--code-loops`, `--code-threads`, `--code-max-tasks`, `--code-output-cap`, `--code-reserve-memory` | see `proofs limits` | Override one [code limit](#limits) for this run. |
 | `--unsandboxed-code` | off | Run code without the sandbox (where bubblewrap is unavailable). Scripts then run with your permissions, network and files. |
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
@@ -903,14 +903,10 @@ names it, so the resumed loop continues in it.
 
 #### Limits
 
-Limits describe the machine, not the conjecture, so they live in
-gitignored files, each a JSON object holding only the keys it overrides:
-`<workspace>/.proofs-local.json` for the machine (`proofs init` writes it
-with every key at its default), and `conjectures/NAME/.proofs-local.json`
-for one conjecture on it, which wins key by key (`conjectures/NAME/limits.json`,
-its older name for the limits alone, still works, below it). A `--code-*`
-flag beats them all for one run; `proofs limits NAME` prints what is in
-effect and where each value came from.
+Limits are set in the [settings file](#settings) a command is given with
+`--settings`, under their `code.*` keys, over the built-in defaults below;
+a `--code-*` flag beats both for one run. `proofs limits --settings FILE`
+prints what is in effect and where each value came from.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -1094,7 +1090,7 @@ For base `p` and `d` successful verification rounds for the cited lemma's
 **current hash**, the probability is `p^(-d)`. The initial acceptance counts
 as one round, not three or four agents. With the default `p=2`, the first
 chance is 1/2; after a second acceptance it is 1/4. Set
-`"run.citation_recheck_base": 1` in `.proofs-local.json` to always check,
+`"run.citation_recheck_base": 1` in the `--settings` file to always check,
 or `-1` to disable new selections. Axioms are not checked and
 rechecks do not trigger further sampling. Operator-written proofs,
 `proofs verify` and `proofs repair` do not initiate these checks.
@@ -1432,7 +1428,7 @@ proofs/
     locking.py         # the run lock
   workspace/
     config.py          # the user's global config (~/.config/proofs/config): user.id, user.name, user.email
-    settings.py        # the run's settings in the .proofs-local.json files (run.*, tools.*, llm.*)
+    settings.py        # the run's settings: defaults, the --settings file, flags (run.*, tools.*, llm.*)
     layout.py          # the workspace (init, root discovery, the .gitignore block), per-conjecture directories, prompt resolution
   loops/               # everything that calls a model
     reasoning.py       # reason() and extract(): one model call, the context-wall rescue
@@ -1502,7 +1498,6 @@ A workspace, as `proofs init` and `proofs new` lay it out:
 ```
 .proofs                # the workspace marker (format = 3)
 .gitignore             # your own rules, plus the proofs block proofs init writes
-.proofs-local.json     # gitignored: this machine's code limits, run settings and model routes, from proofs init
 conjectures/
   algebra_example/
     conjecture.md          # required: the statement
@@ -1517,8 +1512,6 @@ conjectures/
     comments.md            # optional, gitignored: this user's private notes for the planner
     flake.nix, flake.lock  # optional, committed: the maintainer's code tools
     tools.lock             # committed with them: the tools and versions runs may use
-    .proofs-local.json     # optional, gitignored: this machine's settings, limits and routes for this conjecture
-    limits.json            # optional, gitignored: the code limits alone (the older name)
     scratch/<user_id>/<run_id>/  # gitignored: the scripts of a run's live proof loops, one directory per agent
     code/<user_id>/<run_id>/       # committed: the scripts that proofs rest on, named by hash
     computations/<user_id>/<run_id>/000001.jsonl  # committed: each run's executions of them
@@ -1532,9 +1525,6 @@ directory, and is created if it is not there):
 
 - it creates `DIR/conjectures/`;
 - it writes `DIR/.proofs`, which records the layout version, `format = 3`;
-- it writes `DIR/.proofs-local.json`, this machine's [code limits](#limits)
-  and [run settings](#settings), set to the built-in defaults for you to
-  edit, and the [model routes](#model-routing) as blank fields to fill in;
 - it writes the proofs block of `DIR/.gitignore`: the rules that keep each
   user's local files — `references/`, `library/`, `comments.md`, checkpoints, lock and
   temp files, `.env` — out of git. The block sits between
@@ -1721,13 +1711,31 @@ re-run to continue.
 
 ### Settings
 
-The run's tunables live beside the code limits in the workspace's
-gitignored `.proofs-local.json` (`proofs init` writes every key at its
-default). A conjecture can override any of them on this machine in its own
-`conjectures/NAME/.proofs-local.json`, also gitignored, holding only the
-keys it changes; it wins key by key over the workspace's. Each key's flag
-beats both files for one command. The same files hold the
-[model routes](#model-routing). `proofs run`
+Each setting is resolved key by key: the built-in default, under the
+settings file the command is given with `--settings FILE`, under the
+key's flag for that command. Nothing is read unless named: without
+`--settings`, the defaults and flags alone apply. `FILE` is a path from
+the current directory, or an absolute one, to a JSON object holding only
+the keys it overrides, so you can keep several — one per machine, one per
+experiment — and swap them by naming another.
+`proofs settings --template > exp.json` writes one holding every key, to
+edit (a blank route or model field is unset, so it works as it stands):
+
+```json
+{
+  "run.max_proof_attempts": 5,
+  "tools.max_rounds": 12,
+  "code.memory": "32G",
+  "code.loops": 4,
+  "llm.models": {"local": {"host": "http://localhost:8081/v1", "model": "qwen3.8-27b"}},
+  "llm.routes": {"default": "local"}
+}
+```
+
+The same file holds the [code limits](#limits) (`code.*`) and the
+[model routes](#model-routing) (`llm.models`, `llm.routes`); an unknown key
+is refused. An API key is never read from it (name an environment variable
+with `api_key_env`), so a settings file holds no secret of its own. `proofs run`
 takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 `proofs repair` those, `--max-proof-attempts`, `--max-model-errors` and `--max-new-lemmas`. Every key but
 `run.max_rejected_lemmas` and `run.citation_recheck_base` takes `-1` for no limit, in the file or a flag

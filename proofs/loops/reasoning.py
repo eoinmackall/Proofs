@@ -464,14 +464,36 @@ COMPACT_SYSTEM = (
     "pass's summary is included, fold it in: the result must cover everything "
     "it covered, plus this part.\n\n"
     "Format (fill every section, 'none' where nothing applies):\n"
-    "## Goal\n[the task the trace was working on, in your own words]\n"
-    "## Progress\n### Done\n- [x] ...\n### In Progress\n- [ ] ...\n"
-    "### Blocked\n- ...\n## Key Decisions\n- **[decision]**: rationale\n"
-    "## Next Steps\n1. [what must happen next, starting exactly where the "
-    "trace stopped]\n## Critical Context\n- [definitions, facts, partial "
-    "results needed to continue]\n<cited-lemmas>\n[comma-separated lemma ids "
-    "the trace cited or used, or 'none']\n</cited-lemmas>"
+    "## Work established so far\n[exact statements of what the trace "
+    "established toward its task]\n"
+    "## Critical context\n[hard constraints, edge cases, or structural "
+    "insights the trace noticed]\n"
+    "## Next step\n[the single next step, starting where the trace "
+    "stopped]\n"
+    "<lemmas-relied-on>\n[comma-separated ids of the lemmas the established "
+    "work relies on, or 'none']\n</lemmas-relied-on>"
 )
+
+
+# The parts of a compaction summary code reads: the lemmas the established
+# work relies on (point the next pass's lemma list at them), and the work
+# itself (all of a recovery summary but that block).
+_RELIED_ON = re.compile(r"<lemmas-relied-on>(.*?)</lemmas-relied-on>", re.S)
+_ESTABLISHED = re.compile(
+    r"^## Work established so far[ \t]*\n(.*?)(?=^## |<lemmas-relied-on>|\Z)",
+    re.M | re.S)
+
+
+def lemmas_relied_on(summary: str) -> Optional[List[str]]:
+    """The lemma ids a summary's <lemmas-relied-on> block names, as written
+    (a short id is resolved where the lemmas are shown,
+    strategies.Window.shown); [] for 'none', None when there is no block or
+    no text."""
+    m = _RELIED_ON.search(summary or "")
+    if m is None:
+        return None
+    tokens = (t.strip(" .`'\"[]()") for t in re.split(r"[\s,;]+", m.group(1)))
+    return [t for t in tokens if t and t.lower() != "none"]
 
 
 def _split_inline_thinking(content: str, thinking: str) -> Tuple[str, str]:
@@ -674,6 +696,14 @@ def _resume_compacted(
     m = _model_for(ctx, role)
     answer = content
     summary = ""
+    # The prompt again with only the lemmas the summary relies on in full
+    # (prompts._fit_prompt registers it for the prover): user_prompt is the
+    # registered prompt plus what the call added after it (its tool
+    # results), which every rebuilt prompt keeps.
+    rebuild, added = None, ""
+    registered = ctx.loop.rebuild_with_lemmas.get(role)
+    if registered is not None and user_prompt.startswith(registered[0]):
+        rebuild, added = registered[1], user_prompt[len(registered[0]):]
 
     def _partial() -> Dict[str, str]:
         # The work-so-far for a caller to hand on: the running summary, the
@@ -686,25 +716,30 @@ def _resume_compacted(
         tail = answer[-COMPACT_TAIL_CHARS:]
         summary = _compact_trace(ctx, role, thinking, tail, verbose, summary)
 
+        task = user_prompt
+        relied_on = lemmas_relied_on(summary) if rebuild else None
+        if relied_on is not None:
+            task = rebuild(relied_on) + added
+            ctx.ui.log(f"  {role} continuation shows only the "
+                       f"{len(relied_on)} lemma(s) its summary relies on.",
+                       verbose)
         parts = [
-            user_prompt,
+            task,
             "---",
             "Your previous attempt at this task was cut off by the context "
             "limit.",
         ]
         if summary:
             parts += [
-                "Summary of your reasoning trace (what is established, where "
-                "it stopped, what it cited):",
-                summary,
+                "Summary of your reasoning trace:",
+                f"<compaction-summary>\n{summary}\n</compaction-summary>",
             ]
         if answer.strip():
             parts += [
-                "Your answer so far, verbatim, ending exactly where it was "
-                "cut off:",
+                "Your answer so far:",
                 answer,
-                "Resume from exactly that point and finish the answer. Do "
-                "not repeat anything already written.",
+                "Resume where it ends and finish the answer. Do not repeat "
+                "anything already written.",
             ]
         else:
             parts += [
@@ -722,7 +757,7 @@ def _resume_compacted(
         # them separate in the log.
         _ratio = m.backend.chars_per_token()
         ctx.ui.log(
-            f"  {role} continuation prompt: task~{int(len(user_prompt)/_ratio)}"
+            f"  {role} continuation prompt: task~{int(len(task)/_ratio)}"
             f" + summary~{int(len(summary)/_ratio)}"
             f" + answer~{int(len(answer)/_ratio)} tokens",
             verbose,
@@ -780,11 +815,12 @@ def _incomplete_report(
 
     The two bounded compaction passes left the last (cut-off) trace not yet
     summarised; fold it into the running summary the way a continuation pass
-    would have, and pair the summary with the verbatim partial answer. The
-    result is the prover's partial work: what the reviser reads, and what
-    the next prover round is shown when the reviser keeps or revises the
-    statement. Returns the report text, or "" when there is nothing to
-    report.
+    would have, and keep of it only what the reviser needs: the recovery
+    summary, its "Work established so far" verbatim and its
+    <lemmas-relied-on> block. The result is the prover's partial work: what
+    the reviser reads, and what the next prover round is shown when the
+    reviser keeps or revises the statement. Returns the report text, or ""
+    when there is nothing to report.
     """
     thinking = str(partial.get("thinking") or "")
     answer = str(partial.get("answer") or "")
@@ -795,20 +831,19 @@ def _incomplete_report(
         ctx,
         role, thinking, answer[-COMPACT_TAIL_CHARS:], verbose, summary,
     )
-    parts: List[str] = []
-    if summary.strip():
-        parts += [
-            "Summary of the reasoning trace (what was established, where it "
-            "stopped, what it cited):",
-            summary,
-        ]
-    if answer.strip():
-        parts += [
-            "The partial answer, verbatim, ending exactly where it was cut "
-            "off:",
-            answer,
-        ]
-    return "\n\n".join(parts)
+    # The recovery summary: the summary's "Work established so far",
+    # verbatim (the whole summary if it has no such section, the partial
+    # answer if there is no summary), and its <lemmas-relied-on> block.
+    m = _ESTABLISHED.search(summary)
+    work = (m.group(1) if m else summary).strip() or answer.strip()
+    if not work:
+        return ""
+    lines = ["<recovery-summary>", "## Work established so far", work]
+    relied = _RELIED_ON.search(summary)
+    if relied is not None:
+        lines.append(relied.group(0))
+    lines.append("</recovery-summary>")
+    return "\n".join(lines)
 
 
 # How the status board names a role (Context.status): the agent's prompt

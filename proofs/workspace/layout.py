@@ -8,9 +8,6 @@ directory to the first one with the marker (find_root()), the way git finds
 Layout:
 
     .proofs                        <- the marker: "format = 3"
-    .proofs-local.json             <- gitignored: this machine's code limits (limits.py), run
-                                      settings (settings.py) and model routes (llm/routing.py),
-                                      written by init
     .gitignore                     <- holds the proofs block (GITIGNORE_RULES)
     conjectures/
       algebra_example/
@@ -27,9 +24,6 @@ Layout:
         comments.md                <- optional, gitignored: this user's notes, passed to the planner
         flake.nix, flake.lock      <- optional, committed: the maintainer's code tools
         tools.lock                 <- committed with them: the tools runs may use (codetools.py)
-        .proofs-local.json         <- optional, gitignored: this machine's settings, limits and model
-                                      routes for this conjecture, over the workspace's (settings.py)
-        limits.json                <- optional, gitignored: the code limits alone, the older name (limits.py)
         scratch/<user_id>/<run_id>/  <- gitignored: the scripts of a run's live proof loops (run_code/files.py)
         code/<user_id>/<run_id>/   <- committed: the scripts cited proofs rest on (computations.py)
       some_other_problem/
@@ -66,16 +60,13 @@ Two decisions worth flagging, both changeable:
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import settings
 from .. import axioms as axioms_mod
 from .. import library as library_mod
-from ..tools.run_code import limits
 
 CONJECTURES_ROOT = "conjectures"
 # The marker file at a workspace's root, and the layout version it records.
@@ -169,12 +160,8 @@ conjectures/*/computations/*/*/*.tmp
 conjectures/*/refutations/.*.tmp
 conjectures/*/axioms.lock.*.tmp
 # Code tools (codetools.py, execution.py): every execution's script and
-# log, and the per-machine limits and settings — the machine's, never the
-# conjecture's. .proofs-local.json, unanchored, covers the workspace's and
-# every conjecture's.
+# log.
 conjectures/*/scratch/
-conjectures/*/limits.json
-.proofs-local.json
 conjectures/*/code/*/*/*.tmp
 # Never commit API keys (README "Backend": --api-key).
 .env
@@ -243,12 +230,10 @@ def update_gitignore(text: str) -> str:
 def init(directory: Path) -> Tuple[Path, bool]:
     """Lay out a proofs workspace at directory, for proofs init.
 
-    Creates directory and its conjectures/, writes the .proofs marker and
-    a .proofs-local.json holding the built-in code limits and run settings
-    (limits.DEFAULTS, settings.DEFAULTS) and the model routes as blank
-    fields to fill in (settings.ROUTING_TEMPLATE) when it is missing, and writes or updates the proofs block of its
-    .gitignore. Safe to re-run: an existing marker, limits file and
-    conjectures are left alone, and only the block is rewritten. A directory inside
+    Creates directory and its conjectures/, writes the .proofs marker, and
+    writes or updates the proofs block of its .gitignore. Safe to re-run:
+    an existing marker and conjectures are left alone, and only the block
+    is rewritten. A directory inside
     another workspace is refused — a nested workspace is almost certainly a
     mistake. Returns the root and whether it is inside a git repository.
     """
@@ -263,14 +248,6 @@ def init(directory: Path) -> Tuple[Path, bool]:
     marker = root / MARKER_FILENAME
     if not marker.is_file():
         marker.write_text(f"format = {WORKSPACE_FORMAT}\n", encoding="utf-8")
-    local = root / limits.LOCAL_FILENAME
-    if not local.exists():
-        local.write_text(
-            json.dumps({**limits.DEFAULTS, **settings.DEFAULTS,
-                        **settings.ROUTING_TEMPLATE}, indent=2)
-            + "\n",
-            encoding="utf-8",
-        )
     gitignore = root / ".gitignore"
     old = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
     new = update_gitignore(old)
@@ -367,8 +344,8 @@ def agents_dir() -> Path:
 def conjecture_dir(name: str, project_root: Optional[Path] = None) -> Path:
     """The absolute directory of the conjecture name names, in any form
     resolve() takes; ConjectureNotFound when it is not there or has no
-    conjecture.md. For what is read before the run's paths are (the
-    conjecture's .proofs-local.json)."""
+    conjecture.md. For checking the conjecture before the run's paths
+    are resolved."""
     stripped = name.rstrip("/\\") or name
     if is_bare_name(name):
         if project_root is None:

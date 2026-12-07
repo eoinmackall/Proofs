@@ -56,8 +56,9 @@ from .json_repair import parse_json_or_none
 from .mode import check_mode_toggle
 from . import strategies
 from .prompts import (
-    _build_comments_block, _build_axiom_blocks, _fit_prompt, agent_tools,
-    candidate, planner_dag_view, rejected_block, replan_note,
+    REVISER_ACTIONS, _build_comments_block, _build_axiom_blocks, _fit_prompt,
+    agent_tools, candidate, planner_dag_view, rejected_block, replan_note,
+    reviser_system,
 )
 from .citation_checks import recover_checks
 from .proof import run_proof_loop
@@ -1730,6 +1731,12 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     ]
     if empty:
         ctx.ui.log(f"Missing or empty prompt files: {', '.join(empty)}. Aborting.", verbose)
+        return ctx.dag
+    try:
+        # Its {{if ...}} markers are rendered per round; checked once here.
+        reviser_system(reviser_sys, REVISER_ACTIONS)
+    except ValueError as e:
+        ctx.ui.log(f"{e}. Aborting.", verbose)
         return ctx.dag
 
     axioms, axiom_block, planner_axiom_block, reviser_axiom_block = (

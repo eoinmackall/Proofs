@@ -88,6 +88,9 @@ REVISER_SCHEMA: Dict[str, Any] = {
         },
         "feedback": {"type": "string"},
         "new_statement": {"type": "string"},
+        # The proved lemmas the next prover round is shown in full (its
+        # whole lemma window); optional, none leaving the strategy to choose.
+        "lemmas_relied_on": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["action", "feedback", "new_statement"],
 }

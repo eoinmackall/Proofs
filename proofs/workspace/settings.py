@@ -1,20 +1,21 @@
-"""The run's tunables, per machine: the run.*, tools.* and llm.* keys of
-the .proofs-local.json files.
+"""The run's tunables: the run.*, tools.* and llm.* keys of a settings
+file.
 
 A setting is resolved key by key, the first of these that sets it winning:
 
-    flags                                   this command only (FLAGS names
-                                            each key's; cli/flags.py adds them)
-    conjectures/NAME/.proofs-local.json     this conjecture on this machine
-    <workspace>/.proofs-local.json          this machine
-    DEFAULTS                                built in
+    flags               this command only (FLAGS names each key's;
+                        cli/flags.py adds them)
+    --settings FILE     the settings file the command is given
+    DEFAULTS            built in
 
-The files are the ones the code limits live in (tools/run_code/limits.py
-reads their code.* keys); both are gitignored. proofs init writes the
-workspace's with every key at its default and the routing keys as blank
-fields to fill in (ROUTING_TEMPLATE), so the machine's settings are
-there to edit from the start; a conjecture's holds only the keys it
-overrides, and need not exist. The keys:
+Nothing is read unasked: a command without --settings runs on the
+built-in defaults and its flags. FILE is a path from the current
+directory, or an absolute one, to a JSON object holding only the keys it
+overrides, so several can be kept (per machine, per experiment) and
+swapped by naming another; proofs settings --template prints one holding
+every key, to start from (template()). The same file holds the code limits
+(tools/run_code/limits.py reads its code.* keys) and the model routes
+(below). The keys:
 
     run.max_iterations        loop iterations before the run stops; -1 runs
                               until the conjecture is settled or the run is
@@ -29,6 +30,12 @@ overrides, and need not exist. The keys:
     run.max_new_lemmas        times the reviser may replace a loop's lemma
                               with a new one (each replacement restarts the
                               prover rounds); 0 never
+    run.split_after_overflows overflows on one lemma (the prover, or a
+                              verifier, running out of context) after
+                              which a round that overflows may no longer be
+                              kept by the reviser: it must revise the
+                              statement or replace it with a new lemma.
+                              Counted since the lemma was last replaced
     run.max_rejected_lemmas   how many of the most recently rejected lemmas
                               the planner is shown
     run.max_loop_restarts     restarts in a row of a crashed
@@ -75,13 +82,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from ..llm.base import DEFAULT_CTX_BUDGET  # noqa: F401  (re-exported for the flags)
 from ..tools.run_code import limits
 
-LOCAL_FILENAME = limits.LOCAL_FILENAME
-
 DEFAULTS: Dict[str, int] = {
     "run.max_iterations": -1,
     "run.max_proof_attempts": 3,
     "run.max_model_errors": 3,
     "run.max_new_lemmas": 3,
+    "run.split_after_overflows": 1,
     "run.max_rejected_lemmas": 4,
     "run.max_loop_restarts": 3,
     "run.replan_every": 5,
@@ -101,14 +107,15 @@ MODELS_KEY = "llm.models"
 ROUTES_KEY = "llm.routes"
 ROUTING_KEYS = (MODELS_KEY, ROUTES_KEY)
 
-# The routing keys as proofs init writes them, to be filled in rather than
-# written from scratch: two models, one for any server (backend auto: a
-# llama-server is recognised by its probe) and one for an OpenAI-compatible
-# API with a key, and every route. Everything is blank, and llm/routing.py
-# reads a blank value as unset, so the file works untouched (with --host
-# and --model) until a model's fields are filled in and a route names it.
-# The routes are the roles of loops/reasoning.py's ROLES (verifier_* covers
-# every verifier), the two stages, default and fallback.
+# The routing keys as proofs settings --template writes them, to be filled
+# in rather than written from scratch: two models, one for any server
+# (backend auto: a llama-server is recognised by its probe) and one for an
+# OpenAI-compatible API with a key, and every route. Everything is blank,
+# and llm/routing.py reads a blank value as unset, so the file works
+# untouched (with --host and --model) until a model's fields are filled in
+# and a route names it. The routes are the roles of loops/reasoning.py's
+# ROLES (verifier_* covers every verifier), the two stages, default and
+# fallback.
 _BLANK_MODEL_FIELDS: Dict[str, Any] = {
     "host": "", "model": "", "api_key_env": "",
     "ctx_budget": None, "temperature": None, "effort": "",
@@ -138,6 +145,7 @@ FIELDS: Dict[str, str] = {
     "run.max_proof_attempts": "max_proof_attempts",
     "run.max_model_errors": "max_model_errors",
     "run.max_new_lemmas": "max_new_lemmas",
+    "run.split_after_overflows": "split_after_overflows",
     "run.max_rejected_lemmas": "max_rejected_lemmas",
     "run.max_loop_restarts": "max_loop_restarts",
     "run.replan_every": "replan_every",
@@ -173,6 +181,7 @@ class Settings:
     max_proof_attempts: int = DEFAULTS["run.max_proof_attempts"]
     max_model_errors: int = DEFAULTS["run.max_model_errors"]
     max_new_lemmas: int = DEFAULTS["run.max_new_lemmas"]
+    split_after_overflows: int = DEFAULTS["run.split_after_overflows"]
     max_rejected_lemmas: int = DEFAULTS["run.max_rejected_lemmas"]
     max_loop_restarts: int = DEFAULTS["run.max_loop_restarts"]
     replan_every: int = DEFAULTS["run.replan_every"]
@@ -193,8 +202,9 @@ class Settings:
     my_lemmas: Optional[int] = None
     # How agents call tools: "auto" or "json" (see --tool-mode).
     tool_mode: str = DEFAULT_TOOL_MODE
-    # The routing keys as each file holds them, lowest layer first, as
-    # (source, value) pairs: llm/routing.py combines them. The context
+    # The routing keys as the settings file holds them (none without
+    # one), as (source, value) pairs: llm/routing.py combines them with
+    # the backend flags. The context
     # budget is each model's own (llm.routing.Model.ctx_budget).
     model_layers: List[Tuple[str, Any]] = field(default_factory=list)
     route_layers: List[Tuple[str, Any]] = field(default_factory=list)
@@ -213,6 +223,7 @@ FLAGS: Dict[str, str] = {
     "run.max_proof_attempts": "--max-proof-attempts",
     "run.max_model_errors": "--max-model-errors",
     "run.max_new_lemmas": "--max-new-lemmas",
+    "run.split_after_overflows": "--split-after-overflows",
     "run.max_rejected_lemmas": "--max-rejected-lemmas",
     "run.max_loop_restarts": "--max-loop-restarts",
     "run.replan_every": "--replan-every",
@@ -288,7 +299,8 @@ def of_limit(n: int, limit: int) -> str:
 
 
 class SettingsError(Exception):
-    """The file is unreadable, or a value is not usable."""
+    """The settings file is missing or unreadable, or a value is not
+    usable."""
 
 
 def _parse(key: str, value: Any) -> int:
@@ -310,66 +322,51 @@ def _parse(key: str, value: Any) -> int:
 
 
 def read(path: Path) -> Dict[str, Any]:
-    """The settings and routing keys a .proofs-local.json holds, {} when
-    there is no file. Its code.* keys are limits.py's; any other key is an
-    error."""
+    """The settings and routing keys a settings file holds. Its code.*
+    keys are limits.py's; any other key is an error, and so is a missing
+    file: one is read only when a command is given it."""
     if not path.is_file():
-        return {}
+        raise SettingsError(f"{limits.label(path)}: no such settings file")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        raise SettingsError(f"{path} is not readable: {e}") from e
+        raise SettingsError(f"{limits.label(path)} is not readable: {e}") from e
     if not isinstance(data, dict):
-        raise SettingsError(f"{path} must hold a JSON object")
+        raise SettingsError(f"{limits.label(path)} must hold a JSON object")
     unknown = sorted(k for k in data
                      if k not in DEFAULTS and k not in ROUTING_KEYS
                      and not k.startswith("code."))
     if unknown:
         raise SettingsError(
-            f"{path}: unknown key(s) {', '.join(unknown)}; the keys are "
-            f"{' '.join(KEYS + ROUTING_KEYS)} and the code.* limits"
+            f"{limits.label(path)}: unknown key(s) {', '.join(unknown)}; the "
+            f"keys are {' '.join(KEYS + ROUTING_KEYS)} and the code.* limits"
         )
     return {k: v for k, v in data.items()
             if k in DEFAULTS or k in ROUTING_KEYS}
 
 
-def local_files(
-    workspace_root: Optional[Path], conjecture_dir: Optional[Path],
-) -> List[Tuple[str, Path]]:
-    """The .proofs-local.json files a command reads, lowest layer first,
-    each with the name messages give it: its path from the workspace root
-    when it is under one."""
-    paths = []
-    if workspace_root is not None:
-        paths.append(workspace_root / LOCAL_FILENAME)
-    if conjecture_dir is not None:
-        paths.append(conjecture_dir / LOCAL_FILENAME)
-    files = []
-    for p in paths:
-        label = str(p)
-        if workspace_root is not None:
-            try:
-                label = str(p.relative_to(workspace_root))
-            except ValueError:
-                pass
-        files.append((label, p))
-    return files
+def template() -> Dict[str, Any]:
+    """A settings file holding every key: the code limits and the run's
+    settings at their built-in defaults, and the routing keys as blank
+    fields to fill in (ROUTING_TEMPLATE). proofs settings --template
+    prints it, to be saved, edited and passed with --settings."""
+    return {**limits.DEFAULTS, **DEFAULTS, **ROUTING_TEMPLATE}
 
 
 def resolve(
-    workspace_root: Optional[Path],
+    settings_file: Optional[Path] = None,
     flags: Optional[Mapping[str, Any]] = None,
-    conjecture_dir: Optional[Path] = None,
 ) -> Settings:
-    """The settings in effect (see the module docstring). flags maps a key
-    to the value a flag gave, None for a flag not passed; conjecture_dir,
-    when given, adds its .proofs-local.json above the workspace's."""
+    """The settings in effect (see the module docstring): the defaults,
+    under settings_file (--settings) when given, under flags, which maps a
+    key to the value a flag gave, None for a flag not passed."""
     values: Dict[str, int] = {}
-    layers = [("default", DEFAULTS)]
+    layers: List[Tuple[str, Mapping[str, Any]]] = [("default", DEFAULTS)]
     model_layers: List[Tuple[str, Any]] = []
     route_layers: List[Tuple[str, Any]] = []
-    for label, path in local_files(workspace_root, conjecture_dir):
-        data = read(path)
+    if settings_file is not None:
+        label = limits.label(settings_file)
+        data = read(settings_file)
         layers.append((label, {k: v for k, v in data.items() if k in DEFAULTS}))
         if MODELS_KEY in data:
             model_layers.append((label, data[MODELS_KEY]))

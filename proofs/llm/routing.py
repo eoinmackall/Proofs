@@ -2,7 +2,7 @@
 
 A command may talk to several models. Which one a call goes to is decided
 by its role — the agent making it: planner, prover, verifier_1, ... —
-through a routing table built from two keys of .proofs-local.json:
+through a routing table built from two keys of the --settings file:
 
     "llm.models": {
         "local":  {"host": "http://localhost:8080/v1", "model": "qwen3-32b"},
@@ -27,7 +27,7 @@ takes none), effort (how hard a reasoning model thinks, where the API
 takes it: EFFORTS lists each backend's levels; by default none is sent)
 and api_key_env, the name of the environment variable that holds its API
 key. A key itself is never read
-from a file: a gitignored file is still one `git add -f`, backup or
+from a file: a settings file is one `git add`, backup or
 tarball away from being shared, so a file that holds one is refused.
 
 A route maps a role, or a glob over the roles (verifier_*), to a model's
@@ -36,9 +36,10 @@ name. "default" serves every role nothing else routes.
 A blank value ("" or null) is unset: a blank field of a model entry is
 left out, a model entry with nothing but its backend filled in defines no
 model (and routing a role to it is an error), and a blank route routes
-nothing. proofs init writes the file that way, every route and two model
-entries present but blank (settings.ROUTING_TEMPLATE), so the file works
-as it stands and is filled in rather than written from scratch. Two stages can be
+nothing. proofs settings --template writes the routing keys that way,
+every route and two model entries present but blank
+(settings.ROUTING_TEMPLATE), so its file works as it stands and is filled
+in rather than written from scratch. Two stages can be
 routed apart from their role: "extract", the schema extraction that copies
 a role's prose into JSON, and "compact", the summarising pass of a call
 that hit the context wall; unrouted, each goes to its role's model.
@@ -52,16 +53,15 @@ backend flags at all.
 The layers, lowest first; each route and each model name is resolved on
 its own, and the last layer that sets it wins:
 
-    <workspace>/.proofs-local.json
-    conjectures/NAME/.proofs-local.json
+    the --settings file
     the backend flags, then --route
 
 Within one layer an exact role beats a glob; across layers the later layer
-wins, whichever form either takes (a conjecture's "verifier_*" overrides
-the workspace's "verifier_1"). "default" is layered the same way: a
-conjecture's default replaces the workspace's, but no default reaches a
-role that some layer routes. A model entry is replaced whole, never merged
-field by field.
+wins, whichever form either takes (--route verifier_*=NAME overrides the
+file's "verifier_1"). "default" is layered the same way: the flags'
+default replaces the file's, but no default reaches a role that some
+layer routes. A model entry is replaced whole, never merged field by
+field.
 
 With --with-fallback, a call whose model cannot serve it — its quota or
 credit used up, or no answer after the loops' retries — is sent again to
@@ -589,7 +589,7 @@ class Models:
                      else f"no model for {', '.join(unrouted)}")
             raise RoutingError(
                 f"{which}: pass --host and --model, or route a default in "
-                f".proofs-local.json (llm.routes.default)")
+                f"the --settings file (llm.routes.default)")
         resolved = {r: routes.get(r, default) for r in roles}
         stage_routes = {s: routes[s] for s in STAGES if s in routes}
         checked = [*resolved.values(), *stage_routes.values()]

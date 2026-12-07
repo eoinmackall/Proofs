@@ -5,7 +5,9 @@ agents are shown the proved lemmas."""
 from __future__ import annotations
 
 import argparse
+import os
 
+from pathlib import Path
 from typing import Iterable
 
 from ..llm import routing
@@ -32,6 +34,11 @@ _SETTINGS_HELP = {
     "run.max_new_lemmas":
         "How many times the reviser may replace a loop's lemma with a new "
         "one, each replacement restarting the prover rounds; 0 never",
+    "run.split_after_overflows":
+        "Overflows on one lemma (the prover, or a verifier, running out of "
+        "context) after which the reviser may no longer keep a round that "
+        "overflows: it must revise the statement or replace it with a new "
+        "lemma",
     "run.max_rejected_lemmas":
         "How many of the most recently rejected lemmas (lemmas that went "
         "through every prover round unproved) the planner is shown",
@@ -82,14 +89,38 @@ def _temperature(text: str) -> float:
     return value
 
 
+def _settings_file(text: str) -> Path:
+    """--settings's value: a file, from the current directory or absolute,
+    kept absolute so it names the same file wherever it is read."""
+    path = Path(os.path.abspath(os.path.expanduser(text)))
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"{text}: no such file")
+    return path
+
+
+def add_settings_file_flag(parser: argparse.ArgumentParser) -> None:
+    """--settings FILE: the settings file for this command (code limits,
+    run settings, model routes), between the built-in defaults and the
+    command's flags. Read back as args.settings, None when not passed."""
+    parser.add_argument(
+        "--settings", type=_settings_file, default=None, metavar="FILE",
+        help="A JSON settings file, relative to the current directory or "
+             "absolute, holding only the keys it overrides: code limits "
+             "(code.*), run settings (run.*, tools.*, llm.*) and model "
+             "routes (llm.models, llm.routes). It overrides the built-in "
+             "defaults, and flags override it. Without it, the defaults "
+             "and flags alone apply.",
+    )
+
+
 def add_backend_flags(parser: argparse.ArgumentParser) -> None:
     """--host, --api-key, --model, --backend, --ctx-budget, --temperature,
     --effort and --route: which models the command talks to, over which
     dialect, with how large a budget per call.
     Taken by proofs run, parse, verify and repair; model_flags reads them
     back. The first five describe one model, the default route; the
-    .proofs-local.json files can route roles to others (llm/routing.py),
-    and a file that routes a default makes them optional."""
+    --settings file can route roles to others (llm/routing.py), and one
+    that routes a default makes them optional."""
     parser.add_argument(
         "--host", default=None,
         help="The API's base URL as its docs give it, version path "
@@ -100,7 +131,7 @@ def add_backend_flags(parser: argparse.ArgumentParser) -> None:
              "https://generativelanguage.googleapis.com/v1beta/openai for "
              "Gemini. With --backend anthropic it defaults to "
              "https://api.anthropic.com. Needed with --model, unless "
-             ".proofs-local.json routes a default model "
+             "the --settings file routes a default model "
              "(llm.routes.default).",
     )
     parser.add_argument(
@@ -115,7 +146,7 @@ def add_backend_flags(parser: argparse.ArgumentParser) -> None:
         "--model", default=None,
         help="Model name: the --alias llama-server was launched with, or the "
              "provider's model id (e.g. gpt-4o). With --host, it serves "
-             "every role .proofs-local.json does not route elsewhere.",
+             "every role the --settings file does not route elsewhere.",
     )
     parser.add_argument(
         "--backend", choices=routing.BACKENDS, default=None,
@@ -278,8 +309,8 @@ def add_lemma_window_flags(parser: argparse.ArgumentParser) -> None:
 
 def add_settings_flags(parser: argparse.ArgumentParser,
                        keys: Iterable[str] = settings_mod.KEYS) -> None:
-    """A flag for each of keys (settings_mod.FLAGS), overriding
-    .proofs-local.json for this command; settings_mod.flag_values reads
+    """A flag for each of keys (settings_mod.FLAGS), overriding the
+    --settings file for this command; settings_mod.flag_values reads
     them back. Every one but --max-rejected-lemmas takes -1, no limit."""
     for key in keys:
         parser.add_argument(
@@ -288,7 +319,6 @@ def add_settings_flags(parser: argparse.ArgumentParser,
             help=f"{_SETTINGS_HELP[key]}"
                  + ("" if key in settings_mod.BOUNDED or key in ("run.max_iterations", "run.citation_recheck_base")
                     else "; -1 for no limit")
-                 + f" (default: {key} in the conjecture's or the "
-                 f"workspace's {settings_mod.LOCAL_FILENAME}, "
+                 + f" (default: {key} in the --settings file, "
                  f"{settings_mod.DEFAULTS[key]} built in)",
         )

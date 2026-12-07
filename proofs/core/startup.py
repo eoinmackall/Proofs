@@ -98,8 +98,8 @@ The server is stateless, so a truncated exchange — prompt, thinking trace,
 answer-so-far, summing to about ctx_budget — cannot be re-sent whole. reason()
 therefore gets pi-style compaction rescues before reporting "ceiling":
 the thinking trace (scratch, regenerable) is summarised into a structured
-summary — Goal, Progress, Key Decisions, Next Steps, Critical Context, plus
-a <cited-lemmas> tracking block — in chunked passes if it is big; the task
+summary — Work established so far, Critical context, Next step, plus a
+<lemmas-relied-on> block — in chunked passes if it is big; the task
 prompt and the answer written so far are kept verbatim, the answer ending
 exactly where it was cut; and the model is asked to resume from the cut with
 the whole headroom of the now-smaller prompt. A continuation that hits the
@@ -214,7 +214,8 @@ from typing import List, Optional
 from .. import llm
 from ..axioms import AxiomsError
 from ..cli.flags import (
-    add_backend_flags, add_lemma_window_flags, add_settings_flags,
+    add_backend_flags, add_lemma_window_flags, add_settings_file_flag,
+    add_settings_flags,
     add_tool_flags, model_flags,
 )
 from ..loops.mode import DEFAULT_MODE, HOTKEY_KEYS
@@ -275,6 +276,7 @@ def main(
              f"root's {workspace.CONJECTURES_ROOT}/, or a path to it "
              "(required)",
     )
+    add_settings_file_flag(parser)
     add_settings_flags(parser)
     which = parser.add_mutually_exclusive_group()
     which.add_argument(
@@ -332,15 +334,14 @@ def main(
     ctx.ui, ui_note = live.choose(args.ui, args.verbose)
     if ui_note:
         ctx.ui.log(f"note: {ui_note}", err=True)
-    # The settings first: flags over the conjecture's .proofs-local.json
-    # over the workspace's over the defaults — so the conjecture's
-    # directory before them, and the model routing, which is checked
-    # (offline) before anything slow: a typo in a route is reported before
-    # the sandbox relaunch and the probes.
+    # The settings first: flags over the --settings file over the
+    # defaults (the conjecture checked before them) — and the model routing, which is checked (offline) before
+    # anything slow: a typo in a route is reported before the sandbox
+    # relaunch and the probes.
     try:
-        conjecture_dir = workspace.conjecture_dir(args.conjecture, root)
+        workspace.conjecture_dir(args.conjecture, root)
         ctx.settings = settings_mod.resolve(
-            root, settings_mod.flag_values(args), conjecture_dir)
+            args.settings, settings_mod.flag_values(args))
         models = build_models(ctx.settings, model_flags(args))
     except (workspace.ConjectureNotFound, settings_mod.SettingsError,
             llm.RoutingError) as e:

@@ -160,7 +160,7 @@ proofs new parity</code></pre>
           A workspace can hold many conjectures. A bare name such as <code>parity</code> means <code>conjectures/parity</code> under the root, even if you run the command from a subdirectory. A path is relative to your shell as usual: from inside <code>conjectures/parity/</code>, <code>proofs run .</code> targets the same conjecture as <code>proofs run parity</code>. Outside the workspace, give the path to the conjecture directory or change back into the workspace before using a name.
         </p>
         <ul>
-          <li><strong>Once per workspace:</strong> <code>proofs init [DIR]</code> creates the root (current directory if omitted), the <code>.proofs</code> marker (<code>format = 3</code>), <code>conjectures/</code>, and a gitignored <code>.proofs-local.json</code> for this machine. Running it again at the root keeps your settings and conjectures and refreshes only the managed block of <code>.gitignore</code>. Don’t initialize a second workspace inside the first.</li>
+          <li><strong>Once per workspace:</strong> <code>proofs init [DIR]</code> creates the root (current directory if omitted), the <code>.proofs</code> marker (<code>format = 3</code>), and <code>conjectures/</code>. Running it again at the root keeps your conjectures and refreshes only the managed block of <code>.gitignore</code>. Don’t initialize a second workspace inside the first.</li>
           <li><strong>Once per problem:</strong> <code>proofs new NAME</code> creates a new directory with an empty <code>conjecture.md</code>. This is the only file you need to fill in. <code>comments.md</code> is for private hints; <code>references/</code> is for your own source material, and <code>axioms.toml</code> (initially just a comment) for results proofs may cite without proving. The <a href="reference.html#layout">rest of the directory layout</a> fills in as the run produces results.</li>
         </ul>
         <p>
@@ -193,9 +193,9 @@ proofs run parity --backend anthropic --model claude-opus-4-6 \
           <li><strong>Tuning calls:</strong> Start with the server’s defaults. Use <code>--effort</code> only with a level supported by your model, and <code>--temperature</code> only on non-Anthropic backends. See <a href="reference.html#cli-flags">CLI Flags</a> for the options.</li>
         </ul>
 
-        <h3>Role-based model routing (<code>.proofs-local.json</code>)</h3>
+        <h3>Role-based model routing (<code>--settings</code>)</h3>
         <p>
-          To stop retyping flags, edit the workspace’s <code>.proofs-local.json</code>. Under <code>"llm.models"</code>, fill in the <code>host</code> and <code>model</code> of the <code>local</code> entry. Under <code>"llm.routes"</code>, set <code>"default": "local"</code>. Now <code>proofs run parity</code> uses that endpoint. For a hosted OpenAI-compatible service, fill in <code>openai_compatible</code> instead, including <code>api_key_env</code>, and make it the default. Unused entries and routes can stay blank.
+          To stop retyping flags, write a settings file with <code>proofs settings --template &gt; local.json</code> and pass it with <code>--settings</code>. Under <code>"llm.models"</code>, fill in the <code>host</code> and <code>model</code> of the <code>local</code> entry. Under <code>"llm.routes"</code>, set <code>"default": "local"</code>. Now <code>proofs run parity --settings local.json</code> uses that endpoint. For a hosted OpenAI-compatible service, fill in <code>openai_compatible</code> instead, including <code>api_key_env</code>, and make it the default. Unused entries and routes can stay blank. Keep one file per setup and swap them by naming another.
         </p>
         <p>
           You can give particular jobs a different model. Below are the two routing keys for a setup where a local model plans and a hosted model writes and checks proofs. <code>extract</code> converts an ill-formatted reply to JSON; <code>compact</code> summarizes reasoning when a reply runs out of room. Unless routed separately, these stages use the role’s own model.

@@ -2,24 +2,16 @@
 
 A limit is resolved key by key, the first of these that sets it winning:
 
-    --code-* flags                          this command only
-    conjectures/NAME/.proofs-local.json     this conjecture on this machine
-    conjectures/NAME/limits.json            the same, its older name
-    <workspace>/.proofs-local.json          this machine
-    DEFAULTS                                built in
+    --code-* flags          this command only
+    --settings FILE         the settings file the command is given
+    DEFAULTS                built in
 
-Every file is gitignored: limits describe the machine a run is on, not
-the conjecture, so they are never shared. Each is a JSON object holding
-only the keys it overrides, named the way config.py names its keys (the
-.proofs-local.json files also hold the run's settings,
-workspace/settings.py, under their own run.*, tools.* and llm.* keys):
+No file is read unasked. The settings file is a JSON object holding only
+the keys it overrides, named the way config.py names its keys; it also
+holds the run's settings (workspace/settings.py) under their own run.*,
+tools.* and llm.* keys, of which this module reads none:
 
     {"code.memory": "32G", "code.loops": 4}
-
-so the per-conjecture file starts empty and stays small, and a change to
-the workspace file reaches every conjecture that does not override it.
-proofs init writes the workspace file with every key at its DEFAULTS
-value, so the machine's limits are there to edit from the start.
 
 The keys:
 
@@ -63,9 +55,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-LOCAL_FILENAME = ".proofs-local.json"     # at the workspace root, and in a conjecture directory
-CONJECTURE_FILENAME = "limits.json"       # in a conjecture directory
-
 DEFAULTS: Dict[str, Any] = {
     "code.timeout": 600,
     "code.memory": "8G",
@@ -83,7 +72,17 @@ _UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 
 
 class LimitsError(Exception):
-    """A limits file is unreadable, or a value is not usable."""
+    """The settings file is missing or unreadable, or a value is not
+    usable."""
+
+
+def label(path: Path) -> str:
+    """A settings file's name in messages: its path from the current
+    directory when it is under it, else the path as it stands."""
+    try:
+        return str(Path(path).relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
 
 
 def parse_size(value: Any) -> int:
@@ -143,7 +142,7 @@ class Limits:
     max_tasks: int
     output_cap: int
     reserve_memory: int
-    # key -> where its value came from: "default", a file path, or "flag".
+    # key -> where its value came from: "default", the settings file, or "flag".
     sources: Mapping[str, str]
 
     def value(self, key: str) -> int:
@@ -159,54 +158,38 @@ class Limits:
         return "\n".join(lines)
 
 
-def _read(path: Path, shared: bool = False) -> Dict[str, Any]:
-    """A limits file's object, {} when it is not there. shared: a
-    .proofs-local.json, which also holds the run's settings
-    (workspace/settings.py) — only its code.* keys are limits."""
+def _read(path: Path) -> Dict[str, Any]:
+    """The code.* keys of a settings file; a missing file is an error,
+    since one is read only when a command is given it."""
     if not path.is_file():
-        return {}
+        raise LimitsError(f"{label(path)}: no such settings file")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        raise LimitsError(f"{path} is not a readable limits file: {e}") from e
+        raise LimitsError(f"{label(path)} is not a readable settings file: {e}") from e
     if not isinstance(data, dict):
-        raise LimitsError(f"{path} must hold a JSON object")
-    if shared:
-        data = {k: v for k, v in data.items() if k.startswith("code.")}
+        raise LimitsError(f"{label(path)} must hold a JSON object")
+    data = {k: v for k, v in data.items() if k.startswith("code.")}
     unknown = sorted(set(data) - set(KEYS))
     if unknown:
         raise LimitsError(
-            f"{path}: unknown key(s) {', '.join(unknown)}; the keys are "
-            f"{' '.join(KEYS)}"
+            f"{label(path)}: unknown key(s) {', '.join(unknown)}; the code "
+            f"limits are {' '.join(KEYS)}"
         )
     return data
 
 
 def resolve(
-    workspace_root: Optional[Path],
-    conjecture_dir: Optional[Path],
+    settings_file: Optional[Path] = None,
     flags: Optional[Mapping[str, Any]] = None,
 ) -> Limits:
-    """The limits in effect, key by key (see the module docstring). flags
-    maps a key to the value a --code-* flag gave, None for a flag not
-    passed."""
+    """The limits in effect, key by key (see the module docstring): the
+    defaults, under settings_file (--settings) when given, under flags,
+    which maps a key to the value a --code-* flag gave, None for a flag
+    not passed."""
     layers: List[Tuple[str, Mapping[str, Any]]] = [("default", DEFAULTS)]
-    def label(p: Path) -> str:
-        if workspace_root is not None:
-            try:
-                return str(p.relative_to(workspace_root))
-            except ValueError:
-                pass
-        return str(p)
-
-    if workspace_root is not None:
-        p = workspace_root / LOCAL_FILENAME
-        layers.append((label(p), _read(p, shared=True)))
-    if conjecture_dir is not None:
-        p = conjecture_dir / CONJECTURE_FILENAME
-        layers.append((label(p), _read(p)))
-        p = conjecture_dir / LOCAL_FILENAME
-        layers.append((label(p), _read(p, shared=True)))
+    if settings_file is not None:
+        layers.append((label(settings_file), _read(settings_file)))
     if flags:
         layers.append(("flag", {k: v for k, v in flags.items() if v is not None}))
     values: Dict[str, int] = {}

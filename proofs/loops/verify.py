@@ -332,7 +332,6 @@ def review_stored(
         )
 
     verifier_user = (
-        f"Conjecture:\n{conjecture_text}\n\n"
         "Cited results (statements of exactly the lemmas and axioms "
         "the proof declares it used):\n"
         f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axioms, axioms), indent=2)}\n\n"
@@ -481,6 +480,7 @@ def _verify_session(
     parser: argparse.ArgumentParser,
     parallel: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
+    settings_file: Optional[Path] = None,
     roles: Sequence[str] = VERIFIER_ROLES,
 ) -> None:
     """The shared setup of proofs verify and proofs repair: the backend
@@ -495,18 +495,17 @@ def _verify_session(
     The certificates and refutations this session writes name the model
     _recorded_model() reports for the verifiers, not the request.
     model_flags is the command's backend flags (cli/flags.py, model_flags),
-    routed with the .proofs-local.json files (loops/models.py). parallel
+    routed with the --settings file (loops/models.py). parallel
     is --parallel: how many of a lemma's verifiers run at once.
     settings_flags is settings_mod.flag_values of the command's args: the
-    settings flags passed, over the .proofs-local.json files. roles are
+    settings flags passed, over settings_file (--settings, None when not
+    passed), over the built-in defaults. roles are
     the roles the command calls, whose models are connected: the
     verifiers for proofs verify; repair adds the prover and the reviser.
     """
     conjecture = Path(conjecture_dir).resolve()
     try:
-        ctx.settings = settings_mod.resolve(
-            workspace.find_root(conjecture), settings_flags, conjecture,
-        )
+        ctx.settings = settings_mod.resolve(settings_file, settings_flags)
         models_mod.connect(ctx, ctx.settings, model_flags, verbose, roles)
     except (settings_mod.SettingsError, llm.RoutingError,
             llm.ProbeError) as e:
@@ -536,6 +535,7 @@ def verify_entry(
     code: Optional[Code] = None,
     parallel: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
+    settings_file: Optional[Path] = None,
 ) -> int:
     """proofs verify NAME LEMMA_ID [--full]: the three verifier checks on
     the stored proof of a lemma that is already in the DAG, with the
@@ -562,6 +562,7 @@ def verify_entry(
         conjecture_dir=root, user_id=user_id, model_flags=model_flags,
         verbose=verbose, parser=parser, parallel=parallel,
         settings_flags=settings_flags,
+        settings_file=settings_file,
     )
     dag = ctx.dag
     if lemma_id not in dag.lemmas:
@@ -626,6 +627,7 @@ def verify_uncertified_entry(
     code: Optional[Code] = None,
     parallel: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
+    settings_file: Optional[Path] = None,
 ) -> int:
     """proofs verify NAME --uncertified: bring back, from the roots up,
     every suspended lemma that only a verification stands between and the
@@ -654,6 +656,7 @@ def verify_uncertified_entry(
         conjecture_dir=root, user_id=user_id, model_flags=model_flags,
         verbose=verbose, parser=parser, parallel=parallel,
         settings_flags=settings_flags,
+        settings_file=settings_file,
     )
     name = Path(ctx.paths.conjecture_root).name
     kinds = suspension_kinds(ctx.dag)

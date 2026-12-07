@@ -240,13 +240,17 @@ def outer_argv(
     readable: Iterable[Path],
     command: Sequence[str],
     writable: Iterable[Path] = (),
+    files: Iterable[Path] = (),
 ) -> List[str]:
     """bwrap argv confining command (proofs) to writing in workspace_root.
 
     readable are the paths under $HOME proofs still needs to read — its
     config, its code, its Python's packages, the tools' install prefixes —
     which the empty tmpfs over $HOME would otherwise hide. writable are
-    directories outside the workspace it must write (none at present)."""
+    directories outside the workspace it must write (none at present).
+    files are single files it must read wherever they are (the --settings
+    file), shown read-only on their own, so the tmpfs over $HOME or /tmp
+    does not hide them and nothing beside them is shown."""
     home = Path.home().resolve()
     workspace_root = workspace_root.resolve()
     argv = [exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -263,6 +267,11 @@ def outer_argv(
             continue
         seen.add(p)
         argv += ["--ro-bind", str(p), str(p)]
+    # Mounted at the path as given (absolute, symlinks kept), which is
+    # where the relaunched command looks for it.
+    for p in sorted({Path(os.path.abspath(p)) for p in files}):
+        if p.is_file() and not _under(p, workspace_root):
+            argv += ["--ro-bind", str(p.resolve()), str(p)]
     cwd = Path.cwd().resolve()
     # Relative paths on the command line are read from the cwd, so a cwd
     # under $HOME is shown read-only — unless it is $HOME, or holds the
@@ -304,6 +313,7 @@ def relaunch(
     total_memory: int,
     total_tasks: int,
     writable: Iterable[Path] = (),
+    files: Iterable[Path] = (),
 ) -> None:
     """Re-exec this command inside the outer sandbox. Never returns.
 
@@ -321,7 +331,7 @@ def relaunch(
     # python -m proofs).
     command = [sys.executable, "-m", "proofs", *sys.argv[1:]]
     argv = outer_argv(exe, workspace_root, [*readable, *python_paths()],
-                      command, writable)
+                      command, writable, files)
     scope = systemd_scope()
     if scope is not None:
         argv = [scope, "--user", "--scope", "--quiet",

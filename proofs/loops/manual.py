@@ -111,7 +111,6 @@ def _verify_operator_proof(
         verbose,
     )
     verifier_user = (
-        f"Conjecture:\n{conjecture}\n\n"
         f"Cited results (statements of exactly the lemmas and "
         f"axioms the proof declares it used):\n"
         f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"

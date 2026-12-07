@@ -9,7 +9,7 @@ Its pieces:
     run_id    the run this command is (core.checkpoint)
     paths     the conjecture's files (Paths), set once the conjecture
               is resolved
-    settings  the tunables: flags over .proofs-local.json over the
+    settings  the tunables: flags over the --settings file over the
               defaults (workspace.settings.Settings)
     models    the models the command talks to and the role each serves,
               with what the run has learned about each
@@ -166,6 +166,11 @@ class LoopState:
     pinned: Dict[str, Any] = field(default_factory=dict)
     served: Dict[str, Any] = field(default_factory=dict)
     fitted: Dict[str, Any] = field(default_factory=dict)
+    # How to build a role's fitted prompt again with only given lemmas in
+    # its lemma window (prompts._fit_prompt; for the prover alone): (the
+    # prompt it fitted, a rebuild taking the lemma ids). A compaction
+    # continuation uses it to show only the lemmas its summary relies on.
+    rebuild_with_lemmas: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

@@ -148,7 +148,7 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
         </ul>
 
         <p>
-          A shared tool version does not imply a shared memory budget. Run <code>proofs limits parity</code> to see this machine’s limits and where each came from. Limits apply per command: Proofs does not check that commands running at once fit in RAM together, so set <code>code.loops</code> and <code>code.memory</code> in the gitignored <code>.proofs-local.json</code> for what you run. Where <code>systemd-run</code> is available, each command runs in a systemd scope capped at its coding loops × <code>code.memory</code> + <code>code.reserve_memory</code>, so a runaway is stopped inside that command.
+          A shared tool version does not imply a shared memory budget. Run <code>proofs limits --settings FILE</code> to see the limits a run with that file would use and where each came from. Limits apply per command: Proofs does not check that commands running at once fit in RAM together, so set <code>code.loops</code> and <code>code.memory</code> in the settings file you pass with <code>--settings</code> for what you run. Where <code>systemd-run</code> is available, each command runs in a systemd scope capped at its coding loops × <code>code.memory</code> + <code>code.reserve_memory</code>, so a runaway is stopped inside that command.
         </p>
 
         <div class="table-wrap">

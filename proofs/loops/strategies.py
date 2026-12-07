@@ -19,20 +19,22 @@ full (--strategy). Every other proved lemma is found with the tools
                 half of them sinks that cite nothing, whose empty
                 ancestries are unlike everything
     relevance   what a search (tools/search_lemmas) finds for the agent's
-                task: the lemma being proved, for the prover and the
-                reviser; the latest plan for the planner, the conjecture
+                task: the latest plan for the planner, the conjecture
                 before there is one
     popular     the lemmas the most unsuspended lemmas cite
 
 Every other strategy shows --window-size lemmas; ties are broken by
 recency (proved_at, then id). Suspended lemmas are never chosen.
 
-A window is chosen when the planner starts (for_planner) and when the
-lemma generator does (for_generator). A loop's prover, or a repair's,
-chooses its own when it starts (for_prover), and its reviser is shown the
-same one. Between those points the window holds, whatever the DAG does: a
-lemma suspended since is left out when the window is shown, a lemma proved
-since waits for the next choice.
+A window is chosen by the strategy when the planner starts (for_planner)
+and when the lemma generator does (for_generator). The prover and the
+reviser are shown no strategy's choice: a prover round starts with only
+the lemmas the last reviser named for it, none at first (for_prover), and
+a reviser is shown only the lemmas the failed attempt relied on
+(for_reviser); either finds any other with the tools. Between those
+points the window holds, whatever the DAG does: a lemma suspended since
+is left out when the window is shown, a lemma proved since waits for the
+next choice.
 
 A Window is its strategy's choice in order of preference, in parts (two
 for recent, one otherwise), so that _fit_prompt (prompts.py) can halve
@@ -70,11 +72,16 @@ class Window:
               sizes: Optional[Sequence[int]] = None) -> List[str]:
         """The lemmas shown: each part cut to its size (sizes, or all of
         it), without repeats, without a lemma suspended since or not in
-        dag."""
+        dag. An id not in dag is taken as the end of one that is, when
+        exactly one ends in "/" and it (a short id, "12" for
+        "alice/3f9a2c1b4d5e6f70/12", as an agent may write it)."""
         out: List[str] = []
         seen = set()
         for part, n in zip(self.parts, sizes if sizes is not None else self.sizes()):
             for lid in part[:n]:
+                if lid not in dag.lemmas:
+                    ends = [k for k in dag.lemmas if k.endswith("/" + lid)]
+                    lid = ends[0] if len(ends) == 1 else lid
                 if lid not in seen and lid in dag.lemmas and lid not in suspended:
                     seen.add(lid)
                     out.append(lid)
@@ -110,12 +117,24 @@ def for_generator(ctx, dag: Any, suspended: Collection[str], query: str) -> Wind
     return window
 
 
-def for_prover(ctx, dag: Any, suspended: Collection[str], statement: str) -> Window:
-    """A prover starts on statement and chooses its own window. The reviser
-    after it is shown the same."""
-    window = choose(ctx, dag, suspended, statement)
+def exactly(ctx, ids: Sequence[str]) -> Window:
+    """The window of exactly the lemmas ids, for this thread's next agent."""
+    window = Window(parts=(tuple(ids),))
     ctx.loop.window = window
     return window
+
+
+def for_prover(ctx, ids: Sequence[str] = ()) -> Window:
+    """A prover round starts: its window is exactly the lemmas the last
+    reviser named for it (ids), none at first; it finds the rest with the
+    tools."""
+    return exactly(ctx, ids)
+
+
+def for_reviser(ctx, ids: Sequence[str]) -> Window:
+    """A reviser starts on a failed attempt: its window is exactly the
+    lemmas the attempt relied on (ids); it finds the rest with the tools."""
+    return exactly(ctx, ids)
 
 
 # -- choosing ----------------------------------------------------------------

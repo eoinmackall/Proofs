@@ -3,9 +3,13 @@ and when a computation's re-execution settles a lemma.
 
 A verdict is a (decision, justification) pair. decision is ACCEPT or REJECT
 only when the verifier itself gave that verdict; UNAVAILABLE when the
-server could not be reached at all; NO_VERDICT ("") for any other failure
-— the model returned nothing, the reply could not be read, the pass hit
-the context wall — with the justification saying which.
+server could not be reached at all; EXHAUSTED when the verifier ran out
+of its context window before it gave a verdict; CONTEXT_ERROR when its
+prompt did not fit the window, so it was never sent; NO_VERDICT ("") for
+any other failure — the model returned nothing, the reply could not be
+read — with the justification saying which. Every decision but ACCEPT and
+REJECT is a missing verdict; EXHAUSTED and CONTEXT_ERROR (OVERFLOWS) are
+the ones that say the proof is too long to review.
 
 What a verdict produces (record_kind): an acceptance a certificate, a
 rejection a refutation, anything else nothing at all. A missing verdict is
@@ -22,7 +26,10 @@ from typing import Any, Mapping, Optional, Tuple
 ACCEPT = "accept"
 REJECT = "reject"
 UNAVAILABLE = "unavailable"
+EXHAUSTED = "exhausted"
+CONTEXT_ERROR = "context_error"
 NO_VERDICT = ""
+OVERFLOWS = (EXHAUSTED, CONTEXT_ERROR)
 
 CERTIFICATE = "certificate"
 REFUTATION = "refutation"
@@ -42,13 +49,13 @@ def unread_verdict(role: str, status: str, review: str) -> Optional[Verdict]:
         )
     if status == "ceiling" and not review:
         return (
-            NO_VERDICT,
+            EXHAUSTED,
             f"{role} exhausted its token budget without reaching a verdict; "
             "the proof is likely too long to review in one pass.",
         )
     if status == "too_large":
         return (
-            NO_VERDICT,
+            CONTEXT_ERROR,
             f"{role}'s prompt does not fit the context window, so it was "
             "never sent: the proof and the results it cites are too long "
             "to review in one pass.",

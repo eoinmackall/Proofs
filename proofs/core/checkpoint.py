@@ -55,6 +55,15 @@ draws one again. An in-flight record is one loop's lemma:
                                       feedback
     new_lemmas                        times the reviser has replaced the
                                       lemma with a new one
+    overflows                         rounds of the lemma, since it was
+                                      last replaced, that ran out of
+                                      context (the prover's call, or a
+                                      verifier's with no verdict); see
+                                      run.split_after_overflows
+    lemmas_relied_on                  the lemma ids the reviser named for
+                                      the next prover round: its whole
+                                      lemma window ([]: the strategy
+                                      chooses)
     attempt_notes                     the log of the lemma's attempts
     last_result                       the prover's latest output, for the
                                       operator to read (no code reads it):
@@ -442,6 +451,12 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
         "new_lemmas": (raw.get("new_lemmas")
                        if isinstance(raw.get("new_lemmas"), int)
                        and raw.get("new_lemmas") >= 0 else 0),
+        "lemmas_relied_on": [
+            i for i in (raw.get("lemmas_relied_on") or []) if isinstance(i, str)
+        ],
+        "overflows": (raw.get("overflows")
+                      if isinstance(raw.get("overflows"), int)
+                      and raw.get("overflows") >= 0 else 0),
         "attempt_notes": [
             n for n in (raw.get("attempt_notes") or []) if isinstance(n, str)
         ],

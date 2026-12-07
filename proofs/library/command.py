@@ -47,7 +47,7 @@ from . import (LibraryError, contents_path, count, index_path, indexed,
 from . import contents as contents_mod
 from .chunking import Chunk, chunk
 from .. import llm
-from ..cli.flags import add_backend_flags, model_flags
+from ..cli.flags import add_backend_flags, add_settings_file_flag, model_flags
 from ..core import certificates
 from ..core.context import Context
 from ..core.dag import load_file
@@ -363,6 +363,7 @@ def run(action: str, dir_arg: str, rest: List[str], root: Optional[Path],
         ap.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=True,
                         help="Enable or disable console logging (default: --verbose)")
         add_backend_flags(ap)
+        add_settings_file_flag(ap)
     elif action == "search":
         ap.add_argument("query", nargs="+", help="Words or \"quoted phrases\".")
         ap.add_argument("-n", "--limit", type=int, default=5,
@@ -392,8 +393,7 @@ def run(action: str, dir_arg: str, rest: List[str], root: Optional[Path],
         system = None
         if not args.no_context:
             try:
-                ctx.settings = settings_mod.resolve(
-                    workspace.find_root(conjecture), None, conjecture)
+                ctx.settings = settings_mod.resolve(args.settings)
                 models_mod.connect(ctx, ctx.settings, model_flags(args), args.verbose,
                                    roles=(ROLE,))
             except (settings_mod.SettingsError, llm.RoutingError, llm.ProbeError) as e:

@@ -5,6 +5,7 @@ axioms, and fitting a prompt into the context window.
 from __future__ import annotations
 
 import json
+import re
 import textwrap
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
@@ -18,6 +19,44 @@ from .reasoning import (
     COMPACT_MIN_ROOM, _lookup_room, _model_for, _native_tools,
     _prompt_tokens, _reserve, _room,
 )
+
+# The reviser's actions, in the order reviser.md takes them.
+REVISER_ACTIONS = ("keep", "revise_statement", "new_lemma")
+
+# reviser.md marks what applies to some actions only: a block whose
+# {{if a, b}} and {{end}} markers stand on lines of their own, or the same
+# markers inline; {{actions}} is the offered actions, "a" or "b".
+_IF_BLOCK = re.compile(r"^\{\{if ([^}]*)\}\}\n(.*?)^\{\{end\}\}\n", re.M | re.S)
+_IF_INLINE = re.compile(r"\{\{if ([^}]*)\}\}(.*?)\{\{end\}\}", re.S)
+_ACTION_ITEM = re.compile(
+    r"^\d+\. (?=\"(?:" + "|".join(REVISER_ACTIONS) + r")\")", re.M)
+
+
+def reviser_system(template: str, actions: Sequence[str]) -> str:
+    """reviser.md as the reviser is shown it when it may take only
+    `actions`: each {{if ...}} part kept when it names an offered action
+    and dropped otherwise, {{actions}} filled in, and the numbered list of
+    actions numbered again from 1. ValueError for a marker naming no
+    action, or one left unmatched."""
+    offered = set(actions)
+
+    def choose(m: "re.Match[str]") -> str:
+        names = {n.strip() for n in m.group(1).split(",") if n.strip()}
+        unknown = names - set(REVISER_ACTIONS)
+        if not names or unknown:
+            raise ValueError(f"reviser prompt: {{{{if {m.group(1)}}}}} names "
+                             f"no reviser action")
+        return m.group(2) if names & offered else ""
+
+    text = _IF_INLINE.sub(choose, _IF_BLOCK.sub(choose, template))
+    if "{{if " in text or "{{end}}" in text:
+        raise ValueError("reviser prompt: an {{if ...}} without its {{end}}")
+    text = text.replace(
+        "{{actions}}",
+        " or ".join(f'"{a}"' for a in REVISER_ACTIONS if a in offered))
+    numbers = iter(range(1, len(REVISER_ACTIONS) + 1))
+    return _ACTION_ITEM.sub(lambda _m: f"{next(numbers)}. ", text)
+
 
 # request a server accepted and then dropped must not stall the run longer.
 # This is the longest gap between bytes received (requests' read timeout),
@@ -206,6 +245,24 @@ def computations_block(
     )
 
 
+def _build_with_lemmas(
+    ctx, build: Callable[[], Tuple[str, Optional["tools_mod.ToolSet"]]],
+    ids: Sequence[str],
+) -> str:
+    """build()'s prompt with exactly the lemmas `ids` in its lemma window
+    (strategies.Window.shown resolves a short id and drops one that names
+    no lemma it may show), the window put back as it was after. The tools
+    it builds are dropped unclosed: they share their directories with the
+    call's own (tools/run_code/files.py), which closing would remove."""
+    saved = ctx.loop.window, ctx.loop.window_override
+    ctx.loop.window = strategies.Window(parts=(tuple(ids),))
+    ctx.loop.window_override = None
+    try:
+        return build()[0]
+    finally:
+        ctx.loop.window, ctx.loop.window_override = saved
+
+
 def _fit_prompt(
     ctx,
     role: str,
@@ -284,6 +341,9 @@ def _fit_prompt(
     # fitted, so it is used only for exactly that prompt.
     ctx.loop.fitted[role] = (user_prompt, lambda: _fit_prompt(
         ctx, role, system_prompt, build, verbose, parts))
+    if role == "prover":
+        ctx.loop.rebuild_with_lemmas[role] = (
+            user_prompt, lambda ids: _build_with_lemmas(ctx, build, ids))
     if sizes != configured:
         ctx.ui.log(
             f"  {role}: showing at most {sum(sizes)} lemmas instead of "
