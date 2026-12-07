@@ -7,7 +7,7 @@ it, what cites it above) and shows its statement; clicking pins it in a
 side panel with its proof, what it cites and what cites it, and an option
 to highlight its full chain. Wheel or pinch zooms, dragging pans, the
 search box finds a lemma by id or hex suffix. A lemma that settles the
-conjecture is ringed twice and always labelled; a suspended lemma
+conjecture is ringed in a single band and always labelled; a suspended lemma
 (exported only with --suspended) keeps its user's colour, ringed in red,
 and its panel says why it is suspended.
 

@@ -51,7 +51,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
 from ..core.dag import owner_of
 
-__all__ = ["CATEGORICAL", "SETTLES_TEXT", "THEMES", "colour", "labelled", "layout",
+__all__ = ["CATEGORICAL", "SETTLE_LEGEND", "SETTLES_TEXT", "THEMES", "colour", "labelled", "layout",
            "short_id"]
 
 # Abstract units: the horizontal distance between neighbours' centres in a
@@ -92,7 +92,7 @@ CATEGORICAL = {
 }
 OTHER = {"light": "#898781", "dark": "#898781",
          "proofs": "#6F7D92", "proofs-light": "#8A93A1"}
-# The chart chrome both renderers draw with. settle is the double ring
+# The chart chrome both renderers draw with. settle is the band
 # around a lemma that settles the conjecture: the ink, never a hue, since
 # a hue on a node means its user. axiom fills an axiom: a neutral grey,
 # not a user's hue, apart from OTHER's tinted grey. suspended is the one
@@ -119,9 +119,11 @@ THEMES = {
                      "settle": "#18202C", "axiom": "#A6A6A6",
                      "suspended": "#E10600"},
 }
-# What a settling lemma's label and legend entry say, by resolution kind.
+# What a settling lemma does, by resolution kind (the export's log line).
 SETTLES_TEXT = {"proved": "proves the conjecture",
                 "disproved": "disproves the conjecture"}
+# The legend entry for the band around a settling lemma, either kind.
+SETTLE_LEGEND = "conjecture"
 
 
 def short_id(lemma_id: str) -> str:

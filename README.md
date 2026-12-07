@@ -531,8 +531,8 @@ picks what it writes:
   beneath them — so everything a lemma cites is below it and everything
   citing it above — coloured by user, sized by how often they are cited,
   red and ringed in red when suspended (with `--suspended`). A lemma that settles the conjecture (the same test
-  `proofs status` makes) is ringed twice, always labelled "proves the
-  conjecture" or "disproves the conjecture", and badged in its side panel.
+  `proofs status` makes) is ringed in a single band, always labelled with its id, and badged
+  in its tooltip and side panel.
   Hovering a lemma highlights its edges and shows its
   statement; clicking pins it in a side panel with its proof, what it cites
   and what cites it, and can highlight its full chain. Wheel or pinch to

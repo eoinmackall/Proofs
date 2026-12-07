@@ -60,9 +60,12 @@
   }
   const userColour = (o) => (o < 8 ? C.users[o] : C.other);
   // A lemma that settles the conjecture: its kind ("proved", "disproved")
-  // in d.res, ringed twice at these offsets past its radius, and labelled.
-  const SETTLE_RINGS = [3.5, 7];
-  const SETTLES_TEXT = { proved: "proves the conjecture", disproved: "disproves the conjecture" };
+  // in d.res, ringed in one band at this offset past its radius,
+  // SETTLE_PX wide, and labelled.
+  const SETTLE_RING = 4;
+  const SETTLE_PX = 1.5;
+  // What its badge in the tooltip and side panel, and its legend entry, say.
+  const SETTLES_TEXT = "conjecture";
   // A suspended lemma (d.s, exported only with --suspended): filled with
   // its user's colour like any other, and ringed in --suspended at this
   // offset, SUSPENDED_PX wide.
@@ -73,7 +76,7 @@
   // circle, AXIOM_PX wide.
   const AXIOM_PX = 1.5;
   // How far past its radius a node's own rings reach.
-  const ringReach = (d) => (d.ax ? 0 : d.res ? SETTLE_RINGS[1] : d.s ? SUSPENDED_RING : 0);
+  const ringReach = (d) => (d.ax ? 0 : d.res ? SETTLE_RING : d.s ? SUSPENDED_RING : 0);
   const reachOf = (d, r) => r + ringReach(d);
   const userVar = (o) => (o < 8 ? `var(--u${o})` : "var(--other)");
 
@@ -278,7 +281,7 @@
 
   // Nodes batched by owner: one path, one fill and one ring stroke per
   // batch; then the suspended lemmas' red rings and the settling lemmas'
-  // double rings, a stroke each. Off-screen nodes are skipped.
+  // bands, a stroke each. Off-screen nodes are skipped.
   function paintNodes(c, list) {
     const batches = new Map(), rings = [], held = [], dashed = [];
     for (const i of list) {
@@ -331,13 +334,11 @@
     if (rings.length) {
       c.beginPath();
       for (let j = 0; j < rings.length; j += 3) {
-        for (const off of SETTLE_RINGS) {
-          c.moveTo(rings[j] + rings[j + 2] + off, rings[j + 1]);
-          c.arc(rings[j], rings[j + 1], rings[j + 2] + off, 0, 2 * Math.PI);
-        }
+        c.moveTo(rings[j] + rings[j + 2] + SETTLE_RING, rings[j + 1]);
+        c.arc(rings[j], rings[j + 1], rings[j + 2] + SETTLE_RING, 0, 2 * Math.PI);
       }
       c.strokeStyle = C.settle;
-      c.lineWidth = 1.5;
+      c.lineWidth = SETTLE_PX;
       c.stroke();
     }
   }
@@ -363,15 +364,14 @@
   // first of three steps away from its node (above for a top-row lemma,
   // below otherwise) that overlaps no label already placed, or not at all.
   // A settling lemma's comes first (graph.labelled puts it there), above
-  // its rings, in the ink, saying what it settles.
+  // its band, in the ink.
   function permanentLabels(c) {
     const boxes = [], h = 16;
     c.font = "12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
     for (const i of D.labels) {
       const d = N[i], top = isTop(d) || !!d.res;
       const r = reachOf(d, rs(d));
-      const text = d.res ? `${shortId(d.id)} · ${SETTLES_TEXT[d.res]}`
-        : shortId(d.id) + (top ? "" : ` (${d.n})`);
+      const text = shortId(d.id) + (top ? "" : ` (${d.n})`);
       const w = c.measureText(text).width + 8, x = sx(d);
       for (let step = 0; step < 3; step++) {
         const off = r + 6 + step * h, y = top ? sy(d) - off : sy(d) + off;
@@ -483,8 +483,7 @@
     c.strokeStyle = C.hl;
     c.lineWidth = 2;
     c.stroke();
-    label(c, d.res ? `${shortId(d.id)} · ${SETTLES_TEXT[d.res]}` : shortId(d.id),
-          sx(d), sy(d) - fr - 4, true, C.ink, 12);
+    label(c, shortId(d.id), sx(d), sy(d) - fr - 4, true, C.ink, 12);
   }
 
   // ----------------------------------------------------------- hit testing
@@ -632,7 +631,7 @@
     const nAx = cites[i].filter((j) => N[j].ax).length;
     m.textContent = `${D.users[d.o].id} · cites ${cites[i].length - nAx}` +
       (nAx ? ` and ${nAx} axiom${nAx === 1 ? "" : "s"}` : "") + ` · cited by ${citers[i].length}`;
-    if (d.res) m.append(el("span", "badge settle", SETTLES_TEXT[d.res]));
+    if (d.res) m.append(el("span", "badge settle", SETTLES_TEXT));
     if (d.s) m.append(el("span", "badge suspended", "suspended"));
     return m;
   }
@@ -909,10 +908,9 @@
     row.append(el("span", "dot axiom"), el("span", "", `axiom (${nAxioms})`));
     legend.append(row);
   }
-  for (const kind of ["proved", "disproved"]) {
-    if (!N.some((d) => d.res === kind)) continue;
+  if (N.some((d) => d.res)) {
     const row = el("div", "settled");
-    row.append(el("span", "dot settle"), el("span", "", SETTLES_TEXT[kind]));
+    row.append(el("span", "dot settle"), el("span", "", SETTLES_TEXT));
     legend.append(row);
   }
   legend.append(el("div", "note",

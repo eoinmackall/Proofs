@@ -17,8 +17,8 @@ DAG gives a small image, a large one a monitor-size image. The theme is
 light unless --theme asks for dark, proofs (the documentation site's
 palette, its dark variant) or proofs-light (its light one): an image has no
 viewer preference to follow, so the choice is made when it is drawn. A
-lemma that settles the conjecture is ringed twice in the ink and always
-labelled with what it settles; a suspended lemma (exported only with
+lemma that settles the conjecture is ringed in a single band of the ink, always
+labelled with its id; a suspended lemma (exported only with
 --suspended) keeps its user's colour and is ringed in the theme's red.
 The axioms the lemmas cite are grey dots in their own row under them
 (an empty dashed circle for an id axioms.toml does not hold).
@@ -53,8 +53,8 @@ BOTTOM = 160.0
 LABEL = 20.0
 LEGEND = 26.0
 EDGE_PX = 1.2
-# A settling lemma's two rings: their offsets past its radius, and width.
-SETTLE_RINGS = (6.0, 12.0)
+# A settling lemma's band: its offset past its radius, and width.
+SETTLE_RING = 7.0
 SETTLE_PX = 2.6
 # A suspended lemma's red ring: its offset past its radius, and width.
 SUSPENDED_RING = 5.0
@@ -97,7 +97,7 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
     nodes = graph["nodes"]
     edges = graph["edges"]
     # The legend: a dot and "user (n lemmas)" per colour, then the
-    # red-ringed dot for a suspended lemma and the double ring for a settling
+    # red-ringed dot for a suspended lemma and the band for a settling
     # one, when there is one. Each entry is (colour, text, mark), mark
     # "fill", "suspended" or "settle".
     users = graph["users"]
@@ -114,9 +114,8 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
     axiom_count = sum(1 for nd in nodes if nd.get("axiom"))
     if axiom_count:
         entries.append((t["axiom"], f"axiom ({axiom_count})", "fill"))
-    for kind in ("proved", "disproved"):
-        if any(nd.get("settles") == kind for nd in nodes):
-            entries.append((t["ink2"], g.SETTLES_TEXT[kind], "settle"))
+    if any(nd.get("settles") for nd in nodes):
+        entries.append((t["ink2"], g.SETTLE_LEGEND, "settle"))
     step = LEGEND * 1.6
     top = max(TOP, step * len(entries) + 100)
 
@@ -193,11 +192,10 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
                 zorder=2.5))
         settling = [i for i, nd in enumerate(nodes) if nd.get("settles")]
         if settling:
-            rings = [(i, off) for i in settling for off in SETTLE_RINGS]
-            diam = [2 * (rad[i] + off) for i, off in rings]
+            diam = [2 * (rad[i] + SETTLE_RING) for i in settling]
             ax.add_collection(EllipseCollection(
-                diam, diam, [0] * len(rings), units="xy",
-                offsets=[(X(nodes[i]["x"]), Y(nodes[i]["y"])) for i, _ in rings],
+                diam, diam, [0] * len(settling), units="xy",
+                offsets=[(X(nodes[i]["x"]), Y(nodes[i]["y"])) for i in settling],
                 offset_transform=ax.transData, facecolors="none",
                 edgecolors=t["settle"], linewidths=SETTLE_PX * PT, zorder=2.5))
 
@@ -210,15 +208,12 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
         nd = nodes[i]
         x, y0 = X(nd["x"]), Y(nd["y"])
         settles = nd.get("settles")
-        # A settling lemma's label goes above its rings, in the ink.
+        # A settling lemma's label goes above its band, in the ink.
         top_row = bool(settles) or (nd["row"] == graph["rows"] - 1
                                     and nd["cited_by"] == 0)
-        if settles:
-            text = f"{g.short_id(nd['id'])} · {g.SETTLES_TEXT[settles]}"
-        else:
-            text = g.short_id(nd["id"]) + ("" if top_row else f" ({nd['cited_by']})")
+        text = g.short_id(nd["id"]) + ("" if top_row else f" ({nd['cited_by']})")
         w = 0.62 * LABEL * len(text) + 10
-        reach = rad[i] + (SETTLE_RINGS[-1] if settles
+        reach = rad[i] + (SETTLE_RING if settles
                           else SUSPENDED_RING if nd["suspended"] else 0.0)
         for k in range(3):
             off = reach + 12 + k * h
@@ -257,13 +252,12 @@ def render_to(path: Union[str, os.PathLike], graph: Mapping[str, Any], *,
     y = 50.0
     for col, text, mark in entries:
         if mark == "settle":
-            # A small filled dot inside the two rings, as on the graph.
+            # A small filled dot inside the band, as on the graph.
             ax.scatter([50], [y], s=(LEGEND * 0.3 * PT) ** 2, zorder=3,
                        facecolors=col, edgecolors="none")
-            for d in (LEGEND * 0.55, LEGEND * 0.85):
-                ax.scatter([50], [y], s=(d * PT) ** 2, zorder=3,
-                           facecolors="none", edgecolors=t["settle"],
-                           linewidths=1.6 * PT)
+            ax.scatter([50], [y], s=(LEGEND * 0.75 * PT) ** 2, zorder=3,
+                       facecolors="none", edgecolors=t["settle"],
+                       linewidths=1.6 * PT)
         elif mark == "suspended":
             # A neutral dot inside a red ring: on the graph the dot is
             # its user's colour.

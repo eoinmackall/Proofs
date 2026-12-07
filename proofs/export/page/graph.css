@@ -187,12 +187,11 @@ main { position: relative; flex: 1; min-height: 0; }
 }
 #tip .slogan, #panel .slogan { margin-top: 6px; font-weight: 600; }
 
-/* A settling lemma's double ring, drawn with rings of surface between. */
+/* A settling lemma's band, drawn with a ring of surface between. */
 .dot.settle {
   width: 6px; height: 6px; margin: 0 4px;
   background: var(--ink2);
-  box-shadow: 0 0 0 1.5px var(--wash), 0 0 0 2.5px var(--settle),
-              0 0 0 4px var(--wash), 0 0 0 5px var(--settle);
+  box-shadow: 0 0 0 1.5px var(--wash), 0 0 0 2.5px var(--settle);
 }
 #legend .settled { margin: 4px 0 2px; }
 #legend .note { color: var(--ink2); margin-top: 4px; }
@@ -246,7 +245,11 @@ main { position: relative; flex: 1; min-height: 0; }
 .badge {
   display: inline-block;
   font-size: 11px;
-  padding: 1px 6px;
+  line-height: 1;
+  /* Trimmed to the cap height and baseline, so the text sits centred
+     whatever the font's own ascent and descent. */
+  text-box: trim-both cap alphabetic;
+  padding: 3px 6px;
   border-radius: 4px;
   border: 1px solid var(--ink2);
   color: var(--ink2);
