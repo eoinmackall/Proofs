@@ -221,8 +221,8 @@ class Settings:
     # budget is each model's own (llm.routing.Model.ctx_budget).
     model_layers: List[Tuple[str, Any]] = field(default_factory=list)
     route_layers: List[Tuple[str, Any]] = field(default_factory=list)
-    # How many of a proof's verifiers run at once (proofs verify and
-    # proofs repair --parallel, proofs run --parallel-verifiers); 1 runs
+    # How many of a proof's verifiers run at once (--parallel-verifiers,
+    # on proofs run, proofs verify and proofs repair); 1 runs
     # them one after another.
     parallel_verifiers: int = 1
 

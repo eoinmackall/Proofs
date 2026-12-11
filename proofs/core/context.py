@@ -138,6 +138,9 @@ class RunState:
     # The run's stream writers, by kind (core.dag.writer), and every lemma id
     # the run has handed out (core.dag.new_lemma_id), committed or not.
     writers: Dict[str, Any] = field(default_factory=dict)
+    # Under writers_lock: two threads asking for a new kind at once must
+    # get one Writer, whose lock is what keeps their appends apart.
+    writers_lock: Any = field(default_factory=threading.Lock)
     issued_ids: Set[str] = field(default_factory=set)
     id_lock: Any = field(default_factory=threading.Lock)
     # The DAG lock (commits, one at a time) and the checkpoint lock (see core.dag and

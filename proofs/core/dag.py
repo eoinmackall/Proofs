@@ -723,12 +723,24 @@ def _user_header(ctx) -> Dict[str, str]:
 def writer(ctx, kind: str) -> "streams.Writer":
     """The run's stream of one kind ("dags", "certificates",
     "computations"), made the first time it is asked for."""
-    w = ctx.run.writers.get(kind)
-    if w is None:
-        w = streams.Writer(Path(ctx.paths.conjecture_root) / kind, ctx.user,
-                           ctx.run_id, _user_header(ctx))
-        ctx.run.writers[kind] = w
-    return w
+    with ctx.run.writers_lock:
+        w = ctx.run.writers.get(kind)
+        if w is None:
+            w = streams.Writer(Path(ctx.paths.conjecture_root) / kind, ctx.user,
+                               ctx.run_id, _user_header(ctx))
+            ctx.run.writers[kind] = w
+        return w
+
+
+def swap_dag(ctx, change: Callable[["Dag"], "Dag"]) -> "Dag":
+    """Replace the in-memory DAG with change(the DAG as it is now), under
+    the DAG lock: the read and the replace in one step, so two threads
+    recording evidence at once (the workers of proofs verify or repair
+    --parallel) cannot lose one another's. Never call it holding the
+    lock."""
+    with ctx.run.dag_lock:
+        ctx.run.dag = change(ctx.dag)
+        return ctx.run.dag
 
 
 def new_lemma_id(ctx) -> str:
@@ -1067,14 +1079,6 @@ def dependents(dag: "Dag", start: Iterable[str]) -> Set[str]:
                 out.add(dep)
                 queue.append(dep)
     return out - set(start)
-
-
-def _dependent_chain(dag: "Dag", start: str) -> List[str]:
-    """start's transitive dependents in dependency order, each before the
-    lemmas that cite it — the order proofs repair climbs in. start itself
-    is not in the result; a citation cycle is cut at the first repeat."""
-    in_set = dependents(dag, [start])
-    return [lid for lid in _dependency_order(dag, in_set | {start}) if lid != start]
 
 
 def _dependency_order(dag: "Dag", ids: Set[str]) -> List[str]:

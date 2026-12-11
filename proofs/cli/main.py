@@ -151,15 +151,29 @@ def _positive(text: str) -> int:
     return n
 
 
-def _add_parallel_flag(sp: argparse.ArgumentParser) -> None:
-    """--parallel N: how many of a lemma's verifiers verify and repair run
-    at once. Not args.parallel, which setup_code reads as proofs run's
-    loop count."""
+def _add_parallel_flags(sp: argparse.ArgumentParser, walk: str) -> None:
+    """--parallel N and --parallel-verifiers V, as proofs run has them: how
+    many lemmas of a walk (loops/schedule.py) verify and repair work on at
+    once, and how many of a lemma's verifiers run at once. --parallel is
+    args.parallel_lemmas, not args.parallel, which setup_code reads as proofs
+    run's loop count. walk says which walks --parallel applies to."""
     sp.add_argument(
         "--parallel", type=_positive, default=1, metavar="N",
+        dest="parallel_lemmas",
+        help=(
+            f"Work on up to N lemmas at once ({walk}). A lemma starts only "
+            f"once every lemma it cites in the walk is settled, and none is "
+            f"worked on twice, so the result does not depend on N. Up to "
+            f"N x V verifier calls may be in flight with "
+            f"--parallel-verifiers V. Default: 1, one after another, cited "
+            f"lemmas first."
+        ),
+    )
+    sp.add_argument(
+        "--parallel-verifiers", type=_positive, default=1, metavar="V",
         dest="parallel_verifiers",
         help=(
-            "Run up to N of a lemma's verifier checks at once (there are 3, "
+            "Run up to V of a lemma's verifier checks at once (there are 3, "
             "or 4 for a proof that rests on a computation). The first "
             "rejection ends the check without waiting for the rest; an "
             "acceptance needs them all. Default: 1, one after another."
@@ -384,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_backend_flags(p, help_for="the verification")
-    _add_parallel_flag(p)
+    _add_parallel_flags(p, "with --full or --uncertified")
     p.add_argument(
         "--run-code",
         action="store_true",
@@ -407,7 +421,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Repair the lemma a refutation file names. The refutation file "
             "supplies the lemma's id, so no other arguments are needed. "
             "With --all DIR, repair every lemma a refutation counts against, "
-            "cited lemmas first, each at most once."
+            "cited lemmas first, each at most once. Either way the lemmas "
+            "above are then re-checked, each once everything it cites is "
+            "settled, and re-verified (re-proved if rejected) when a revised "
+            "statement broke its certificate."
         ),
     )
     p.add_argument(
@@ -427,7 +444,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_backend_flags(p, help_for="the re-verification")
-    _add_parallel_flag(p)
+    _add_parallel_flags(p, "the refuted lemmas with --all, and the "
+                           "lemmas above them that need re-checking")
     flags.add_lemma_window_flags(p)
     flags.add_tool_flags(p)
     flags.add_settings_file_flag(p)
@@ -696,6 +714,10 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     if args.run_code and args.tools is None:
         parser.error("--run-code runs the lemma's scripts, so it needs --tools")
+    if not (args.full or args.uncertified):
+        # One lemma: nothing for --parallel to spread over, so setup_code
+        # sizes the code slots for its verifiers alone.
+        args.parallel_lemmas = 1
     # --tools: check the tools and re-launch inside the sandbox (tools/run_code/setup.py).
     code = code_setup.setup_code(args, parser, args.workspace_root,
                                  conjecture=str(root))
@@ -707,7 +729,8 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         model_flags=flags.model_flags(args),
         verbose=args.verbose,
         parser=parser,
-        parallel=args.parallel_verifiers,
+        parallel=args.parallel_lemmas,
+        verifiers=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
         settings_file=args.settings,
     )
@@ -753,7 +776,8 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
                                conjecture=str(p.parent.parent))
     rc = repair.repair_entry(
         code=code,
-        parallel=args.parallel_verifiers,
+        parallel=args.parallel_lemmas,
+        verifiers=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
         settings_file=args.settings,
         lemmas_all=args.lemmas_all,
@@ -780,7 +804,8 @@ def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                                  conjecture=str(root))
     rc = repair.repair_all_entry(
         code=code,
-        parallel=args.parallel_verifiers,
+        parallel=args.parallel_lemmas,
+        verifiers=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
         settings_file=args.settings,
         lemmas_all=args.lemmas_all,

@@ -6,16 +6,18 @@ import argparse
 import json
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import llm
+from ..core import cancel as cancel_mod
 from ..core import certificates, merkle, refutations
 from ..core.checkpoint import attach_run, open_fresh_run
 from ..core.context import Code, Context, Paths
 from ..core.dag import (
     Dag, _citation_closure, _dependency_order, describe_suspension, load_file,
-    suspension_kinds, writer,
+    suspension_kinds, swap_dag, writer,
 )
 from ..tools.run_code import computations, execution, files
 from ..validity import verdicts
@@ -27,6 +29,7 @@ from . import models as models_mod
 from .reasoning import (
     VERIFIER_ROLE, VERIFIER_ROLES, _recorded_model, _wait_for_server, pinned,
 )
+from .schedule import DagScheduler, run_workers
 from .verifiers import (
     _run_verifier, fan_out, stopping, verifier_prompt, with_verifier_failover,
 )
@@ -50,7 +53,29 @@ def _verifier_prompts(ctx, parser: argparse.ArgumentParser) -> Dict[str, str]:
 
 # Limit kills (a timeout, the memory cap) say nothing about a script's
 # claim, only about this machine: such a re-execution is inconclusive.
+# One re-execution at a time: each shows its scripts and asks on the
+# terminal, which the workers of --parallel N must not do at once.
+_REEXECUTE_LOCK = threading.Lock()
+
+
 def _reexecute(
+    ctx,
+    lemma_id: str, node: Dict[str, Any], verbose: bool,
+) -> Tuple[str, str, str]:
+    """_reexecute_locked, one lemma at a time (_REEXECUTE_LOCK)."""
+    if not ctx.code.run_code or not computations.entries(node):
+        return "skip", "", ""
+    # A worker waiting for the lock through a Ctrl-C, or a sibling's crash,
+    # leaves at once (Cancelled) without showing or asking anything: a plain
+    # acquire would hold up the shutdown behind the one at the prompt.
+    cancel_mod.acquire(_REEXECUTE_LOCK, ctx.loop.cancel)
+    try:
+        return _reexecute_locked(ctx, lemma_id, node, verbose)
+    finally:
+        _REEXECUTE_LOCK.release()
+
+
+def _reexecute_locked(
     ctx,
     lemma_id: str, node: Dict[str, Any], verbose: bool,
 ) -> Tuple[str, str, str]:
@@ -93,11 +118,19 @@ def _reexecute(
         return ("inconclusive",
                 "--run-code asks before running anything, and there is no "
                 "terminal to ask on", "")
+    # At the terminal: no cancel reaches a read of it, so a shutdown does
+    # not wait for this thread (RunState.at_menu, schedule.run_workers).
+    me = threading.current_thread().name
+    ctx.run.at_menu.add(me)
     try:
         with ctx.ui.paused():
             answer = input(f"Run these {len(scripts)} script(s) in the sandbox? [y/N] ")
     except EOFError:
         answer = ""
+    finally:
+        ctx.run.at_menu.discard(me)
+    # Answered after a Ctrl-C: nothing runs.
+    cancel_mod.check(ctx.loop.cancel)
     if answer.strip().lower() not in ("y", "yes"):
         return "inconclusive", "the operator declined to run the scripts", ""
     # The re-runs' files go when the comparison is done: nothing cites them.
@@ -113,7 +146,11 @@ def _rerun(ctx, scripts, rerun_dir: Path, verbose: bool) -> Tuple[str, str, str]
     for e, text in scripts:
         sid = computations.short(e)
         try:
-            res = ctx.code.runner.run(e["lang"], text, rerun_dir, sid)
+            # cancel: a script killed by a Ctrl-C (or a sibling worker's
+            # crash) raises Cancelled, and is never read as a run that did
+            # not reproduce — which would write a refutation.
+            res = ctx.code.runner.run(e["lang"], text, rerun_dir, sid,
+                                      cancel=ctx.loop.cancel)
         except execution.HarnessError as ex:
             return "inconclusive", f"script {sid}: {ex}", ""
         found = ctx.code.runner.tools[e["lang"]]
@@ -262,7 +299,8 @@ def _verify_stored_lemma(
             ctx.paths.conjecture_root, lemma_id, h, ctx.user,
             verdicts.execution_model(tool), "reject", message, node["file"],
         )
-        ctx.run.dag = ctx.dag.with_refutation(path, refutations.load(path))
+        ref = refutations.load(path)
+        swap_dag(ctx, lambda dag: dag.with_refutation(path, ref))
         ctx.ui.log(f"{message}\nRefutation for {lemma_id} written: {path}", verbose)
         return "rejected", message
     if outcome == "inconclusive":
@@ -283,7 +321,8 @@ def _verify_stored_lemma(
             _recorded_model(ctx, VERIFIER_ROLE),
             "reject", justification, node["file"],
         )
-        ctx.run.dag = ctx.dag.with_refutation(path, refutations.load(path))
+        ref = refutations.load(path)
+        swap_dag(ctx, lambda dag: dag.with_refutation(path, ref))
         ctx.ui.log(f"Refutation for {lemma_id} written: {path}", verbose)
         return outcome, justification
     return _accept_stored(ctx, lemma_id, h, on_file, verbose)
@@ -370,7 +409,7 @@ def review_stored(
             ):
                 return decision, justification
 
-    # --parallel: the verifiers run at once. The first rejection settles
+    # --parallel-verifiers: the verifiers run at once. The first rejection settles
     # it, as the first one does in step order, and the rest are not waited
     # for; a missing verdict starts no further verifier but waits for the
     # running ones, since a rejection among them is a verdict to record.
@@ -448,7 +487,7 @@ def _accept_stored(
             verbose,
         )
         return "no_verdict", f"the certificate could not be written: {e}"
-    ctx.run.dag = ctx.dag.with_certificate(line)
+    swap_dag(ctx, lambda dag: dag.with_certificate(line))
     ctx.ui.log(
         f"Certificate for {lemma_id}: accepted by {ctx.user} "
         f"(model {_recorded_model(ctx, VERIFIER_ROLE)}).",
@@ -462,7 +501,7 @@ def _accept_stored(
             ctx.ui.log(f"Refutation dismissed: {path}", verbose)
         except OSError as e:
             ctx.ui.log(f"Could not delete the refutation {path}: {e}", verbose)
-    ctx.run.dag = ctx.dag.without_refutations(dismissed)
+    swap_dag(ctx, lambda dag: dag.without_refutations(dismissed))
     ctx.ui.log(
         f"Lemma {lemma_id} passed all verifier checks.",
         verbose,
@@ -478,7 +517,7 @@ def _verify_session(
     model_flags: "llm.Flags",
     verbose: bool,
     parser: argparse.ArgumentParser,
-    parallel: int = 1,
+    verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
     roles: Sequence[str] = VERIFIER_ROLES,
@@ -495,8 +534,8 @@ def _verify_session(
     The certificates and refutations this session writes name the model
     _recorded_model() reports for the verifiers, not the request.
     model_flags is the command's backend flags (cli/flags.py, model_flags),
-    routed with the --settings file (loops/models.py). parallel
-    is --parallel: how many of a lemma's verifiers run at once.
+    routed with the --settings file (loops/models.py). verifiers is
+    --parallel-verifiers: how many of a lemma's verifiers run at once.
     settings_flags is settings_mod.flag_values of the command's args: the
     settings flags passed, over settings_file (--settings, None when not
     passed), over the built-in defaults. roles are
@@ -510,7 +549,7 @@ def _verify_session(
     except (settings_mod.SettingsError, llm.RoutingError,
             llm.ProbeError) as e:
         parser.error(str(e))
-    ctx.settings.parallel_verifiers = parallel
+    ctx.settings.parallel_verifiers = verifiers
     ctx.user = user_id
     try:
         paths = workspace.resolve(conjecture_dir)
@@ -534,6 +573,7 @@ def verify_entry(
     run_code: bool = False,
     code: Optional[Code] = None,
     parallel: int = 1,
+    verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
 ) -> int:
@@ -543,24 +583,28 @@ def verify_entry(
     rejection writes a refutation file, an acceptance issues a certificate
     and dismisses the refutations whose justifications were on the table.
 
-    root is the conjecture directory. With --full the lemma's cited lemmas are verified first, in
-    dependency order, the target last, and a rejection anywhere in that
-    order stops the verification. Returns the exit code: 0 when every
-    lemma verified was accepted, 1 when one was rejected (its refutation
-    written), EXIT_NO_VERDICT when a verifier gave no verdict (nothing
-    written; re-run once the server answers).
+    root is the conjecture directory. With --full the lemma's cited lemmas
+    are verified first, in dependency order, the target last: each lemma
+    once every lemma it cites is verified (loops/schedule.py), up to
+    parallel (--parallel) of them at once. A rejection anywhere stops the
+    verification: nothing new is started, and the lemmas already being
+    verified finish, their verdicts recorded. Returns the exit code: 0
+    when every lemma verified was accepted, 1 when one was rejected (its
+    refutation written), EXIT_NO_VERDICT when a verifier gave no verdict
+    and none rejected (nothing written for that lemma; re-run once the
+    server answers).
 
     run_code (--run-code, which needs --tools) re-executes each lemma's
-    scripts before its verifiers read it (_reexecute), asking first.
-    parallel (--parallel) runs up to that many of a lemma's verifiers at
-    once; the first rejection ends its check.
+    scripts before its verifiers read it (_reexecute), asking first, one
+    lemma at a time. verifiers (--parallel-verifiers) runs up to that many
+    of a lemma's verifiers at once; the first rejection ends its check.
     """
     ctx = Context(user=user_id, code=code if code is not None else Code())
     ctx.code.run_code = run_code
     _verify_session(
         ctx,
         conjecture_dir=root, user_id=user_id, model_flags=model_flags,
-        verbose=verbose, parser=parser, parallel=parallel,
+        verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file,
     )
@@ -593,26 +637,40 @@ def verify_entry(
             + ".",
             verbose,
         )
-    try:
-        for lid in order:
+    sched = DagScheduler(dag, order)
+    lock = threading.Lock()
+    # The first rejection, else the first missing verdict, else a cycle.
+    stops: Dict[str, str] = {}
+
+    def work(wctx, lid: str) -> None:
+        try:
             outcome, _just = verify_stored_lemma(
-                ctx,
-                ctx.dag, ctx.dag.axioms, lid, conjecture_text,
+                wctx,
+                wctx.dag, wctx.dag.axioms, lid, conjecture_text,
                 verifier_sys, verbose,
             )
-            if outcome == "rejected":
-                ctx.ui.log(f"{lid} rejected; verification stops here.", verbose)
-                return 1
-            if outcome == "no_verdict":
-                ctx.ui.log(
-                    f"{lid} got no verdict; verification stops here, "
-                    f"with nothing written.",
-                    verbose,
-                )
-                return EXIT_NO_VERDICT
-    except merkle.MerkleCycleError as e:
-        ctx.ui.log(f"{e}", verbose)
+        except merkle.MerkleCycleError as e:
+            wctx.ui.log(f"{e}", verbose)
+            outcome = "cycle"
+        if outcome == "accepted":
+            return
+        sched.stop()
+        with lock:
+            stops.setdefault(outcome, lid)
+        if outcome == "rejected":
+            wctx.ui.log(f"{lid} rejected; verification stops here.", verbose)
+        elif outcome == "no_verdict":
+            wctx.ui.log(
+                f"{lid} got no verdict; verification stops here, "
+                f"with nothing written.",
+                verbose,
+            )
+
+    run_workers(ctx, sched, work, parallel, verbose)
+    if "rejected" in stops or "cycle" in stops:
         return 1
+    if "no_verdict" in stops:
+        return EXIT_NO_VERDICT
     return 0
 
 
@@ -626,6 +684,7 @@ def verify_uncertified_entry(
     parser: argparse.ArgumentParser,
     code: Optional[Code] = None,
     parallel: int = 1,
+    verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
 ) -> int:
@@ -634,7 +693,9 @@ def verify_uncertified_entry(
     DAG — the "uncertified" and "cites" kinds of core.dag.suspension_kinds.
 
     The two kinds are walked together in dependency order, cited lemmas
-    first. An uncertified lemma gets the three verifier checks of
+    first: each lemma once every lemma it cites among them is settled
+    (loops/schedule.py), up to parallel (--parallel) at once. An
+    uncertified lemma gets the three verifier checks of
     verify_stored_lemma: an acceptance issues its certificate, a rejection
     writes its refutation, for proofs repair. A lemma of the cites kind
     has a certificate that stands, so it is not verified: it comes back by
@@ -643,7 +704,8 @@ def verify_uncertified_entry(
     rejected here — is skipped,
     since a certificate would not lift its suspension; so is everything
     above it. A rejection does not stop the walk; a missing verdict does,
-    with nothing written for that lemma, as in verify_entry.
+    with nothing written for that lemma, as in verify_entry: nothing new
+    is started, and the lemmas already being verified finish.
 
     The log has a line per lemma verified and counts otherwise, never a
     list of ids. Returns 0 when nothing was rejected, 1 when a lemma was
@@ -654,7 +716,7 @@ def verify_uncertified_entry(
     _verify_session(
         ctx,
         conjecture_dir=root, user_id=user_id, model_flags=model_flags,
-        verbose=verbose, parser=parser, parallel=parallel,
+        verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file,
     )
@@ -678,54 +740,74 @@ def verify_uncertified_entry(
         f"Verifying up to {total:,} uncertified lemma(s), cited lemmas first.",
         verbose,
     )
-    certified = rejected = skipped = done = 0
+    lock = threading.Lock()
+    counts = {"certified": 0, "rejected": 0, "skipped": 0, "started": 0,
+              "no_verdict": 0, "cycle": 0}
 
     def summary() -> None:
+        done = counts["certified"] + counts["rejected"] + counts["cycle"]
         ctx.ui.log(
-            f"\nCertified {certified:,}; rejected {rejected:,} (each with a "
-            f"refutation for proofs repair); skipped {skipped:,} citing a "
-            f"lemma that stays suspended; {total - done - skipped:,} not "
-            f"reached.",
+            f"\nCertified {counts['certified']:,}; rejected "
+            f"{counts['rejected']:,} (each with a refutation for proofs "
+            f"repair); skipped {counts['skipped']:,} citing a lemma that "
+            f"stays suspended; "
+            + (f"{counts['no_verdict']:,} got no verdict; "
+               if counts["no_verdict"] else "")
+            + f"{total - done - counts['skipped'] - counts['no_verdict']:,} "
+            f"not reached.",
             verbose,
         )
         ctx.ui.log(describe_suspension(ctx.dag, name) or
                    "No lemma is suspended now.", verbose)
 
-    try:
-        for lid in _dependency_order(ctx.dag, walk):
-            cited = ctx.dag.lemmas[lid].get("cited_lemmas") or []
+    sched = DagScheduler(ctx.dag, _dependency_order(ctx.dag, walk))
+
+    def work(wctx, lid: str) -> None:
+        cited = wctx.dag.lemmas[lid].get("cited_lemmas") or []
+        with lock:
             if any(c in stuck for c in cited):
                 stuck.add(lid)
                 if lid in kinds["uncertified"]:
-                    skipped += 1
-                continue
+                    counts["skipped"] += 1
+                return
             if lid in kinds["cites"]:
-                continue
-            done += 1
-            ctx.ui.log(f"\n[{done:,}/{total:,}] {lid}", verbose)
+                return
+            counts["started"] += 1
+            n = counts["started"]
+        wctx.ui.log(f"\n[{n:,}/{total:,}] {lid}", verbose)
+        try:
             outcome, _just = verify_stored_lemma(
-                ctx,
-                ctx.dag, ctx.dag.axioms, lid, conjecture_text,
+                wctx,
+                wctx.dag, wctx.dag.axioms, lid, conjecture_text,
                 verifier_sys, verbose,
             )
+        except merkle.MerkleCycleError as e:
+            wctx.ui.log(f"{e}", verbose)
+            outcome = "cycle"
+        with lock:
             if outcome == "accepted":
-                certified += 1
-            elif outcome == "rejected":
-                rejected += 1
-                stuck.add(lid)
-            else:
-                done -= 1
-                ctx.ui.log(
-                    f"{lid} got no verdict; the verification stops here, "
-                    f"with nothing written for it. Re-run once the server "
-                    f"answers.",
-                    verbose,
-                )
-                summary()
-                return EXIT_NO_VERDICT
-    except merkle.MerkleCycleError as e:
-        ctx.ui.log(f"{e}", verbose)
+                counts["certified"] += 1
+                return
+            stuck.add(lid)
+            if outcome == "rejected":
+                counts["rejected"] += 1
+                return
+            if outcome == "cycle":
+                counts["cycle"] += 1
+                return
+            counts["no_verdict"] += 1
+        sched.stop()
+        wctx.ui.log(
+            f"{lid} got no verdict; the verification stops here, "
+            f"with nothing written for it. Re-run once the server "
+            f"answers.",
+            verbose,
+        )
+
+    try:
+        run_workers(ctx, sched, work, parallel, verbose)
+    finally:
         summary()
-        return 1
-    summary()
-    return 1 if rejected else 0
+    if counts["no_verdict"]:
+        return EXIT_NO_VERDICT
+    return 1 if counts["rejected"] or counts["cycle"] else 0

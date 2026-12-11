@@ -101,9 +101,11 @@ def setup_code(
         return code
     # proofs run --parallel N (always set there; absent on verify / repair).
     parallel = getattr(args, "parallel", None)
-    # proofs verify / repair --parallel: how many verifiers may run at the
-    # same time (at most the four steps).
+    # proofs verify / repair --parallel-verifiers: how many of a lemma's
+    # verifiers may run at the same time (at most the four steps), and
+    # --parallel: how many lemmas (absent on proofs run).
     verifiers = min(max(1, getattr(args, "parallel_verifiers", 1)), 4)
+    lemmas = max(1, getattr(args, "parallel_lemmas", 1))
     try:
         user = config.ensure_user_id()
         paths = workspace.resolve(conjecture or args.conjecture, root)
@@ -122,10 +124,11 @@ def setup_code(
     warnings = limits_mod.check(lim)
     # How many scripts this command may run at once: one per loop that may
     # run code. proofs run gives its first code.loops loops (at most
-    # --parallel) the tool; verify and repair let up to code.loops of their
-    # parallel verifiers run a script at the same time, the rest waiting
-    # their turn (Runner's semaphore).
-    wanted = max(1, parallel) if parallel is not None else verifiers
+    # --parallel) the tool; verify and repair let up to code.loops of the
+    # N x V verifiers (and re-provers) of their N lemmas at once run a
+    # script at the same time, the rest waiting their turn (Runner's
+    # semaphore).
+    wanted = max(1, parallel) if parallel is not None else lemmas * verifiers
     code.loops = min(lim.loops, wanted)
     backend: Optional["sandbox.Backend"] = None
     if not args.unsandboxed_code:
@@ -192,11 +195,12 @@ def setup_code(
     if parallel is not None:
         tools_desc += (f"; {code.loops} of {max(1, parallel)} loop(s) may "
                        f"run code")
-    elif verifiers > 1:
-        tools_desc += (f"; {code.loops} script(s) at once across "
-                       f"{verifiers} parallel verifiers"
+    elif wanted > 1:
+        across = (f"{lemmas} lemma(s) x {verifiers} verifier(s)"
+                  if lemmas > 1 else f"{verifiers} parallel verifiers")
+        tools_desc += (f"; {code.loops} script(s) at once across {across}"
                        + (f" (code.loops = {lim.loops})"
-                          if code.loops < verifiers else ""))
+                          if code.loops < wanted else ""))
     ui.log(
         f"code tools: {tools_desc} "
         f"({'sandboxed: ' + backend.name if backend else 'UNSANDBOXED'}; {lim.timeout} s, "

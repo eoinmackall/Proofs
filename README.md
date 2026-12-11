@@ -733,7 +733,7 @@ server options.
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
 | `--resume RUN_ID` | off | Continue the given run from its checkpoint. |
 | `--parallel N` | 1 | Run N workers around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once (N × V with `--parallel-verifiers V`). `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Workers and the buffer](#workers-and-the-buffer). |
-| `--parallel-verifiers V` | 1 | Run up to V of a proof's verifier checks at once (3, or 4 for a proof resting on a computation): the first rejection ends the check without waiting for the rest, and an acceptance still needs them all. Verifiers that run code share the run's script slots, waiting for a turn. |
+| `--parallel-verifiers V` | 1 | Run up to V of a proof's verifier checks at once (3, or 4 for a proof resting on a computation): the first rejection ends the check without waiting for the rest, and an acceptance still needs them all. Verifiers that run code share the run's script slots, waiting for a turn. `proofs verify` and `proofs repair` take it too, with `--parallel N` for how many lemmas they work on at once: see [Verify, repair, prune and status](#verify-repair-prune-and-status). |
 | `--ctx-budget N` | 65536 | The most one call may take, prompt plus generation, in tokens: each loop's share of the server (a run with `--parallel N` holds up to N × this), and how long a model may think before its trace is compacted. Never sent to the server; each call's `max_tokens` is sized from it. The server's own window (llama.cpp's `-c` per slot, vLLM's `--max-model-len`, SGLang's `--context-length`), where the probe reads it, caps it. Where nothing is read, budgeting above the server's window is caught at once from the server's 400, which names its real limit and the `--ctx-budget` to re-run with. A model in `llm.models` takes a `ctx_budget` field instead (it was `num_ctx`). |
 | `--mode {auto,manual}` | `auto` | Automated selection vs. manual menu at the planning step. |
 | `--hotkey KEY` | `h` | Keystroke that toggles auto/manual mid-run (pass `''` to disable). |
@@ -974,7 +974,7 @@ prints what is in effect and where each value came from.
 | --- | --- | --- |
 | `code.timeout` | 600 | Seconds one execution may run. |
 | `code.memory` | 8G | Memory one execution's processes may hold, all together. Its private `/tmp` (where its `$HOME` is) is held in memory too, and capped separately at the same size. |
-| `code.loops` | 1 | How many loops of one command may run code: `proofs run` gets min(`code.loops`, `--parallel`) [coding loops](#coding-loops); `verify` and `repair` let up to `code.loops` of their parallel verifiers run a script at once. Per command: two commands running at once each get their own. |
+| `code.loops` | 1 | How many loops of one command may run code: `proofs run` gets min(`code.loops`, `--parallel`) [coding loops](#coding-loops); `verify` and `repair` let up to `code.loops` of the N × V verifiers (and re-provers) of their `--parallel N` and `--parallel-verifiers V` run a script at once, the rest waiting their turn. Per command: two commands running at once each get their own. |
 | `code.threads` | 1 | Threads one execution is told to use (OpenMP, BLAS, Sage); as many as you pass. |
 | `code.max_tasks` | 32 | Processes and threads one execution may have at once: a guard against a runaway fork. It counts threads, so keep it above `code.threads`. |
 | `code.output_cap` | 1M | Bytes of output one execution may write. |
@@ -1243,19 +1243,26 @@ first three kinds hold, as far as the proofs allow.
   id, in the repair's own run stream. A new proof under the same statement
   leaves every dependent's certificate valid. If the reviser revised the
   statement or replaced it with a new lemma, the lemmas citing it lose their
-  certificates, so the repair then climbs the dependents in dependency
-  order, re-verifying each one whose certificate no longer matches and
-  re-proving any that are rejected; one that cannot be re-proved stays
-  suspended. Repair refuses a
-  [forked](#streams) lemma, the one named or one the climb reaches, since a
+  certificates, so the repair then walks the lemmas above it, each once
+  everything it cites there is settled, re-verifying each one that cites a
+  statement the repair revised (and only those) and re-proving any that
+  are rejected; one that cannot be re-proved stays suspended, and so does
+  everything above it. A lemma above that also cites another lemma that
+  stays suspended (another refuted one, say: `--all` repairs those
+  together; or one already uncertified, for `proofs verify --uncertified`)
+  is skipped rather than checked against a statement about to change.
+  Repair refuses a
+  [forked](#streams) lemma, the one named or one the walk reaches, since a
   reproof would supersede only one of its versions: if one of them is
   certified, `proofs prune` resolves the fork; otherwise delete all but one
   version by hand (the message names where they are), then repair.
 - **`proofs repair --all DIR`** repairs every lemma a refutation counts
-  against, each as above, cited lemmas first. The refuted lemmas are read
-  once, at the start, and each is tried at most once: one rejected again
-  keeps its new refutation for the next run, and one a climb has already
-  reached is not repaired again. A refuted lemma citing one that stays
+  against, each as above, cited lemmas first, and re-checks the lemmas
+  above them in the same walk: a lemma citing two refuted lemmas is
+  re-checked once, after both, against their final statements. The refuted
+  lemmas are read once, at the start, and every lemma is tried at most
+  once: one rejected again keeps its new refutation for the next run. A
+  refuted lemma citing one that stays
   suspended — forked, on a cycle, citing what is not there, uncertified, or
   one this run could not repair — is skipped, and so is everything above
   it; so is one refuted by a re-execution, without `--tools`. A missing
@@ -1263,6 +1270,19 @@ first three kinds hold, as far as the proofs allow.
   skipped, not reached) and the suspension line; the exit code is 0 when
   nothing failed, 1 when a lemma could not be re-proved, 3 on a missing
   verdict.
+- **Parallelism.** `proofs verify` and `proofs repair` take the same two
+  flags as `proofs run`. `--parallel N` works on up to N lemmas of a walk
+  at once (`verify --full`, `verify --uncertified`, and the refuted lemmas
+  and the lemmas above them in a repair); `--parallel-verifiers V` runs up
+  to V of one lemma's verifier checks at once, so up to N × V verifier
+  calls may be in flight. A lemma starts only once every lemma it cites in
+  the walk is settled, and none is worked on twice or by two workers at
+  once, so N changes how long a walk takes, not what it does. A stop — a
+  rejection under `--full`, a missing verdict — starts nothing new and lets
+  the lemmas in flight finish; Ctrl-C abandons them (a commit in progress
+  finishes first). With N > 1 each worker's log lines are prefixed with
+  its name (`[worker-2]`), and `--run-code` still asks about one lemma's
+  scripts at a time.
 - **`proofs status DIR LEMMA_ID`** lists, for the lemma and everything it
   cites, each lemma's current hash, the stream file of its current version,
   its valid certificates with how many times each was issued, and whether
@@ -1503,6 +1523,7 @@ proofs/
     proof.py           # the proof loop: prover -> verifiers -> reviser
     verifiers.py       # one verification step
     parallel.py        # the run: buffer, scheduler, N workers
+    schedule.py        # verify / repair --parallel: the walk's lemma scheduler
     manual.py          # manual mode: the menu, the operator's own proof
     mode.py            # the auto/manual toggle
     verify.py, repair.py  # proofs verify, proofs repair

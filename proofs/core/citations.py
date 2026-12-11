@@ -2,7 +2,7 @@
 
 A lemma records only what it cites (cited_lemmas). The other direction —
 which lemmas cite this one — is what suspension spreads along, what proofs
-repair climbs and what proofs prune follows, and what search_lemmas filters
+repair walks up and what proofs prune follows, and what search_lemmas filters
 by. build_cited_by makes the whole map in one pass over every citation;
 the Dag keeps the map it built (Dag.cited_by_map) and answers for one
 lemma from it (Dag.cited_by), carrying it across its own commits rather

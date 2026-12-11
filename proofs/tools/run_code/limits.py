@@ -19,8 +19,9 @@ The keys:
     code.memory         memory one execution may hold (PSS, all its processes)
     code.loops          how many loops of one command may run code: proofs
                         run takes min(code.loops, --parallel) coding loops,
-                        verify and repair min(code.loops, their parallel
-                        verifiers). Per command: two commands running at once
+                        verify and repair min(code.loops, N x V for their
+                        --parallel N and --parallel-verifiers V), the rest
+                        queueing. Per command: two commands running at once
                         each take their own
     code.threads        threads one execution is told to use (OMP, BLAS, Sage)
     code.max_tasks      processes and threads one execution may have at once:
