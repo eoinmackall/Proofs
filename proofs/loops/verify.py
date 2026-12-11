@@ -378,7 +378,7 @@ def review_stored(
     remaining = [agent for agent in steps if agent not in accepted]
     with fan_out(ctx, remaining, run_step, ctx.settings.parallel_verifiers) as results:
         if results.parallel:
-            ctx.status(role=f"{results.workers} verifiers")
+            ctx.status(role="verifiers")
             ctx.ui.log(
                 f"Running {len(steps)} verifier checks on {lemma_id}, "
                 f"{results.workers} at a time.",

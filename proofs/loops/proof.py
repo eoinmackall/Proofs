@@ -1168,7 +1168,7 @@ def _proof_loop(
             # rejection among them is the better reason to give the reviser.
             with fan_out(ctx, to_run, run_step, ctx.settings.parallel_verifiers) as results:
                 if results.parallel:
-                    ctx.status(role=f"{results.workers} verifiers")
+                    ctx.status(role="verifiers")
                 for agent, outcome in results:
                     if outcome is None:
                         stopped = True

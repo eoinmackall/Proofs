@@ -42,11 +42,15 @@ class PlainUI:
         """agent has stopped: its row goes."""
         self.board.remove(agent)
 
+    def label(self, agent: str) -> None:
+        """The calling thread's log lines are agent's, though agent has no
+        row of its own (a parallel verifier, fan_out). Nothing to do here:
+        plain lines carry no label; a live renderer keeps it (LiveUI)."""
+
     def forget(self, agent: str) -> None:
-        """The calling thread, which was agent, is leaving without its row:
-        someone else retired the row already (fan_out.close), and a new
-        thread may hold the same name now. Nothing to do here; a live
-        renderer drops the thread's label (LiveUI)."""
+        """The calling thread, which was agent, is leaving without a row to
+        retire (label). Nothing to do here; a live renderer drops the
+        thread's label (LiveUI)."""
 
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:

@@ -75,15 +75,20 @@ def _run_verifier(
     return verdicts.read_verdict(role, res)
 
 
-class _QuietWhenCancelled:
-    """A verifier thread's UI: the shared one, until the thread is
-    cancelled. A verifier nobody is waiting for any more says nothing:
-    its log lines would read as part of the verification that moved on,
-    and its status would put back the row fan_out took away."""
+class _VerifierUI:
+    """A verifier thread's UI: the shared one, except that the thread has
+    no row of its own on the board. The loop it verifies for keeps its one
+    row ("verifiers"): the thread's role changes are dropped, and its
+    events (a wait at a gate, a server outage) go to the loop's row. Its
+    log lines keep its own label ("loop-2/verifier_1", LiveUI.label).
+    Once cancelled it says nothing at all: its log lines would read as
+    part of the verification that moved on, and its events would land on
+    a row that has moved on too."""
 
-    def __init__(self, ui: Any, cancel: Any) -> None:
+    def __init__(self, ui: Any, cancel: Any, parent: str) -> None:
         self._ui = ui
         self._cancel = cancel
+        self._parent = parent
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._ui, name)
@@ -92,9 +97,12 @@ class _QuietWhenCancelled:
         if not self._cancel.is_set():
             self._ui.log(*args, **kwargs)
 
-    def status(self, *args: Any, **kwargs: Any) -> None:
-        if not self._cancel.is_set():
-            self._ui.status(*args, **kwargs)
+    def status(self, agent: str, **fields: str) -> None:
+        event = fields.get("event")
+        if event and not self._cancel.is_set():
+            # The board directly: ui.status would also make the loop's
+            # name this thread's log label.
+            self._ui.board.update(self._parent, event=event)
 
 
 def with_verifier_failover(ctx, run_check: Callable[[], Any],
@@ -144,8 +152,9 @@ class fan_out:
     another in the calling thread on ctx itself, exactly as a plain loop
     would. Otherwise each step gets a thread of its own context
     (Context.for_loop: its own status row, "<agent>/<role>", and the code
-    directory the calling loop would have given it) and results arrive in
-    the order the verifiers finish, not in step order.
+    directory the calling loop would have given it; no status row — the
+    calling loop's row stands for them all, _VerifierUI) and results
+    arrive in the order the verifiers finish, not in step order.
 
     The caller decides when the verification is over. drain() starts no
     further step but keeps handing back the ones already running (a
@@ -203,10 +212,6 @@ class fan_out:
         """Stop: start nothing more, and cancel the steps still running."""
         self._draining = True
         self._cancel.set()
-        with self._lock:
-            running, self._running = self._running, []
-        for agent in running:
-            self.ctx.ui.done(self._row(agent))
 
     def abandoned(self) -> List[str]:
         """The steps still running (call before leaving the with block: these
@@ -236,29 +241,24 @@ class fan_out:
             # there (reasoning.VerifierFailover).
             pinned=dict(self.ctx.loop.pinned),
         )
-        sctx.ui = _QuietWhenCancelled(self.ctx.ui, self._cancel)
+        sctx.ui = _VerifierUI(self.ctx.ui, self._cancel, self.ctx.loop.agent)
+        # The thread's log lines are labelled with its own name.
+        self.ctx.ui.label(row)
         try:
-            result, ok = self.run_step(sctx, agent), True
-        except Cancelled:
-            result, ok = None, None
-        except BaseException as e:  # raised again in the calling thread
-            result, ok = e, False
-        # Who retires the row is settled under the lock: close() retires
-        # the rows of the steps still running, so a step still on the list
-        # retires its own; one close() got to first leaves it alone — the
-        # next check's verifier of this role may hold a row of the same
-        # name by now. The row goes, the step stops counting as running and
-        # its result is filed in one step, before the calling thread can
-        # act on the result and start a check that reuses the row's name.
-        # (The board's lock is never held while this one is taken.)
-        with self._lock:
-            retired = agent not in self._running
-            if not retired:
-                self.ctx.ui.done(row)
+            try:
+                result, ok = self.run_step(sctx, agent), True
+            except Cancelled:
+                result, ok = None, None
+            except BaseException as e:  # raised again in the calling thread
+                result, ok = e, False
+            # The step stops counting as running and its result is filed
+            # in one step, so the calling thread never sees a step that is
+            # neither.
+            with self._lock:
                 self._running.remove(agent)
                 if ok is not None and not self._cancel.is_set():
                     self._results.put((agent, ok, result))
-        if retired:
+        finally:
             self.ctx.ui.forget(row)
 
     def __iter__(self) -> Iterator[Tuple[str, Any]]:

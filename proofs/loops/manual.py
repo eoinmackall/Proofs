@@ -133,7 +133,7 @@ def _verify_operator_proof(
         with fan_out(ctx, list(VERIFIER_AGENTS), run_step,
                      ctx.settings.parallel_verifiers) as results:
             if results.parallel:
-                ctx.status(role=f"{results.workers} verifiers")
+                ctx.status(role="verifiers")
             for agent, (decision, justification) in results:
                 if not _operator_verdict(agent, decision, justification):
                     rest = results.abandoned()

@@ -383,14 +383,18 @@ class LiveUI(PlainUI):
         super().status(agent, **fields)
 
     def done(self, agent: str) -> None:
-        # A finished thread's label goes with its row: parallel verifiers
-        # start new threads for every check, and the map would otherwise
+        # A finished thread's label goes with its row, so the map does not
         # grow for the whole run. Only the thread's own entry, so a caller
         # retiring another thread's row keeps its label.
         self.forget(agent)
         super().done(agent)
 
+    def label(self, agent: str) -> None:
+        self._agents[threading.get_ident()] = agent
+
     def forget(self, agent: str) -> None:
+        # Parallel verifiers start new threads for every check (label);
+        # each drops its entry on the way out.
         ident = threading.get_ident()
         if self._agents.get(ident) == agent:
             self._agents.pop(ident, None)
