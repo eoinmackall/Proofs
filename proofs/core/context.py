@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional, Set, Tuple
 
 from ..ui.plain import PlainUI
 from ..workspace.settings import Settings
+from .cancel import Cancel
 
 
 @dataclass
@@ -103,8 +104,18 @@ class RunState:
     # The live ParallelState, or None before proofs run starts its loops
     # (and in verify and repair).
     parallel: Any = None
-    # The interrupt bookkeeping (core.interrupts).
+    # The run's root cancellation scope (core.cancel): every worker's scope
+    # is a child of it, so setting it — on a stop, or Ctrl-C — abandons the
+    # model calls, waits and scripts in flight on every worker thread.
+    cancel: Cancel = field(default_factory=Cancel)
+    # The interrupt bookkeeping (core.interrupts): Ctrl-Cs counted by the
+    # signal handler, which does nothing else for proofs run; the main
+    # thread acts on them (interrupts.wait_for_workers).
     sigint_count: int = 0
+    # The worker threads waiting on the operator at the manual menu (by
+    # thread name): no cancel reaches a read of the terminal, so a
+    # shutdown does not wait for them (interrupts.shutdown).
+    at_menu: Set[str] = field(default_factory=set)
     commit_cond: threading.Condition = field(default_factory=threading.Condition)
     commits_in_progress: int = 0
     sigint_pending: bool = False
@@ -120,8 +131,10 @@ class RunState:
     # Whether the conjecture's library can be searched (tools/search_library),
     # looked up the first time an agent could be offered it; None until then.
     library: Any = None
-    # The once-a-run notes already given (by what each is about).
+    # The once-a-run notes already given (by what each is about), under
+    # said_lock: workers on several threads give them.
     said: Set[str] = field(default_factory=set)
+    said_lock: Any = field(default_factory=threading.Lock)
     # The run's stream writers, by kind (core.dag.writer), and every lemma id
     # the run has handed out (core.dag.new_lemma_id), committed or not.
     writers: Dict[str, Any] = field(default_factory=dict)
@@ -152,9 +165,13 @@ class LoopState:
     # the context window.
     window: Any = None
     window_override: Optional[Tuple[int, ...]] = None
-    # Set (a threading.Event) on a verifier thread of a parallel
-    # verification (loops/verifiers.py, fan_out): once it fires, the
-    # thread's next model request raises reasoning.Cancelled instead.
+    # The thread's cancellation scope (core.cancel.Cancel): a worker's of
+    # proofs run (a child of RunState.cancel), narrowed for a plan task
+    # (the operator's replan sets it) and for each verifier thread of a
+    # parallel verification (fan_out, once its verdict is in). Once set,
+    # the thread's model call in flight is abandoned and its next check
+    # raises Cancelled. None on the main thread of verify and repair,
+    # where Ctrl-C reaches the call directly.
     cancel: Any = None
     # Model fallback (--with-fallback, loops/reasoning.py): the roles this
     # thread's calls are pinned to another model for, by role — a call

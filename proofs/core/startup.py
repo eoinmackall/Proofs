@@ -222,7 +222,7 @@ from ..loops.mode import DEFAULT_MODE, HOTKEY_KEYS
 from ..loops.parallel import run_parallel
 from ..loops.models import attach as attach_models
 from ..loops.models import build as build_models
-from ..loops.reasoning import _fail_context_length, _fail_quota
+from ..loops.reasoning import _fail_context_length, _fail_terminal
 from ..tools.run_code.setup import add_code_flags, setup_code
 from ..ui import live
 from ..ui.input import HotKey
@@ -302,8 +302,22 @@ def main(
         help=(
             "Run N workers around one shared DAG, each planning, generating "
             "candidate lemmas or proving as the run needs, so the run makes "
-            "at most N model calls at once (default: 1). The manual mode, "
-            "when set, takes the place of one of the workers (loop-0)."
+            "at most N model calls at once (N x V with --parallel-verifiers "
+            "V; default: 1). The manual mode, when set, takes the place of "
+            "one of the workers (loop-0)."
+        ),
+    )
+    parser.add_argument(
+        "--parallel-verifiers",
+        type=_positive,
+        default=1,
+        metavar="V",
+        help=(
+            "Run up to V of a proof's verifier checks at once (there are 3, "
+            "or 4 for a proof that rests on a computation). The first "
+            "rejection ends the check without waiting for the rest; an "
+            "acceptance needs them all. With --parallel N, up to N x V "
+            "model calls may be in flight. Default: 1, one after another."
         ),
     )
     parser.add_argument(
@@ -354,6 +368,7 @@ def main(
     ctx.settings.strategy, ctx.settings.strategy_dial = args.strategy
     ctx.settings.window_size = args.window_size
     ctx.settings.tool_mode = args.tool_mode
+    ctx.settings.parallel_verifiers = args.parallel_verifiers
 
     ctx.run.mode = args.mode
 
@@ -422,8 +437,9 @@ def main(
         ctx.ui.log("mode=manual — you pick the lemma at every planning step.", args.verbose)
 
     # Ctrl-C writes the checkpoint from the shared state (ctx.run.parallel)
-    # and exits 130; a second Ctrl-C force-quits. Installed
-    # now, once the paths exist, so the handler can always write.
+    # and exits 130; a second Ctrl-C force-quits. The handler only counts
+    # it while the workers run (the main thread shuts down); installed
+    # now, once the paths exist, so the shutdown can always write.
     signal.signal(
         signal.SIGINT, lambda signum, frame: _on_sigint(ctx, signum, frame)
     )
@@ -436,9 +452,16 @@ def main(
     except llm.ContextLengthError as e:
         _fail_context_length(ctx, e)
         sys.exit(1)
-    except llm.QuotaExhausted as e:
-        _fail_quota(ctx, e)
+    except llm.TerminalError as e:
+        _fail_terminal(ctx, e)
         sys.exit(1)
+    except KeyboardInterrupt:
+        # A Ctrl-C with no worker running (before they start, or after
+        # they end): what is on disk is the last checkpoint and every
+        # record that landed.
+        ctx.ui.log("\nInterrupted with no loop running; nothing new to "
+                   "checkpoint.", err=True)
+        sys.exit(130)
     finally:
         ctx.ui.close()
         ctx.run.hotkey.stop()

@@ -410,6 +410,9 @@ def run(action: str, dir_arg: str, rest: List[str], root: Optional[Path],
         except llm.ContextLengthError as e:
             ctx.ui.log(reasoning._context_length_message(e, e.model or ctx.models.for_role(ROLE)))
             return 1
+        except llm.TerminalError as e:
+            ctx.ui.log(reasoning.terminal_message(e))
+            return 1
     except LibraryError as e:
         print(f"{prog}: {e}", file=sys.stderr)
         return 1

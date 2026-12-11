@@ -2,9 +2,10 @@
 configured model, made and probed by connect(); which model serves which
 role is routing.py's.
 
-The transport is OpenAI-compatible (openai_compat.py): a local llama-server
-or a hosted API at its base URL, which is all that is needed for now; a
-server speaking something else is a new Backend beside it.
+Two transports: OpenAI-compatible (openai_compat.py: a local llama-server
+or a hosted API at its base URL) and the Anthropic Messages API
+(anthropic.py), both over the shared HTTP layer (transport.py); a server
+speaking something else is a new Backend beside them.
 """
 
 from __future__ import annotations
@@ -12,16 +13,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional
 
+from ..core.cancel import Cancel, Cancelled
 from .base import (
-    DEFAULT_CTX_BUDGET, Backend, ContextLengthError, Profile, QuotaExhausted, Reply, ToolCall,
-    ToolsUnsupported, reasoning_chars,
+    DEFAULT_CTX_BUDGET, Backend, ContextLengthError, LLMError, Overloaded,
+    Profile, QuotaExhausted, RateLimited, Reply, RequestRejected,
+    TerminalError, ToolCall, ToolsUnsupported, TransientError,
+    reasoning_chars,
 )
+from . import transport
 from .anthropic import AnthropicBackend
 from .openai_compat import OpenAICompatibleBackend
 from .routing import Flags, Model, Models, RoutingError
 
 __all__ = [
-    "AnthropicBackend", "Backend", "Connection", "ContextLengthError",
+    "AnthropicBackend", "Backend", "Cancel", "Cancelled", "Connection",
+    "ContextLengthError", "LLMError", "Overloaded", "RateLimited",
+    "RequestRejected", "TerminalError", "TransientError",
     "ProbeError",
     "Flags", "Model",
     "Models", "Profile", "QuotaExhausted", "Reply", "RoutingError", "ToolCall",
@@ -31,18 +38,22 @@ __all__ = [
 
 
 def make_backend(model: str, host: str,
-                 timeout: int = 1800,
+                 timeout: float = transport.READ_TIMEOUT,
                  api_key: Optional[str] = None,
-                 backend: str = "auto") -> Backend:
+                 backend: str = "auto",
+                 connect_timeout: float = transport.CONNECT_TIMEOUT) -> Backend:
     # No fallbacks: the model and host are always the caller's (--model,
     # --host), and a key is sent only when one is passed (--api-key). The
     # backend picks the transport: "anthropic" the Messages API
     # (anthropic.py), every other value the OpenAI-compatible one, in its
     # dialect.
+    # timeout is the read timeout of a chat call (the longest silence in
+    # its stream); connect_timeout every request's (transport.py).
     if backend == "anthropic":
-        return AnthropicBackend(model, host, timeout, api_key or None)
+        return AnthropicBackend(model, host, timeout, api_key or None,
+                                connect_timeout)
     return OpenAICompatibleBackend(model, host, timeout, api_key or None,
-                                   backend)
+                                   backend, connect_timeout)
 
 
 class ProbeError(Exception):
@@ -62,8 +73,9 @@ class Connection:
     notes: str
 
 
-def connect(model: str, host: str, timeout: int, api_key: Optional[str],
-            backend: str, ctx_budget: Optional[int]) -> Connection:
+def connect(model: str, host: str, timeout: float, api_key: Optional[str],
+            backend: str, ctx_budget: Optional[int],
+            connect_timeout: float = transport.CONNECT_TIMEOUT) -> Connection:
     """Make the backend, probe it, and settle the context budget.
 
     The budget is the most one call — prompt plus generation — may take:
@@ -76,7 +88,8 @@ def connect(model: str, host: str, timeout: int, api_key: Optional[str],
     (ContextLengthError). A model the probe found unservable
     (Profile.error) is not a "degrade to defaults" situation — every call
     would fail — so it raises ProbeError before a token is spent."""
-    b = make_backend(model, host, timeout, api_key=api_key, backend=backend)
+    b = make_backend(model, host, timeout, api_key=api_key, backend=backend,
+                     connect_timeout=connect_timeout)
     prof = b.probe()
     if prof.error:
         raise ProbeError(prof.error)

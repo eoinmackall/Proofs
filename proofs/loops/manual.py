@@ -25,7 +25,7 @@ from ..validity.citations import check_citations
 from ..validity.steps import VERIFIER_AGENTS, role_of
 from .prompts import _wrap, render, verifier_context
 from .reasoning import VERIFIER_ROLE, _recorded_model, pinned
-from .verifiers import _run_verifier, with_verifier_failover
+from .verifiers import _run_verifier, fan_out, with_verifier_failover
 
 
 def _operator_citation_check(
@@ -119,36 +119,57 @@ def _verify_operator_proof(
     )
     ctx.status(lemma=lemma_id, attempt="")
 
+    def run_step(step_ctx, agent: str) -> Tuple[str, str]:
+        return _run_verifier(step_ctx, role_of(agent), verifier_sys[agent],
+                             verifier_user, verbose)
+
     def run_check() -> bool:
-        """The three checks; whether all accepted. Run again from the
-        start on the fallback model when a verifier's call fails over
-        (--with-fallback), so the certificate names one model."""
-        for step, agent in enumerate(VERIFIER_AGENTS, 1):
-            role = role_of(agent)
-            decision, justification = _run_verifier(
-                ctx,
-                role, verifier_sys[agent], verifier_user, verbose,
-            )
+        """The three checks; whether all accepted. Up to
+        ctx.settings.parallel_verifiers at once (fan_out): the first
+        refusal of any kind ends the check, the rest not waited for. Run
+        again from the start on the fallback model when a verifier's call
+        fails over (--with-fallback), so the certificate names one
+        model."""
+        with fan_out(ctx, list(VERIFIER_AGENTS), run_step,
+                     ctx.settings.parallel_verifiers) as results:
+            if results.parallel:
+                ctx.status(role=f"{results.workers} verifiers")
+            for agent, (decision, justification) in results:
+                if not _operator_verdict(agent, decision, justification):
+                    rest = results.abandoned()
+                    if rest:
+                        ctx.ui.log(f"Not waiting for "
+                                   f"{', '.join(role_of(a) for a in rest)}.",
+                                   verbose)
+                    return False
+        return True
+
+    def _operator_verdict(agent: str, decision: str,
+                          justification: str) -> bool:
+        """Log one verifier's verdict on the operator's proof; whether the
+        check goes on."""
+        step = VERIFIER_AGENTS.index(agent) + 1
+        role = role_of(agent)
+        ctx.ui.log(
+            f"Verifier {step}/{len(VERIFIER_AGENTS)} ({role}): "
+            f"{decision.upper() or '???'} — {justification}",
+            verbose,
+        )
+        if decision == verdicts.REJECT:
             ctx.ui.log(
-                f"Verifier {step}/{len(VERIFIER_AGENTS)} ({role}): "
-                f"{decision.upper() or '???'} — {justification}",
+                f"Your proof of {lemma_id} was rejected by {role}; nothing "
+                f"was added. Back to the menu.",
                 verbose,
             )
-            if decision == verdicts.REJECT:
-                ctx.ui.log(
-                    f"Your proof of {lemma_id} was rejected by {role}; nothing "
-                    f"was added. Back to the menu.",
-                    verbose,
-                )
-                return False
-            if decision != verdicts.ACCEPT:
-                ctx.ui.log(
-                    f"No verdict on your proof of {lemma_id} from {role} (the "
-                    f"server failed or the reply could not be read); nothing "
-                    f"was added. Back to the menu.",
-                    verbose,
-                )
-                return False
+            return False
+        if decision != verdicts.ACCEPT:
+            ctx.ui.log(
+                f"No verdict on your proof of {lemma_id} from {role} (the "
+                f"server failed or the reply could not be read); nothing "
+                f"was added. Back to the menu.",
+                verbose,
+            )
+            return False
         return True
 
     with pinned(ctx, {}):

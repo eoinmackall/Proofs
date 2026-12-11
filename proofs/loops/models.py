@@ -16,7 +16,7 @@ from typing import Any, Optional, Sequence
 
 from .. import llm
 from ..workspace.settings import Settings
-from .reasoning import REQUEST_TIMEOUT, ROLES, SAME_MODEL
+from .reasoning import ROLES, SAME_MODEL
 
 
 def build(settings: Settings, flags: "llm.Flags") -> "llm.Models":
@@ -30,7 +30,10 @@ def attach(ctx: Any, models: "llm.Models", verbose: bool,
     """Connect the models of the roles the command calls (roles; every
     role when None), make them ctx's, and log what the probes found and,
     when more than one model serves the command, which serves which role."""
-    notes = models.connect(REQUEST_TIMEOUT, roles)
+    settings = ctx.settings
+    # -1: no read limit (a stream may stay silent as long as it likes).
+    read = None if settings.read_timeout < 0 else float(settings.read_timeout)
+    notes = models.connect(read, roles, float(settings.connect_timeout))
     ctx.models = models
     for note in notes:
         ctx.ui.log(note, verbose)

@@ -25,8 +25,10 @@ by the server's own window where the probe reads one), temperature (sent with ev
 default none is sent, and the server's own applies; the Anthropic API
 takes none), effort (how hard a reasoning model thinks, where the API
 takes it: EFFORTS lists each backend's levels; by default none is sent)
-and api_key_env, the name of the environment variable that holds its API
-key. A key itself is never read
+api_key_env, the name of the environment variable that holds its API
+key, and the limits its calls are held to (llm/limits.py): rpm (requests
+a minute), tpm (tokens a minute) and max_concurrency (calls in flight at
+once), each entry's own. A key itself is never read
 from a file: a settings file is one `git add`, backup or
 tarball away from being shared, so a file that holds one is refused.
 
@@ -90,6 +92,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -106,7 +109,9 @@ BACKENDS = ("auto", "llamacpp", "openai", "anthropic")
 DEFAULT_HOSTS = {"anthropic": "https://api.anthropic.com"}
 # The fields a file's model entry may hold.
 _FIELDS = ("host", "model", "backend", "ctx_budget", "temperature", "effort",
-           "api_key_env")
+           "api_key_env", "rpm", "tpm", "max_concurrency")
+# The limit fields, each a positive integer (llm/limits.py).
+_LIMIT_FIELDS = ("rpm", "tpm", "max_concurrency")
 # The effort levels each API takes: the Anthropic API's output_config.effort
 # (which levels a model takes is probed, AnthropicBackend.effort_error), and
 # the OpenAI-compatible reasoning_effort, whose levels vary by provider and
@@ -163,6 +168,10 @@ class ModelSpec:
     # The reasoning effort (EFFORTS), sent the same way.
     effort: Optional[str] = None
     api_key_env: Optional[str] = None
+    # The limits its calls are held to (llm/limits.py); None for none.
+    rpm: Optional[int] = None
+    tpm: Optional[int] = None
+    max_concurrency: Optional[int] = None
     # From --api-key only: a file never holds a key.
     api_key: Optional[str] = field(default=None, repr=False)
     # Where it was defined, for messages: a file, or "flags".
@@ -256,12 +265,21 @@ def parse_model(name: str, raw: Any, source: str) -> ModelSpec:
         raise RoutingError(
             f"{where}: api_key_env must name an environment variable, "
             f"not {env!r}")
+    limits: Dict[str, int] = {}
+    for key in _LIMIT_FIELDS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RoutingError(
+                f"{where}: {key} must be a positive integer, not {value!r}")
+        limits[key] = value
     return ModelSpec(host=host.strip(), model=raw["model"].strip(),
                      backend=backend, ctx_budget=ctx_budget,
                      temperature=(float(temperature) if temperature is not None
                                   else None),
                      effort=effort,
-                     api_key_env=env, source=source)
+                     api_key_env=env, source=source, **limits)
 
 
 @dataclass(frozen=True)
@@ -348,6 +366,23 @@ class Model:
     # The server refused extract()'s greedy sampling fields once: they are
     # not sent to it again.
     greedy_refused: bool = False
+    # Its admission gate (llm/limits.py): its own limits, and the health
+    # (cooldown, breaker) of the deployment it names, shared with every
+    # entry naming the same host, model and key; set by Models.connect.
+    gate: Any = None
+    # Guards the learned flags above: workers on several threads learn
+    # them at once (learn()).
+    _lock: Any = field(default_factory=threading.Lock, repr=False)
+
+    def learn(self, flag: str, value: Any) -> bool:
+        """Set one of the learned flags; whether this call changed it — so
+        what a run learns is announced once, by the thread that learned
+        it, however many threads find it out together."""
+        with self._lock:
+            if getattr(self, flag) == value:
+                return False
+            setattr(self, flag, value)
+            return True
 
     @property
     def requested(self) -> str:
@@ -424,8 +459,9 @@ class Models:
         """Whether more than one model serves the command."""
         return len(self.distinct()) > 1
 
-    def connect(self, timeout: int,
-                roles: Optional[Sequence[str]] = None) -> List[str]:
+    def connect(self, timeout: float,
+                roles: Optional[Sequence[str]] = None,
+                connect_timeout: Optional[float] = None) -> List[str]:
         """Make and probe the backend of each model the command uses — the
         roles it calls (every role when None), with their stages and the
         fallback — settling its window: a model only an uncalled role uses
@@ -433,17 +469,22 @@ class Models:
         (llm.describe), each naming its model when there is more than one. llm.ProbeError for a model the probe found
         unservable (unreachable, wrong base URL, key, unknown model), prefixed
         with the model; RoutingError for a key's variable not set."""
-        from . import ProbeError, connect
+        from . import ProbeError, connect, transport
+        if connect_timeout is None:
+            connect_timeout = transport.CONNECT_TIMEOUT
 
         if roles is not None:
             self._used = tuple(r for r in self._roles if r in set(roles))
         many = self.routed()
         notes: List[str] = []
+        health: Dict[str, Any] = {}
         for m in self.distinct():
             key = m.spec.key(m.name)
+            m.gate = self._gate_for(m, key, health)
             try:
                 c = connect(m.spec.model, m.spec.host, timeout, key,
-                            m.spec.backend, m.spec.ctx_budget)
+                            m.spec.backend, m.spec.ctx_budget,
+                            connect_timeout)
             except ProbeError as e:
                 raise ProbeError(f"{m.label()}: {e}" if many else str(e)) from None
             m.backend, m.profile, m.ctx_budget = c.backend, c.profile, c.ctx_budget
@@ -458,6 +499,20 @@ class Models:
                 notes.append(f"{m.label()}: {c.notes}" if many else c.notes)
         return notes
 
+    @staticmethod
+    def _gate_for(m: Model, key: Optional[str], health: Dict[str, Any]) -> Any:
+        """m's gate (llm/limits.py): m's own limits, over the health of the
+        deployment it names — the one an entry already connected for the
+        same host, model and key made, or a new one."""
+        from .limits import Gate, Health, Limits, deployment
+
+        where = deployment(m.spec.host, m.spec.model, key)
+        if where not in health:
+            health[where] = Health(f"{m.spec.model} at {m.spec.host}")
+        return Gate(m.label(), Limits(**{k: getattr(m.spec, k)
+                                         for k in _LIMIT_FIELDS}),
+                    health[where])
+
     def describe(self) -> str:
         """Which model serves which roles, a line per model, for the log."""
         lines = ["models:"]
@@ -466,9 +521,11 @@ class Models:
             roles += [f"{s} stage" for s, sm in self._stages.items() if sm is m]
             if m is self.fallback:
                 roles.append("fallback")
+            limits = m.gate.limits.describe() if m.gate is not None else ""
             lines.append(
-                f"  {m.label()} at {m.spec.host}, {m.ctx_budget:,}-token budget: "
-                f"{', '.join(roles)}"
+                f"  {m.label()} at {m.spec.host}, {m.ctx_budget:,}-token budget"
+                + (f" (limits: {limits})" if limits else "")
+                + f": {', '.join(roles)}"
             )
         return "\n".join(lines)
 

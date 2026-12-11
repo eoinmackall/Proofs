@@ -26,7 +26,7 @@
 
         # Python environment with required packages
         pythonEnv = pkgs.python3.withPackages (ps: with ps; [
-          requests
+          httpx2
           rich
           orjson
           numpy     # optional: finer, faster ancestry sketches for --strategy breadth

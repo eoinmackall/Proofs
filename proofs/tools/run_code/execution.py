@@ -57,6 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
+from ...core import cancel as cancel_mod
 from . import codetools, limits as limits_mod, sandbox
 
 POLL_SECONDS = 0.25
@@ -349,9 +350,13 @@ class Runner:
         return env
 
     def run(self, language: str, code: str, directory: Path,
-            name: str) -> RunResult:
+            name: str, cancel: Any = None) -> RunResult:
         """Run code as the file name in directory (files.py), replacing
-        what an earlier run of that file left there."""
+        what an earlier run of that file left there. cancel (core.cancel)
+        stops a wait for a slot, and kills the script if it is running:
+        Cancelled either way — and a run already cancelled touches nothing
+        (its loop's directory may be being removed)."""
+        cancel_mod.check(cancel)
         found = self.tools.get(language)
         if found is None:
             raise ValueError(
@@ -390,16 +395,19 @@ class Runner:
                                         self.limits.memory)
         out_path = directory / f"{name}.stdout.txt"
         err_path = directory / f"{name}.stderr.txt"
-        with self._slots:
-            try:
-                outcome = self._execute(command, work_dir, out_path, err_path)
-            finally:
-                shutil.rmtree(work_dir, ignore_errors=True)
+        cancel_mod.acquire(self._slots, cancel)
+        try:
+            outcome = self._execute(command, work_dir, out_path, err_path,
+                                    cancel)
+        finally:
+            self._slots.release()
+            shutil.rmtree(work_dir, ignore_errors=True)
         return self._finish(run_id, name, language, sha, found,
                             directory, outcome)
 
     def _execute(self, command: Sequence[str], work_dir: Path,
-                 out_path: Path, err_path: Path) -> Dict[str, Any]:
+                 out_path: Path, err_path: Path,
+                 cancel: Any = None) -> Dict[str, Any]:
         lim = self.limits
         started = time.monotonic()
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -418,6 +426,9 @@ class Runner:
                 raise HarnessError(f"could not start {command[0]}: {e}") from e
             with _LIVE_LOCK:
                 _LIVE.add(p)
+            # A cancel kills the script at once, from the cancelling thread.
+            unregister = (cancel.on_cancel(lambda: _kill(p))
+                          if cancel is not None else (lambda: None))
             try:
                 while p.poll() is None:
                     elapsed = time.monotonic() - started
@@ -460,11 +471,14 @@ class Runner:
                         break
                     time.sleep(POLL_SECONDS)
             finally:
+                unregister()
                 if p.poll() is None:
                     _kill(p)
                     p.wait()
                 with _LIVE_LOCK:
                     _LIVE.discard(p)
+        # A script killed for a cancel has no result worth reading.
+        cancel_mod.check(cancel)
         return {
             "returncode": p.returncode,
             "kill_reason": kill_reason,

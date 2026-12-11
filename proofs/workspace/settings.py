@@ -57,6 +57,12 @@ every key, to start from (template()). The same file holds the code limits
     llm.max_retries           attempts at one model call
     llm.max_compaction_passes compaction-and-resume passes one truncated call
                               may get before its partial work is handed on
+    llm.read_timeout          seconds a model call's reply stream may stay
+                              silent before the call counts as failed (a
+                              thinking model on an API that streams nothing
+                              while it thinks is silent until it answers)
+    llm.connect_timeout       seconds a server may take to accept a
+                              connection
 
 run.citation_recheck_base takes -1 to disable citation checks. Every other
 key but run.max_rejected_lemmas also takes -1, for no limit (a tool
@@ -99,6 +105,8 @@ DEFAULTS: Dict[str, int] = {
     "tools.max_library": 3,
     "llm.max_retries": 3,
     "llm.max_compaction_passes": 2,
+    "llm.read_timeout": 5400,
+    "llm.connect_timeout": 15,
 }
 KEYS = tuple(DEFAULTS)
 # The routing keys (llm/routing.py): objects, layered and checked there
@@ -119,6 +127,7 @@ ROUTING_KEYS = (MODELS_KEY, ROUTES_KEY)
 _BLANK_MODEL_FIELDS: Dict[str, Any] = {
     "host": "", "model": "", "api_key_env": "",
     "ctx_budget": None, "temperature": None, "effort": "",
+    "rpm": None, "tpm": None, "max_concurrency": None,
 }
 ROUTING_TEMPLATE: Dict[str, Any] = {
     MODELS_KEY: {
@@ -157,6 +166,8 @@ FIELDS: Dict[str, str] = {
     "tools.max_library": "max_library",
     "llm.max_retries": "llm_max_retries",
     "llm.max_compaction_passes": "max_compaction_passes",
+    "llm.read_timeout": "read_timeout",
+    "llm.connect_timeout": "connect_timeout",
 }
 
 # The defaults of the settings that are flags only (proofs run, proofs
@@ -193,6 +204,8 @@ class Settings:
     max_library: int = DEFAULTS["tools.max_library"]
     llm_max_retries: int = DEFAULTS["llm.max_retries"]
     max_compaction_passes: int = DEFAULTS["llm.max_compaction_passes"]
+    read_timeout: int = DEFAULTS["llm.read_timeout"]
+    connect_timeout: int = DEFAULTS["llm.connect_timeout"]
     # The lemma window (loops/strategies.py): the strategy and its dial,
     # its size, and recent's two sizes, None for half the window each.
     strategy: str = DEFAULT_STRATEGY[0]
@@ -209,7 +222,8 @@ class Settings:
     model_layers: List[Tuple[str, Any]] = field(default_factory=list)
     route_layers: List[Tuple[str, Any]] = field(default_factory=list)
     # How many of a proof's verifiers run at once (proofs verify and
-    # proofs repair --parallel); 1 runs them one after another.
+    # proofs repair --parallel, proofs run --parallel-verifiers); 1 runs
+    # them one after another.
     parallel_verifiers: int = 1
 
     def unlimited_iterations(self) -> bool:
@@ -235,6 +249,8 @@ FLAGS: Dict[str, str] = {
     "tools.max_library": "--max-library",
     "llm.max_retries": "--max-retries",
     "llm.max_compaction_passes": "--max-compaction-passes",
+    "llm.read_timeout": "--read-timeout",
+    "llm.connect_timeout": "--connect-timeout",
 }
 
 
@@ -273,8 +289,9 @@ def flag_values(args: Any) -> Dict[str, Any]:
 # The smallest value each key takes, -1 (no limit) aside.
 _MINIMUM: Dict[str, int] = {"run.max_rejected_lemmas": 0, "run.max_new_lemmas": 0}
 # The keys that do not take -1: the reject list is written into the
-# planner's prompt and the checkpoint, so it stays bounded.
-BOUNDED = frozenset({"run.max_rejected_lemmas"})
+# planner's prompt and the checkpoint, so it stays bounded; a connection
+# that never times out would hang a call on a dead host.
+BOUNDED = frozenset({"run.max_rejected_lemmas", "llm.connect_timeout"})
 
 
 def within(count: int, limit: int) -> bool:

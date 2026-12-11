@@ -1,17 +1,18 @@
 """The interface every model server is spoken to through, and the types
 that cross it.
 
-The loops (loops/reasoning.py) never import requests, never build a
+The loops (loops/reasoning.py) never import an HTTP library, never build a
 payload, and never know which model is loaded. They hold a Backend and call
 a small surface:
 
     backend.probe() -> Profile            what the server is, read at startup
     backend.chat(messages, think=..., schema=..., options={...},
-                 tools=..., tool_choice=...) -> Reply
+                 tools=..., tool_choice=..., cancel=...) -> Reply
     backend.recorded_model() -> str       the model certificates record
     backend.recorded_model_known()        whether that is read off the
                                           server yet, or only the request
-    backend.count_tokens(messages, tools) a prompt's exact size, counted by
+    backend.count_tokens(messages, tools, cancel=...)
+                                          a prompt's exact size, counted by
                                           the server; None where it cannot
     backend.chars_per_token()             the running chars/token estimate
                                           chat() keeps, for sizing a prompt
@@ -20,14 +21,19 @@ Everything that differs between servers — which endpoint, which fields a
 request may carry, how thinking is switched off, how a server says a
 prompt is too long or that it takes no tools — lives behind it, in the
 implementations: openai_compat.py (llama.cpp and the OpenAI-compatible
-APIs) and anthropic.py (the Anthropic Messages API). The errors a caller acts
-on are the ones here: ContextLengthError (a mis-sized window: stop, don't
-retry) and ToolsUnsupported (switch to the JSON tool protocol).
+APIs) and anthropic.py (the Anthropic Messages API), both over the shared
+HTTP layer (transport.py: pooled connections, split timeouts, streamed
+replies, cancellation). The errors a caller acts on are the ones here
+(LLMError and its subclasses: transient, rejected, terminal, and the
+two rejections acted on by name, ContextLengthError and ToolsUnsupported).
+cancel is a core.cancel.Cancel: set, the call in flight is abandoned and
+core.cancel.Cancelled raised.
 """
 
 from __future__ import annotations
 
 import abc
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -98,45 +104,128 @@ class Profile:
 # the workload (loops/reasoning.py), not a model property.
 
 
-class ContextLengthError(RuntimeError):
+class LLMError(RuntimeError):
+    """A model call that failed. Every error a backend raises for a call is
+    one of the subclasses below, never a transport library's own, so the
+    loops decide what to do by the class alone:
+
+      TransientError   retrying can help: no answer (a refused connection,
+                       a timeout, a dropped stream), or an answer that says
+                       "later" — 408, 409, 429, 5xx, 529. RateLimited and
+                       Overloaded are the two kinds a shared cooldown is
+                       tripped by (llm/limits.py).
+      RequestRejected  the server is up and refuses this request's shape
+                       (400, 413, 422): change the request — the loops'
+                       rescues — or give up; never wait for it.
+      TerminalError    retrying cannot help: a key rejected (401/403), a
+                       model or route unknown (404), a quota spent
+                       (QuotaExhausted), a rejection nothing rescued. The
+                       call fails over (--with-fallback) or the command
+                       stops cleanly.
+      ContextLengthError, ToolsUnsupported  two rejections the loops act
+                       on by name.
+
+    status is the HTTP status (None for no answer); error_type, code and
+    param are the structured fields of the error body where the server
+    gave them (OpenAI's error.code/param, the Anthropic API's error.type),
+    which classification reads before any wording; body is the start of
+    the raw body; retry_after the seconds the server asked to wait.
+    model is the routing.Model whose server failed, set by the caller that
+    knows it (loops/reasoning.py, _chat)."""
+
+    def __init__(self, message: str, *, status: Optional[int] = None,
+                 error_type: Optional[str] = None,
+                 code: Optional[str] = None, param: Optional[str] = None,
+                 body: str = "", retry_after: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.error_type = error_type
+        self.code = code
+        self.param = param
+        self.body = body
+        self.retry_after = retry_after
+        self.model: Any = None
+
+
+class TransientError(LLMError):
+    """Worth retrying after a pause: no answer, or a 408, 409, 429, 5xx or
+    529 (see LLMError). answered says whether the server answered at all:
+    a refused connection or a timeout is an outage, a 429 is not."""
+
+    @property
+    def answered(self) -> bool:
+        return self.status is not None
+
+
+class RateLimited(TransientError):
+    """429: a rate limit, which passes (a spent quota is QuotaExhausted)."""
+
+
+class Overloaded(TransientError):
+    """503 or 529: the server is busy; every caller should back off."""
+
+
+class RequestRejected(LLMError):
+    """400, 413 or 422: this request's shape is refused. The loops change
+    it (a rescue) or raise TerminalError.from_rejection."""
+
+
+class TerminalError(LLMError):
+    """Retrying cannot help (see LLMError). kind names why, for the
+    message: "auth" (401/403), "not_found" (404), "quota", "rejected" (a
+    400/422 no rescue fixed), or "refused" (any other 4xx)."""
+
+    kind = "refused"
+
+    def __init__(self, message: str, *, kind: Optional[str] = None,
+                 **fields: Any) -> None:
+        super().__init__(message, **fields)
+        if kind is not None:
+            self.kind = kind
+
+    @classmethod
+    def from_rejection(cls, e: LLMError) -> "TerminalError":
+        """A rejection no rescue fixed, as the terminal error it now is."""
+        out = cls(str(e), kind="rejected", status=e.status,
+                  error_type=e.error_type, code=e.code, param=e.param,
+                  body=e.body)
+        out.model = e.model
+        return out
+
+
+class QuotaExhausted(TerminalError):
+    """The API refused a call because the account's quota, credit or spend
+    limit is used up — not a rate limit, which passes: waiting does not
+    bring this one back, so the call is not retried. The loops fail it
+    over to the fallback model (--with-fallback) or stop the command."""
+
+    kind = "quota"
+
+
+class ContextLengthError(LLMError):
     """The server rejected a call: the prompt plus the requested generation
     outruns its context window.
 
-    server_limit is the server's own number, parsed from the body of its
-    400 (OpenAI- and vLLM-style); prompt_tokens is the prompt size the
-    server reported, when it gave one. This is a configuration fact, not a
-    transport hiccup: within a run the prompt only grows, so a call of this
-    shape cannot succeed on retry. It is deliberately not a
-    requests.RequestException, so the "transport error" retry loops in
-    reason() / extract() do not swallow it and burn three attempts
-    on a 400 that is guaranteed to repeat."""
+    server_limit is the server's own number, parsed from its refusal;
+    prompt_tokens is the prompt size the server reported, when it gave
+    one. When the prompt fits with room to spare, the call is sent once
+    more with a smaller generation budget (loops/reasoning.py, _chat): a
+    prompt whose size was estimated can be a little larger than thought.
+    Otherwise it is a configuration fact, not a transport hiccup: within a
+    run the prompt only grows, so a call of this shape cannot succeed on
+    retry, and the command stops with the setting that fixes it."""
 
     def __init__(self, server_limit: int,
-                 prompt_tokens: Optional[int] = None) -> None:
+                 prompt_tokens: Optional[int] = None, **fields: Any) -> None:
         self.server_limit = server_limit
         self.prompt_tokens = prompt_tokens
-        # The routing.Model whose server refused the call, set by the
-        # caller that knows it (loops/reasoning.py, _chat); None otherwise.
-        self.model: Any = None
         super().__init__(
             f"server rejected the call: its context window is "
             f"{server_limit} tokens"
             + (f" but the prompt alone is {prompt_tokens} tokens"
-               if prompt_tokens is not None else "")
+               if prompt_tokens is not None else ""),
+            **fields,
         )
-
-
-class QuotaExhausted(RuntimeError):
-    """The API refused a call because the account's quota, credit or spend
-    limit is used up — not a rate limit, which passes: waiting does not
-    bring this one back, so the call is not retried. The loops fail it
-    over to the fallback model (--with-fallback) or stop the command.
-    model is the routing.Model whose API refused, set by the caller that
-    knows it (loops/reasoning.py, _chat)."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        self.model: Any = None
 
 
 @dataclass
@@ -182,7 +271,7 @@ class Reply:
     reasoning_field: Dict[str, Any] = field(default_factory=dict)
 
 
-class ToolsUnsupported(RuntimeError):
+class ToolsUnsupported(LLMError):
     """The server refused a call because it carried `tools`: a llama-server
     launched without --jinja, or an endpoint without tool support. The
     caller switches to the JSON tool protocol (tools/base.py) and re-sends."""
@@ -206,6 +295,9 @@ class Backend(abc.ABC):
 
     def __init__(self) -> None:
         self._chars_per_token = 4.0
+        # Guards what calls on several threads learn about the server: the
+        # running estimate, and each backend's learned request shape.
+        self._lock = threading.Lock()
 
     @abc.abstractmethod
     def probe(self) -> Profile:
@@ -216,11 +308,13 @@ class Backend(abc.ABC):
              schema: Optional[Dict[str, Any]] = None,
              options: Optional[Dict[str, Any]] = None,
              tools: Optional[List[Dict[str, Any]]] = None,
-             tool_choice: Optional[str] = None) -> Reply:
+             tool_choice: Optional[str] = None,
+             cancel: Any = None) -> Reply:
         """One completion. tools is the OpenAI-style `tools` field (a
         ToolSet's specs()); a server that refuses tools raises
-        ToolsUnsupported, and a prompt too long for the server's window
-        ContextLengthError."""
+        ToolsUnsupported, a prompt too long for the server's window
+        ContextLengthError, and every other failure an LLMError subclass.
+        cancel (core.cancel.Cancel) abandons the call: Cancelled."""
 
     @abc.abstractmethod
     def recorded_model(self) -> str:
@@ -240,7 +334,8 @@ class Backend(abc.ABC):
 
     def seed_chars_per_token(self, value: float) -> None:
         """Start the running estimate from a model's calibrated value."""
-        self._chars_per_token = value
+        with self._lock:
+            self._chars_per_token = value
 
     def note_usage(self, usage: Dict[str, Any], prompt_chars: int) -> None:
         """Fold one call's token usage into the running chars/token
@@ -255,8 +350,9 @@ class Backend(abc.ABC):
             ratio = prompt_chars / prompt_tokens
             if 0.5 <= ratio <= 8.0:     # reject anything that smells like a bug
                 # exponential moving average toward the fresh measurement
-                self._chars_per_token = (0.8 * self._chars_per_token
-                                         + 0.2 * ratio)
+                with self._lock:
+                    self._chars_per_token = (0.8 * self._chars_per_token
+                                             + 0.2 * ratio)
 
     def chars_per_token(self) -> float:
         """The running chars/token estimate: the profile's calibrated seed,
@@ -264,13 +360,28 @@ class Backend(abc.ABC):
         return self._chars_per_token
 
     def count_tokens(self, messages: List[Dict[str, Any]],
-                     tools: Optional[List[Dict[str, Any]]] = None
-                     ) -> Optional[int]:
+                     tools: Optional[List[Dict[str, Any]]] = None,
+                     cancel: Any = None) -> Optional[int]:
         """The server's own count of the prompt messages (and tools, the
         OpenAI-style field) make, chat template included: what a call's
         generation budget is sized from (loops/reasoning.py,
         _prompt_tokens). None when the server offers no count, or this one
-        failed: the caller estimates instead (reasoning._estimate_tokens). A backend
+        failed: the caller estimates instead (reasoning._estimate_tokens);
+        cancel abandons it (Cancelled). A backend
         that counts also folds each count into the running estimate
         (note_usage), so what is still estimated converges on the truth."""
         return None
+
+
+def prompt_chars(messages: List[Dict[str, Any]]) -> int:
+    """A prompt's size as the loops' estimator counts it
+    (reasoning._estimate_tokens: content, tool calls, reasoning), not as
+    the JSON sent — its escapes (a doubled backslash for every LaTeX
+    command) would inflate the chars/token ratio and make every later
+    prompt look smaller than it is."""
+    import json
+    return sum(
+        len(str(m.get("content") or ""))
+        + (len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
+        + reasoning_chars(m)
+        for m in messages)

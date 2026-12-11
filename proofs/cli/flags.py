@@ -67,6 +67,11 @@ _SETTINGS_HELP = {
     "llm.max_compaction_passes":
         "Compaction-and-resume passes one truncated call may get before its "
         "partial work is handed on",
+    "llm.read_timeout":
+        "Seconds a model call's reply may stay silent before the call "
+        "counts as failed and is retried",
+    "llm.connect_timeout":
+        "Seconds a model server may take to accept a connection",
 }
 
 

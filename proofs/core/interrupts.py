@@ -1,11 +1,17 @@
-"""Ctrl-C: commit sections it must not split, and the checkpoint it writes."""
+"""Ctrl-C: commit sections it must not split, and the checkpoint it writes.
+
+The handlers set flags and nothing more (see the note above _force_exit);
+the shutdown itself runs on the main thread in normal control flow."""
 
 from __future__ import annotations
 
 import contextlib
 import os
+import signal
 import sys
 import threading
+import time
+from typing import Any, Sequence
 
 from ..tools.run_code import execution
 
@@ -42,92 +48,146 @@ def _raise_interrupt() -> None:
 
 
 def _exit_interrupted() -> None:
-    """The exit an interrupt deferred past a write in proofs run does."""
+    """The exit an interrupt deferred past a write in proofs run does,
+    once the write is done (_commit_section replays it)."""
+    sys.stderr.write("\nInterrupted; the write in progress is finished.\n")
     sys.exit(130)
+
+
+# Signal handlers. A handler runs on the main thread between two of its
+# bytecodes, wherever that thread happens to be — possibly holding a lock
+# (the UI's, the checkpoint's, the execution registry's). So the handlers
+# below take no lock and call nothing that does: they count the Ctrl-C,
+# set plain flags, and either raise (where an exception is the stop) or
+# return for the main thread to act in its own control flow
+# (wait_for_workers). The one exception is the second Ctrl-C, which leaves
+# at once by _force_exit, also without a lock.
+
+
+def _force_exit(ctx) -> None:
+    """The second Ctrl-C: leave now, without waiting on anything. Kill
+    the scripts in flight (they run in their own session, where Ctrl-C
+    never reaches them), put the terminal back, and exit 130 — reading the
+    registry and the terminal state without their locks, since whoever
+    holds them may be the interrupted main thread itself."""
+    try:
+        procs = list(execution._LIVE)
+    except RuntimeError:            # changed while copied: take none
+        procs = []
+    for p in procs:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        restore = getattr(ctx.run.hotkey, "_to_cooked", None)
+        if restore is not None:
+            restore()
+    except Exception:
+        pass
+    try:
+        if os.isatty(2):
+            os.write(2, b"\x1b[?25h")  # the live board hides the cursor
+        os.write(2, b"\nForced exit.\n")
+    except OSError:
+        pass
+    os._exit(130)
 
 
 def _on_sigint_repair(ctx, signum, frame) -> None:
     """Ctrl-C during proofs repair: a KeyboardInterrupt, as with no
     handler at all, except that one landing while a re-proved lemma is
     being certified and committed is held off until both are done
-    (_commit_section) — split, the reproof would be left uncertified. A
-    second Ctrl-C force-exits."""
+    (_commit_section replays it) — split, the reproof would be left
+    uncertified. A second Ctrl-C force-exits."""
     ctx.run.sigint_count += 1
     if ctx.run.sigint_count > 1:
-        ctx.ui.close()
-        ctx.ui.log("\nForced exit.", err=True)
-        os._exit(130)
+        _force_exit(ctx)
     if ctx.run.commits_in_progress:
         ctx.run.sigint_pending = True
-        ctx.ui.log(
-            "\nInterrupted — finishing the commit of the re-proved "
-            "lemma first (Ctrl-C again to force)...",
-            err=True,
-        )
         return
     raise KeyboardInterrupt
 
 
 def _on_sigint(ctx, signum, frame) -> None:
-    """Ctrl-C: write the checkpoint, then exit 130 like the shell expects.
+    """Ctrl-C in proofs run.
 
-    A second Ctrl-C force-exits without waiting on the file. The checkpoint
-    is a snapshot of the shared state (ParallelState), which every loop
-    keeps at its last step, so an interrupt mid-LLM-call loses only that
-    call: the next run re-runs the interrupted prover round, not the whole
-    lemma.
-    """
+    While the workers run (RunState.parallel is set), the handler only
+    counts it: the main thread, waiting on the workers in
+    wait_for_workers, sees the count within a fraction of a second and
+    shuts the run down in normal control flow (shutdown). Before the
+    workers start or after they end, a KeyboardInterrupt — unless the main
+    thread is inside a write it must not split (a commit section), which
+    is finished first and then exits (_commit_section replays
+    _exit_interrupted). A second Ctrl-C force-exits (_force_exit)."""
     ctx.run.sigint_count += 1
-    # Code executions run in their own session, where the terminal's
-    # Ctrl-C never reaches them: they are killed here, first, whatever
-    # happens to the run (execution.kill_all).
-    execution.kill_all()
     if ctx.run.sigint_count > 1:
-        ctx.ui.close()
-        ctx.ui.log("\nForced exit.", err=True)
-        os._exit(130)
-    if ctx.run.parallel is None:
-        # No loops running: before they start, or after they have ended,
-        # when the main thread may be writing the citation checks they left
-        # (recover_checks, in a commit section). A write in progress is
-        # finished first, then the exit (_commit_section replays it): cut
-        # off, it could leave a certificate without the refutation it
-        # dismisses. What it wrote is found again on resume, by check id.
-        with ctx.run.commit_cond:
-            busy = ctx.run.commits_in_progress > 0
-            if busy:
-                ctx.run.sigint_pending = True
-                ctx.run.deferred_interrupt = _exit_interrupted
-        if busy:
-            ctx.ui.log("\nInterrupted — finishing the write in progress "
-                       "first (Ctrl-C again to force)...", err=True)
+        _force_exit(ctx)
+    if ctx.run.parallel is not None:
+        return
+    if ctx.run.commits_in_progress:
+        ctx.run.sigint_pending = True
+        ctx.run.deferred_interrupt = _exit_interrupted
+        return
+    raise KeyboardInterrupt
+
+
+# How often the main thread looks for a Ctrl-C while it waits on the
+# workers, and how long a shutdown waits for them to leave.
+_POLL_SECONDS = 0.2
+
+
+def wait_for_workers(ctx, threads: Sequence[threading.Thread],
+                     state: Any) -> None:
+    """Join the worker threads, watching for a Ctrl-C the signal handler
+    counted (_on_sigint): on one, shutdown() — which exits 130."""
+    while True:
+        alive = [t for t in threads if t.is_alive()]
+        if ctx.run.sigint_count:
+            shutdown(ctx, threads, state)
+        if not alive:
             return
-        # Nothing is being written: what is on disk is the last checkpoint
-        # and every record that landed.
-        ctx.ui.log("\nInterrupted with no loop running; nothing new to "
-                   "checkpoint.", err=True)
-        sys.exit(130)
-    # The shared state is the checkpoint. Ask every thread to stop at its
-    # next boundary, let any commit in progress finish (its lemma and its
-    # certificate land together), snapshot the whole run under the state
-    # lock, and exit; the daemon threads die with the process and the next
-    # run resumes from the snapshot.
-    ctx.run.parallel.request_stop()
-    ctx.ui.log("\nInterrupted — writing checkpoint...", err=True)
-    with ctx.run.commit_cond:
-        if ctx.run.commits_in_progress:
-            ctx.ui.log(
-                f"   waiting for {ctx.run.commits_in_progress} lemma commit(s) "
-                f"to finish (Ctrl-C again to force)...",
-                err=True,
-            )
-        ctx.run.commit_cond.wait_for(
-            lambda: ctx.run.commits_in_progress == 0, timeout=COMMIT_WAIT_SECONDS
-        )
-    ctx.run.parallel.write_checkpoint()
+        alive[0].join(_POLL_SECONDS)
+
+
+def shutdown(ctx, threads: Sequence[threading.Thread], state: Any) -> None:
+    """Stop the run after a Ctrl-C, on the main thread: stop scheduling
+    and abandon the work in flight (state.request_stop sets the run's root
+    cancel scope: model calls are cut off, scripts killed), let the
+    workers leave — any commit in progress finishes first, since a commit
+    makes no model call and is never cancelled — then write the checkpoint
+    and exit 130. A worker at the manual menu, waiting on the operator
+    (RunState.at_menu), is not waited for: no cancel reaches a terminal
+    read. Nor is one that has not left within COMMIT_WAIT_SECONDS, once no
+    commit is in progress; both are daemons, and die with the process.
+    The checkpoint is a snapshot of the shared state, which every loop
+    keeps at its last step, so an interrupt mid-call loses only that call:
+    the next run re-runs the interrupted round, not the whole lemma."""
+    ctx.ui.log("\nInterrupted — stopping the workers and writing the "
+               "checkpoint (Ctrl-C again to force)...", err=True)
+    state.request_stop()
+    execution.kill_all()
+    deadline = time.monotonic() + COMMIT_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        waiting = [t for t in threads
+                   if t.is_alive() and t.name not in ctx.run.at_menu]
+        if not waiting:
+            break
+        waiting[0].join(_POLL_SECONDS)
+    if any(t.is_alive() for t in threads):
+        with ctx.run.commit_cond:
+            if ctx.run.commits_in_progress:
+                ctx.ui.log(
+                    f"   waiting for {ctx.run.commits_in_progress} lemma "
+                    f"commit(s) to finish (Ctrl-C again to force)...",
+                    err=True)
+            ctx.run.commit_cond.wait_for(
+                lambda: ctx.run.commits_in_progress == 0,
+                timeout=COMMIT_WAIT_SECONDS)
+    state.write_checkpoint()
     ctx.ui.log(
-        f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run the same "
-        f"command to resume where this run stopped.",
+        f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run "
+        f"the same command to resume where this run stopped.",
         err=True,
     )
     sys.exit(130)

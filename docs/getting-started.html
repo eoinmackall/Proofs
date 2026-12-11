@@ -149,7 +149,7 @@ proofs new parity</code></pre>
           <strong>With Nix:</strong> Use the <a href="https://nixos.org/download/">Nix installer for your platform</a> if Nix is not already installed. If <code>nix develop</code> reports disabled features, use <code>nix --extra-experimental-features 'nix-command flakes' develop github:eoinmackall/proofs</code>. From a source clone, plain <code>nix develop</code> uses the local flake. To run one command without entering a shell, use <code>nix run github:eoinmackall/proofs -- --help</code>.
         </p>
         <p>
-          <strong>With pip:</strong> The base install includes <code>requests</code>, <code>rich</code>, and <code>orjson</code>. From the source checkout in the activated environment, <code>python -m pip install '.[fast,png]'</code> also installs NumPy for the breadth strategy and matplotlib for PNG export; HTML export needs neither. To try a checkout without installing it, an environment with Python 3.9+ and <code>requests</code> can run <code>PYTHONPATH="$HOME/proofs-src" python3 -m proofs --help</code>.
+          <strong>With pip:</strong> The base install includes <code>httpx2</code>, <code>rich</code>, and <code>orjson</code>. From the source checkout in the activated environment, <code>python -m pip install '.[fast,png]'</code> also installs NumPy for the breadth strategy and matplotlib for PNG export; HTML export needs neither. To try a checkout without installing it, an environment with Python 3.11+, <code>httpx2</code>, <code>rich</code> and <code>orjson</code> can run <code>PYTHONPATH="$HOME/proofs-src" python3 -m proofs --help</code>.
         </p>
 
         <h2 id="workspaces">Workspaces</h2>

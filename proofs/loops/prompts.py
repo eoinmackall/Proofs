@@ -58,10 +58,6 @@ def reviser_system(template: str, actions: Sequence[str]) -> str:
     return _ACTION_ITEM.sub(lambda _m: f"{next(numbers)}. ", text)
 
 
-# request a server accepted and then dropped must not stall the run longer.
-# This is the longest gap between bytes received (requests' read timeout),
-# and on a non-streaming call that is the whole generation.
-
 def agent_tools(
     ctx,
     role: str,
@@ -317,7 +313,7 @@ def _fit_prompt(
         return _prompt_tokens(m, [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ], tools.specs() if native else None)
+        ], tools.specs() if native else None, cancel=ctx.loop.cancel)
 
     def build_with(sizes: Tuple[int, ...]):
         saved = ctx.loop.window_override

@@ -6,6 +6,8 @@ import queue
 import threading
 from typing import Any, Callable, Dict, Iterator, List, Sequence, Tuple
 
+from ..core import cancel as cancel_mod
+from ..core.cancel import Cancel
 from ..core.dag import load_file
 from ..validity import verdicts
 from .json_repair import parse_json_or_none
@@ -79,7 +81,7 @@ class _QuietWhenCancelled:
     its log lines would read as part of the verification that moved on,
     and its status would put back the row fan_out took away."""
 
-    def __init__(self, ui: Any, cancel: threading.Event) -> None:
+    def __init__(self, ui: Any, cancel: Any) -> None:
         self._ui = ui
         self._cancel = cancel
 
@@ -149,11 +151,11 @@ class fan_out:
     further step but keeps handing back the ones already running (a
     missing verdict: a later rejection is still worth having). Leaving
     the with block — a break on a rejection, a return, an exception —
-    cancels the rest: no step starts, and a running one sends no further
-    request (reasoning.Cancelled) and is never waited for. The request it
-    is in the middle of cannot be taken back; it finishes on the server
-    and its reply is dropped. The threads are daemons, so a process that
-    exits does not wait for them.
+    cancels the rest: no step starts, and a running one abandons the
+    request it is in the middle of — its stream is closed, though a server
+    may finish (and bill) the generation anyway — sends no further one
+    (reasoning.Cancelled), and is never waited for. The threads are
+    daemons, so a process that exits does not wait for them.
 
     An exception in run_step is raised in the calling thread, in place of
     that step's result.
@@ -170,7 +172,9 @@ class fan_out:
         self.steps = list(steps)
         self.run_step = run_step
         self.workers = max(1, min(workers, len(self.steps)))
-        self._cancel = threading.Event()
+        # A child of the calling thread's scope: a stop of the run, or of
+        # the plan task around it, cancels the verifiers too.
+        self._cancel = Cancel(ctx.loop.cancel)
         self._draining = False
         # Under _lock: the steps running, and the results not yet handed
         # back. A worker files its result and stops counting as running in
@@ -236,16 +240,26 @@ class fan_out:
         try:
             result, ok = self.run_step(sctx, agent), True
         except Cancelled:
-            return
+            result, ok = None, None
         except BaseException as e:  # raised again in the calling thread
             result, ok = e, False
-        finally:
-            self.ctx.ui.done(row)
+        # Who retires the row is settled under the lock: close() retires
+        # the rows of the steps still running, so a step still on the list
+        # retires its own; one close() got to first leaves it alone — the
+        # next check's verifier of this role may hold a row of the same
+        # name by now. The row goes, the step stops counting as running and
+        # its result is filed in one step, before the calling thread can
+        # act on the result and start a check that reuses the row's name.
+        # (The board's lock is never held while this one is taken.)
         with self._lock:
-            if self._cancel.is_set():
-                return
-            self._results.put((agent, ok, result))
-            self._running.remove(agent)
+            retired = agent not in self._running
+            if not retired:
+                self.ctx.ui.done(row)
+                self._running.remove(agent)
+                if ok is not None and not self._cancel.is_set():
+                    self._results.put((agent, ok, result))
+        if retired:
+            self.ctx.ui.forget(row)
 
     def __iter__(self) -> Iterator[Tuple[str, Any]]:
         if not self.parallel:
@@ -256,6 +270,12 @@ class fan_out:
             return
         todo = list(self.steps)
         while True:
+            # The calling thread's own scope cancelled (the run stopping, a
+            # superseded plan): its verifiers are cancelled with it, and
+            # the verification is over unfinished. Raised, never a plain
+            # return: a loop that ends with no rejection and no missing
+            # verdict reads as every verifier accepting.
+            cancel_mod.check(self.ctx.loop.cancel)
             while todo and not self._draining \
                     and len(self._running) < self.workers:
                 self._start(todo.pop(0))
@@ -267,6 +287,7 @@ class fan_out:
                 agent, ok, result = self._results.get(timeout=0.5)
             except queue.Empty:
                 continue
+            cancel_mod.check(self.ctx.loop.cancel)
             if not ok:
                 raise result
             yield agent, result

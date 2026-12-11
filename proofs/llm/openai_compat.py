@@ -35,29 +35,75 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-
+from . import transport
 from .base import (
-    REASONING_KEYS, Backend, ContextLengthError, Profile, QuotaExhausted,
-    Reply, ToolCall, ToolsUnsupported, reasoning_chars,
+    REASONING_KEYS, Backend, ContextLengthError, LLMError, Profile,
+    QuotaExhausted, Reply, RequestRejected, ToolCall, ToolsUnsupported,
+    TransientError, prompt_chars,
 )
 
 
-# OpenAI- and vLLM-style context-length 400. The body names the server's
-# real window; a client that budgets above it gets this instead of a
-# truncated reply, and the only fix is to budget to the server.
+# Context-length refusals. Structured where the server says so — OpenAI's
+# error.code "context_length_exceeded", llama.cpp's error.type
+# "exceed_context_size_error" with n_ctx and n_prompt_tokens — and by the
+# wording vLLM and the OpenAI-compatible APIs share otherwise. The body
+# names the server's real window; a client that budgets above it gets this
+# instead of a truncated reply.
+_LIMIT_RE = re.compile(r"maximum context length is (\d+) tokens?", re.IGNORECASE)
+_PROMPT_RES = (
+    re.compile(r"resulted in (\d+) tokens", re.IGNORECASE),
+    re.compile(r"your prompt contains (\d+) input tokens", re.IGNORECASE),
+    re.compile(r"request has (\d+) input tokens", re.IGNORECASE),
+    re.compile(r"\((\d+) in the messages", re.IGNORECASE),
+)
+
+
+# A budget above the model's output cap, as OpenAI ("max_tokens is too
+# large: 100000. This model supports at most 16384 completion tokens"),
+# DeepSeek ("the valid range of max_tokens is [1, 8192]") and others word
+# it: the cap.
+_OUTPUT_CAP_RES = (
+    re.compile(r"supports at most (\d+) (?:completion|output) tokens", re.IGNORECASE),
+    re.compile(r"valid range of max_(?:completion_)?tokens is \[\d+,\s*(\d+)\]", re.IGNORECASE),
+    re.compile(r"max_(?:completion_)?tokens[^.]*?(?:must be (?:less than or equal to|at most|<=)|cannot exceed)\s*(\d+)", re.IGNORECASE),
+)
+
+
+def _output_cap(message: str) -> Optional[int]:
+    """The output cap a refusal of a too-large budget names, else None."""
+    for pattern in _OUTPUT_CAP_RES:
+        m = pattern.search(message)
+        if m is not None:
+            return int(m.group(1))
+    return None
+
+
+def _int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _context_limit_from_error(text: str) -> Tuple[Optional[int], Optional[int]]:
-    """(server_limit, prompt_tokens) out of a 400 body; (None, None) when
-    the body is not a context-length error."""
-    m = re.search(
-        r"maximum context length is (\d+) tokens?", text, re.IGNORECASE)
-    if m is None:
+    """(server_limit, prompt_tokens) out of a refusal's body; (None, None)
+    when it is not a context-length refusal. prompt_tokens is None when
+    the body does not give it."""
+    body = transport.parse_error(text)
+    extra = body.extra or {}
+    if body.type == "exceed_context_size_error":
+        return (_int(extra.get("n_ctx")) or 0,
+                _int(extra.get("n_prompt_tokens")))
+    m = _LIMIT_RE.search(body.message) or _LIMIT_RE.search(text)
+    if m is None and body.code != "context_length_exceeded":
         return None, None
-    p = re.search(
-        r"your prompt contains (\d+) input tokens", text, re.IGNORECASE)
-    return int(m.group(1)), (int(p.group(1)) if p is not None else None)
+    prompt = None
+    for pattern in _PROMPT_RES:
+        p = pattern.search(body.message)
+        if p is not None:
+            prompt = int(p.group(1))
+            break
+    return (int(m.group(1)) if m is not None else 0), prompt
 
 
 def _model_name_from_props(body: Dict[str, Any]) -> Optional[str]:
@@ -131,8 +177,10 @@ class OpenAICompatibleBackend(Backend):
     }
 
     def __init__(self, model: str, host: str,
-                 timeout: int = 1800, api_key: Optional[str] = None,
-                 backend: str = "auto") -> None:
+                 timeout: float = transport.READ_TIMEOUT,
+                 api_key: Optional[str] = None,
+                 backend: str = "auto",
+                 connect_timeout: float = transport.CONNECT_TIMEOUT) -> None:
         if backend not in ("auto", "llamacpp", "openai"):
             raise ValueError(f"unknown backend {backend!r}: expected one of "
                              "auto, llamacpp, openai")
@@ -143,8 +191,21 @@ class OpenAICompatibleBackend(Backend):
         self.host = host.rstrip("/")
         self.root = (self.host[:-len("/v1")] if self.host.endswith("/v1")
                      else self.host)
+        # The read timeout of a chat call (the longest silence in its
+        # stream) and the connect timeout of every request.
         self.timeout = timeout
+        self.connect_timeout = connect_timeout
         self.api_key = api_key
+        # The request shape, as the server has taught it (chat()): the
+        # field that carries the generation budget — max_tokens, or
+        # max_completion_tokens on an API that refuses it (OpenAI's
+        # reasoning models) — and whether stream_options is taken.
+        self.budget_field = "max_tokens"
+        self.stream_options = True
+        # The most tokens one reply may have (a model whose window is much
+        # larger than its output, 128k and 16k say): learned from the
+        # refusal of a budget above it, and every later budget held to it.
+        self.max_output: Optional[int] = None
         # The dialect to speak. "auto" lets probe() decide from /props; the
         # other two override that decision for when the probe can't see the
         # real server (a proxy that eats /props in front of llama-server, a
@@ -227,11 +288,11 @@ class OpenAICompatibleBackend(Backend):
         prof = Profile(name=self.model)
 
         try:
-            r = requests.get(f"{self.root}/props", timeout=30,
-                             headers=self._headers)
-            r.raise_for_status()
-            body = r.json()
-        except (requests.RequestException, ValueError):
+            r = self._get(f"{self.root}/props")
+            body = r.json() if r.status == 200 else None
+        except (TransientError, ValueError):
+            body = None
+        if not isinstance(body, dict):
             body = None
 
         if body is not None:
@@ -265,26 +326,35 @@ class OpenAICompatibleBackend(Backend):
         self.profile = prof
         return prof
 
+    def _get(self, url: str) -> "transport.Answer":
+        return transport.request("GET", url, headers=self._headers,
+                                 read=30.0, connect=self.connect_timeout)
+
+    def _post(self, url: str, body: Any, cancel: Any) -> "transport.Answer":
+        return transport.request("POST", url, headers=self._headers,
+                                 json_body=body, read=self._COUNT_TIMEOUT,
+                                 connect=self.connect_timeout, cancel=cancel)
+
     def _probe_models(self, prof: Profile) -> None:
         """The models route (see probe()): fatal unless it answers 200."""
         url = f"{self.host}/models"
         try:
-            rm = requests.get(url, timeout=30, headers=self._headers)
-        except requests.RequestException as e:
+            rm = self._get(url)
+        except TransientError as e:
             prof.error = (f"cannot reach {url} ({e}): is the server up, and "
                           f"is {self.host} its base URL?")
             return
-        if rm.status_code in (401, 403):
+        if rm.status in (401, 403):
             prof.error = (
-                f"API key rejected by {url} (HTTP {rm.status_code}). Check "
+                f"API key rejected by {url} (HTTP {rm.status}). Check "
                 f"the key (--api-key, or the variable the model's "
                 f"api_key_env names) and that it matches {self.host}."
                 if self.api_key else
-                f"{url} needs an API key (HTTP {rm.status_code}): pass "
+                f"{url} needs an API key (HTTP {rm.status}): pass "
                 f"--api-key, or name its variable with api_key_env."
             )
             return
-        if rm.status_code == 404:
+        if rm.status == 404:
             prof.error = (
                 f"{url} answered 404: {self.host} is not the API's base URL. "
                 f"Give it with its version path, as the server's docs do: "
@@ -292,9 +362,12 @@ class OpenAICompatibleBackend(Backend):
                 f"https://generativelanguage.googleapis.com/v1beta/openai."
             )
             return
-        if rm.status_code != 200:
-            prof.error = (f"{url} answered HTTP {rm.status_code}: "
-                          f"{rm.text[:200]}")
+        if 300 <= rm.status < 400:
+            prof.error = str(transport.redirect_error(rm.status, rm.headers, url))
+            return
+        if rm.status != 200:
+            prof.error = (f"{url} answered HTTP {rm.status}: "
+                          f"{transport.parse_error(rm.text).message[:200]}")
             return
         prof.probe_ok = True
         prof.key_verified = bool(self.api_key)
@@ -341,8 +414,9 @@ class OpenAICompatibleBackend(Backend):
         return None
 
     def _count(self, route: str, messages: List[Dict[str, Any]],
-               tools: Optional[List[Dict[str, Any]]]) -> Optional[int]:
-        """One count over route; None on any failure."""
+               tools: Optional[List[Dict[str, Any]]],
+               cancel: Any = None) -> Optional[int]:
+        """One count over route; None on any failure but a cancel."""
         try:
             if route == "vllm":
                 body: Dict[str, Any] = {"model": self.model,
@@ -350,70 +424,63 @@ class OpenAICompatibleBackend(Backend):
                                         "add_generation_prompt": True}
                 if tools:
                     body["tools"] = tools
-                r = requests.post(f"{self.root}/tokenize", json=body,
-                                  timeout=self._COUNT_TIMEOUT,
-                                  headers=self._headers)
-                if r.status_code != 200:
+                r = self._post(f"{self.root}/tokenize", body, cancel)
+                if r.status != 200:
                     return None
                 count = r.json().get("count")
             else:
                 body = {"messages": messages}
                 if tools:
                     body["tools"] = tools
-                r = requests.post(f"{self.root}/apply-template", json=body,
-                                  timeout=self._COUNT_TIMEOUT,
-                                  headers=self._headers)
-                if r.status_code != 200:
+                r = self._post(f"{self.root}/apply-template", body, cancel)
+                if r.status != 200:
                     return None
                 prompt = r.json().get("prompt")
                 if not isinstance(prompt, str):
                     return None
-                r = requests.post(f"{self.root}/tokenize",
-                                  json={"content": prompt},
-                                  timeout=self._COUNT_TIMEOUT,
-                                  headers=self._headers)
-                if r.status_code != 200:
+                r = self._post(f"{self.root}/tokenize", {"content": prompt},
+                               cancel)
+                if r.status != 200:
                     return None
                 tokens = r.json().get("tokens")
                 count = len(tokens) if isinstance(tokens, list) else None
-        except (requests.RequestException, ValueError, AttributeError):
+        except (LLMError, ValueError, AttributeError):
             return None
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             return None
         return count
 
     def count_tokens(self, messages: List[Dict[str, Any]],
-                     tools: Optional[List[Dict[str, Any]]] = None
-                     ) -> Optional[int]:
+                     tools: Optional[List[Dict[str, Any]]] = None,
+                     cancel: Any = None) -> Optional[int]:
         """The server's count of this prompt (Backend.count_tokens), over
         the route probe() found; None when it found none, or when this
         count failed (the caller estimates that one call instead)."""
         route = self.profile.tokenizer if self.profile is not None else None
         if route is None:
             return None
-        count = self._count(route, messages, tools)
+        count = self._count(route, messages, tools, cancel)
         if count is not None:
-            self.note_usage(
-                {"prompt_tokens": count},
-                sum(len(str(m.get("content") or "")) + reasoning_chars(m)
-                    for m in messages))
+            self.note_usage({"prompt_tokens": count}, prompt_chars(messages))
         return count
 
     def chat(self, messages: List[Dict[str, Any]], *, think: Any = None,
              schema: Optional[Dict[str, Any]] = None,
              options: Optional[Dict[str, Any]] = None,
              tools: Optional[List[Dict[str, Any]]] = None,
-             tool_choice: Optional[str] = None) -> Reply:
-        """One completion. tools is the OpenAI-style `tools` field (a
-        ToolSet's specs()), and tool_choice its companion. reason() never
-        sends "none": a vLLM server drops the call a model writes anyway
-        and returns an empty reply, so a conversation whose tools are
-        closed is sent without them instead. A server that refuses tools
-        raises ToolsUnsupported."""
+             tool_choice: Optional[str] = None,
+             cancel: Any = None) -> Reply:
+        """One completion, streamed (transport.stream). tools is the
+        OpenAI-style `tools` field (a ToolSet's specs()), and tool_choice
+        its companion. reason() never sends "none": a vLLM server drops
+        the call a model writes anyway and returns an empty reply, so a
+        conversation whose tools are closed is sent without them instead.
+        A server that refuses tools raises ToolsUnsupported; every other
+        failure is an LLMError subclass (see _refine)."""
         merged = dict(options or {})
 
         payload: Dict[str, Any] = {"model": self.model, "messages": messages,
-                                   "stream": False}
+                                   "stream": True}
         # The full llama.cpp map (with top_k/min_p/repeat_penalty) or the
         # standard OpenAI map, depending on what probe() found. Only keys in
         # the chosen map are copied, so the merged options are trimmed to
@@ -468,67 +535,215 @@ class OpenAICompatibleBackend(Backend):
             if tool_choice:
                 payload["tool_choice"] = tool_choice
 
-        r = requests.post(f"{self.host}/chat/completions", json=payload,
-                          timeout=self.timeout, headers=self._headers)
-        if r.status_code >= 400:
-            # A spent quota or credit: 402 (OpenRouter and others), or
-            # OpenAI's 429 insufficient_quota. Any other 429 is a rate
-            # limit, which passes, and goes to the loops' retries.
-            if r.status_code == 402 or (r.status_code == 429
-                                        and "insufficient_quota" in r.text):
-                raise QuotaExhausted(f"HTTP {r.status_code}: {r.text[:300]}")
-            limit, prompt_tokens = _context_limit_from_error(r.text)
-            if limit is not None:
-                raise ContextLengthError(limit, prompt_tokens)
-            # llama-server without --jinja answers a tools call with an
-            # error naming the flag; other endpoints say the field is not
-            # supported. Only that counts: an error that merely mentions
-            # tools (a bad tool_call_id, a malformed tool message) is about
-            # this conversation, not about the server, and switching the
-            # whole run to the JSON protocol over it would be wrong.
-            if tools and _TOOLS_UNSUPPORTED_RE.search(r.text):
-                raise ToolsUnsupported(
-                    f"HTTP {r.status_code}: {r.text[:300]}"
-                )
-        r.raise_for_status()
-        body = r.json()
-        served = body.get("model")
-        if isinstance(served, str) and served:
-            self.served_model = served
-        # Fold this call's real usage into the running chars/token estimate:
-        # the tokens the server counted for the prompt we just sent, against
-        # its char count. Every caller benefits; none has to remember to.
-        self.note_usage(body.get("usage") or {},
-                   sum(len(str(m.get("content") or "")) + reasoning_chars(m)
-                       for m in messages))
-        choice = (body.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        calls: List[ToolCall] = []
-        for i, tc in enumerate(msg.get("tool_calls") or []):
-            fn = (tc or {}).get("function") or {}
+        # A refusal of the request's shape that the server has said how to
+        # fix is fixed once, for the rest of the run, and sent again: the
+        # budget's field name, stream_options, the model's output cap.
+        # Anything else is raised as what it is (_refine) — which is
+        # decided first, so a context-length or quota refusal that happens
+        # to name max_tokens is never taken for one of these.
+        attempts = 4
+        for attempt in range(attempts):
+            with self._lock:
+                field, with_usage = self.budget_field, self.stream_options
+                cap = self.max_output
+            body = dict(payload)
+            if "max_tokens" in body:
+                budget = body.pop("max_tokens")
+                body[field] = (min(int(budget), cap) if cap is not None
+                               else budget)
+            if with_usage:
+                # The token usage, in the stream's last chunk.
+                body["stream_options"] = {"include_usage": True}
+            try:
+                reply = self._stream(body, cancel)
+            except LLMError as e:
+                refined = self._refine(e, bool(tools))
+                if (refined is e and isinstance(e, RequestRejected)
+                        and attempt < attempts - 1
+                        and self._relearn(e, field, with_usage,
+                                          body.get(field))):
+                    continue
+                raise refined
+            self.note_usage(reply.usage, prompt_chars(messages))
+            return reply
+        raise RuntimeError("unreachable")  # pragma: no cover
+
+    def _relearn(self, e: LLMError, field: str, with_usage: bool,
+                 sent: Any) -> bool:
+        """Whether a refusal names a fix to the request's shape, which is
+        then made (and kept): stream_options left out; the budget field
+        the API wants instead (OpenAI's reasoning models take
+        max_completion_tokens, not max_tokens) — only when the refusal
+        says the field itself is unsupported, never because it merely
+        names it; or the model's output cap, when the refusal says the
+        budget sent is above it."""
+        body = transport.parse_error(e.body)
+        said = body.message.lower()
+        param = (e.param or "").lower()
+        code = (body.code or "").lower()
+        with self._lock:
+            if with_usage and ("stream_options" in param
+                               or "stream_options" in said
+                               or "include_usage" in said):
+                self.stream_options = False
+                return True
+            other = ("max_completion_tokens" if field == "max_tokens"
+                     else "max_tokens")
+            unsupported = (code == "unsupported_parameter"
+                           or "unsupported parameter" in said
+                           or "not supported" in said
+                           or "unrecognized" in said)
+            if unsupported and (param == field or field in said):
+                self.budget_field = other
+                return True
+            cap = _output_cap(body.message)
+            if cap is not None and isinstance(sent, int) and 0 < cap < sent:
+                self.max_output = cap
+                return True
+        return False
+
+    def _refine(self, e: LLMError, sent_tools: bool) -> LLMError:
+        """The error a refusal really is, beyond its status class: a spent
+        quota (OpenAI's insufficient_quota, which comes as a 429; any
+        other 429 is a rate limit, which passes), a context-length
+        refusal, or a refusal of the tools field itself."""
+        if e.status is None:
+            return e
+        body = transport.parse_error(e.body)
+        if "insufficient_quota" in (body.type, body.code) or (
+                e.status == 429 and "insufficient_quota" in e.body):
+            out: LLMError = QuotaExhausted(str(e), status=e.status,
+                                           code="insufficient_quota",
+                                           body=e.body)
+            return out
+        limit, prompt_tokens = _context_limit_from_error(e.body)
+        if limit is not None:
+            if not limit and self.profile is not None and self.profile.context_probed:
+                limit = self.profile.context_limit
+            return ContextLengthError(limit, prompt_tokens, status=e.status,
+                                      error_type=e.error_type, code=e.code,
+                                      body=e.body)
+        # llama-server without --jinja answers a tools call with an error
+        # naming the flag; other endpoints say the field is not supported.
+        # Only that counts: an error that merely mentions tools (a bad
+        # tool_call_id, a malformed tool message) is about this
+        # conversation, not about the server, and switching the whole run
+        # to the JSON protocol over it would be wrong.
+        if sent_tools and _TOOLS_UNSUPPORTED_RE.search(body.message):
+            return ToolsUnsupported(str(e), status=e.status, body=e.body)
+        return e
+
+    def _stream(self, body: Dict[str, Any], cancel: Any) -> Reply:
+        """One streamed call: the Reply its chunks add up to."""
+        acc = _Accumulator()
+        _headers, ended = transport.stream(
+            f"{self.host}/chat/completions", headers=self._headers,
+            json_body=body, on_event=acc.feed, read=self.timeout,
+            connect=self.connect_timeout, cancel=cancel)
+        if not ended and acc.finish_reason is None:
+            # Cut off before the reply said it was done: not a reply.
+            raise TransientError("the reply's stream ended before it was "
+                                 "finished")
+        if acc.model:
+            self.served_model = acc.model
+        return acc.reply()
+
+
+class _Accumulator:
+    """A streamed chat completion, chunk by chunk: the text, the reasoning
+    trace under the key the server sends it, the tool calls (each built
+    from fragments by its index), the finish reason, the usage and the
+    model that answered. A server that answered with one JSON body instead
+    (a "json" event) fills it in one go."""
+
+    def __init__(self) -> None:
+        self.content: List[str] = []
+        self.reasoning: List[str] = []
+        self.reasoning_key: Optional[str] = None
+        self.calls: Dict[int, Dict[str, Any]] = {}
+        self.finish_reason: Optional[str] = None
+        self.usage: Dict[str, Any] = {}
+        self.model: Optional[str] = None
+
+    def feed(self, event: str, data: str) -> bool:
+        if data.strip() == "[DONE]":
+            return True
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            return False
+        if not isinstance(chunk, dict):
+            return False
+        if chunk.get("error") is not None:
+            # An error in the middle of the stream: the server's own
+            # status where it gives one, else a server error.
+            err = chunk["error"]
+            code = err.get("code") if isinstance(err, dict) else None
+            status = code if isinstance(code, int) and code >= 400 else 500
+            raise transport.status_error(status, {}, data)
+        if isinstance(chunk.get("model"), str) and chunk["model"]:
+            self.model = chunk["model"]
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            self.usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices:
+            return False
+        choice = choices[0] or {}
+        if event == "json":
+            # The whole reply in one body: its message is the delta.
+            delta = choice.get("message") or {}
+        else:
+            delta = choice.get("delta") or {}
+        if delta.get("content"):
+            self.content.append(str(delta["content"]))
+        # Which key holds the trace depends on the server: vLLM used
+        # `reasoning_content` up through v0.15, renamed it to `reasoning`
+        # in v0.16 and dropped the old key from responses, so read both.
+        # Either way the field is only populated when the server runs
+        # with --reasoning-parser (e.g. `qwen3`); without one the model's
+        # think tags stay inline in content and _split_inline_thinking
+        # (loops/reasoning.py) splits them out.
+        for key in REASONING_KEYS:
+            if delta.get(key):
+                self.reasoning_key = self.reasoning_key or key
+                if key == self.reasoning_key:
+                    self.reasoning.append(str(delta[key]))
+                break
+        for i, tc in enumerate(delta.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            index = tc.get("index") if event != "json" else None
+            if not isinstance(index, int):
+                index = i
+            call = self.calls.setdefault(index, {"id": None, "name": "",
+                                                 "arguments": []})
+            if tc.get("id"):
+                call["id"] = str(tc["id"])
+            fn = tc.get("function") or {}
             if fn.get("name"):
-                args = fn.get("arguments")
-                calls.append(ToolCall(
-                    id=str(tc.get("id") or f"call_{i}"),
-                    name=str(fn["name"]),
-                    arguments=(args if isinstance(args, str)
-                               else json.dumps(args or {})),
-                ))
-        reasoning_key = next((k for k in REASONING_KEYS if msg.get(k)), None)
+                call["name"] += str(fn["name"])
+            args = fn.get("arguments")
+            if args is not None:
+                call["arguments"].append(args if isinstance(args, str)
+                                         else json.dumps(args))
+        if choice.get("finish_reason"):
+            self.finish_reason = choice["finish_reason"]
+        return event == "json"
+
+    def reply(self) -> Reply:
+        calls = [
+            ToolCall(id=c["id"] or f"call_{i}", name=c["name"],
+                     arguments="".join(c["arguments"]) or "{}")
+            for i, (_index, c) in enumerate(sorted(self.calls.items()))
+            if c["name"]
+        ]
+        thinking = "".join(self.reasoning)
         return Reply(
+            content="".join(self.content),
+            thinking=thinking,
+            truncated=self.finish_reason == "length",
+            usage=self.usage,
             tool_calls=calls,
-            content=msg.get("content") or "",
-            # Which key holds the trace depends on the server: vLLM used
-            # `reasoning_content` up through v0.15, renamed it to `reasoning`
-            # in v0.16 and dropped the old key from responses, so read both.
-            # In the overlap window (v0.11.1+) the two carry the same value.
-            # Either way the field is only populated when the server runs
-            # with --reasoning-parser (e.g. `qwen3`); without one the model's
-            # think tags stay inline in content and _split_inline_thinking
-            # (loops/reasoning.py) splits them out.
-            thinking=msg.get("reasoning_content") or msg.get("reasoning") or "",
-            truncated=choice.get("finish_reason") == "length",
-            usage=body.get("usage") or {},
-            reasoning_field=({reasoning_key: msg[reasoning_key]}
-                             if reasoning_key else {}),
+            reasoning_field=({self.reasoning_key: thinking}
+                             if self.reasoning_key and thinking else {}),
         )

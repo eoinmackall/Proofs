@@ -20,7 +20,8 @@ is not built on until it is verified again. See
 
 A run is N workers around one shared DAG (`--parallel N`, 1 by default),
 each planning, generating candidate lemmas or proving as the run needs, so
-that no more than N model calls are ever in flight — see
+that no more than N model calls are ever in flight (N × V when a proof's
+verifiers run V at a time, `--parallel-verifiers V`) — see
 [Workers and the buffer](#workers-and-the-buffer).
 
 ## How it works
@@ -195,7 +196,10 @@ was not read at startup — the server does not truncate:
 OpenAI- and vLLM-style servers answer a call whose prompt plus requested
 generation outruns their window with a 400 that names the real ceiling
 ("maximum context length is X tokens"). `chat()` reads that ceiling out of
-the 400 and raises `ContextLengthError` rather than a transport error, so
+the 400 and raises `ContextLengthError` rather than a transport error.
+When the server's own numbers show the prompt fits its window with room
+for an answer — an estimated prompt a little larger than thought — the
+call is sent once more with that room as its generation budget. Otherwise
 no retry loop burns its attempts on a 400 that is guaranteed to repeat, and
 the run stops with the fix spelled out: `--ctx-budget X`, matched to the
 server's window — or, when the prompt alone already exceeds the
@@ -209,8 +213,29 @@ Two transports, each probed at startup, behind the small `Backend` interface
 in `proofs/llm/base.py` that the loops call: the OpenAI-compatible
 `chat/completions` endpoint (`proofs/llm/openai_compat.py`), and the
 Anthropic Messages API (`proofs/llm/anthropic.py`, below). Both are plain
-HTTP over `requests`; no provider SDK is needed. The OpenAI-compatible code
-serves two kinds of server:
+HTTP over one shared layer (`proofs/llm/transport.py`, on `httpx2`); no
+provider SDK is needed. That layer:
+
+- keeps one pool of connections for the process, so calls reuse
+  kept-alive connections instead of a new handshake each;
+- splits its timeouts: `llm.connect_timeout` (default 15 s) for a server to
+  accept a connection, `llm.read_timeout` (default 5400 s) for the longest
+  silence in a reply — not the whole call;
+- streams every chat call (Server-Sent Events), rebuilding the same reply a
+  single response would carry: text, reasoning, tool calls from their
+  fragments, the finish reason and the token usage;
+- cancels: a call abandoned — a stopped run, a superseded plan, a verifier
+  whose verdict is no longer needed — is cut off at once, its stream closed
+  (a server may still finish, and bill, a generation it has started);
+- classifies every failure by the server's structured error fields first,
+  then by status: no answer, 408, 409, 429, 5xx and 529 are retried with
+  backoff; 400, 413 and 422 are refusals of the request, which the loops
+  rescue where they can (a tool conversation, an extraction's schema) and
+  otherwise treat as final; 401, 403, 404 and a spent quota are final at
+  once. A final refusal fails the call over (`--with-fallback`) or stops
+  the command cleanly with what fixes it — it is never retried.
+
+The OpenAI-compatible code serves two kinds of server:
 
 - **llama.cpp** — a local `llama-server`. There the grammar suppresses
   thinking, so reasoning is disabled for schema calls.
@@ -293,8 +318,11 @@ OpenAI-compatible shim:
 - no sampling field is ever sent: on the API version used (`2026-10-21`)
   Claude refuses `temperature`, `top_p` and `top_k` outright, so a
   `temperature` on an Anthropic model is refused at startup.
-- requests are not streamed: one call waits for its whole reply, under the
-  90-minute read timeout.
+- every call is streamed; thinking blocks come back with their signatures
+  and go back unchanged with their tool calls.
+- prompt sizes are counted by `/v1/messages/count_tokens`, over the same
+  system prompt, messages and tools a call sends, so a call's generation
+  budget is sized from the API's own count.
 
 ```bash
 export ANTHROPIC_API_KEY=...
@@ -341,7 +369,7 @@ blank defines no model, and routing a role to one is refused at startup.
 A model entry takes the fields the server flags do: `host` and `model`
 (required; `host` defaults to `https://api.anthropic.com` for an `anthropic`
 backend), `backend` (`auto`, `llamacpp`, `openai` or `anthropic`), `ctx_budget`,
-`temperature` and `effort`. One exception to leaving sampling to the
+`temperature`, `effort`, and the limits below. One exception to leaving sampling to the
 server: an extraction, which only copies a reply into JSON, is sent
 greedy, with every penalty off (temperature 0, no presence, frequency or
 repeat penalty), so a server's launch-time sampling cannot make it
@@ -359,6 +387,35 @@ ones the model's card recommends, apply. Its
 API key is never in the file: `api_key_env` names the environment variable
 that holds it, and a file holding an `api_key` is refused — a gitignored
 file is still one `git add -f`, backup or tarball away from being shared.
+
+**Limits.** A model entry may cap its calls: `rpm` (requests in any 60
+seconds), `tpm` (tokens in any 60 seconds) and `max_concurrency` (calls in
+flight at once). Each entry's limits are its own, held across every
+worker of the command, even when two entries name the same server and
+model. A call is charged its estimated prompt when it is sent, not its
+generation budget (for a reasoning call nearly the whole window), and the
+charge is corrected to what the server reports it used.
+
+```json
+"llm.models": {
+  "prover":  {"host": "https://api.openai.com/v1", "model": "gpt-5",
+              "api_key_env": "OPENAI_API_KEY", "rpm": 40, "tpm": 400000,
+              "max_concurrency": 4},
+  "planner": {"host": "https://api.openai.com/v1", "model": "gpt-5",
+              "api_key_env": "OPENAI_API_KEY", "rpm": 10, "ctx_budget": 32768}
+}
+```
+
+What the server says is shared, though, by every entry naming the same
+host, model and API key — one deployment to the provider. A 429 or 529 on
+any call holds every call to it until the server's `Retry-After` has
+passed (or a backoff that doubles with each new wave of throttling). And
+a deployment that keeps failing is held off for a while — after a refusal
+every call would meet (a spent quota, a rejected key, an unknown model)
+or five calls in a row that met an outage (no answer, a 5xx or a 529) —
+so its calls fail at once, without being sent, and go to the fallback
+when there is one. After a cooldown one call is let through to see
+whether it is back.
 
 A route maps a role to a model's name: `planner`, `lemma_generator`,
 `prover`, `verifier_1`, `verifier_2`, `verifier_3`, `coding_verifier`,
@@ -397,13 +454,16 @@ serve a call when
   `insufficient_quota` 429, Anthropic's `billing_error`, spend-limit 429 or
   "credit balance is too low": the call fails over at once, since waiting
   does not bring a quota back;
+- it refused the call for good: its key rejected (401, 403), the model
+  unknown (404), or a request refused as it stands that no rescue fixed;
 - or it gave no answer through `llm.max_retries` attempts: a rate limit
   (any other 429), an overload, a server that is down. These are retried
   with backoff first, as always.
 
-It is per call, never sticky: the next call goes to its own model first,
-so a rate limit that has passed, or a topped-up quota, is picked up at
-once. A call already on the fallback model has nothing to fall back to and
+It is per call, never sticky: the next call goes to its own model first
+(unless its deployment is held off, above, when it fails over without
+being sent until a probe gets through), so a rate limit that has passed,
+or a topped-up quota, is picked up. A call already on the fallback model has nothing to fall back to and
 keeps the retry behaviour it has without the flag (a server that never
 answers is waited out). The failed-over call starts from the beginning on
 the fallback, its prompt fitted again for the fallback's window.
@@ -415,9 +475,10 @@ names the fallback. The next check starts on the verifiers' own model
 again. What gets recorded follows the work: a proof written by the
 fallback records the fallback's model.
 
-Without `--with-fallback`, a spent quota stops the command with a message
-saying so — the checkpoint is safe, and the run resumes where it stopped —
-rather than retrying a call that cannot succeed.
+Without `--with-fallback`, a spent quota — or any refusal retrying cannot
+fix — stops the command with a message saying so and what fixes it — the
+checkpoint is safe, and the run resumes where it stopped — rather than
+retrying a call that cannot succeed.
 
 Each model the command uses — the routes of the roles it calls (`proofs
 library update` the librarian's, `proofs verify` the verifiers', `proofs repair`
@@ -440,11 +501,11 @@ A Nix dev shell is provided:
 nix develop
 ```
 
-It gives you a Python 3 environment with `requests` installed and puts the
+It gives you a Python 3 environment with `httpx2` installed and puts the
 `proofs` command on your PATH. The command is also exposed as a flake app,
 so `nix run . -- --help` works without cloning. Outside Nix, `pip install .`
 installs the `proofs` command; otherwise any Python 3 install with
-`requests` works, with this repository on `PYTHONPATH`:
+`httpx2`, `rich` and `orjson` works, with this repository on `PYTHONPATH`:
 `PYTHONPATH=/path/to/Proofs python -m proofs ...`, run from inside your
 workspace. With numpy installed (it is in the Nix environment; `pip install
 '.[fast]'` otherwise), `--strategy breadth` compares every candidate lemma
@@ -671,7 +732,8 @@ server options.
 | `--unsandboxed-code` | off | Run code without the sandbox (where bubblewrap is unavailable). Scripts then run with your permissions, network and files. |
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
 | `--resume RUN_ID` | off | Continue the given run from its checkpoint. |
-| `--parallel N` | 1 | Run N workers around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once. `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Workers and the buffer](#workers-and-the-buffer). |
+| `--parallel N` | 1 | Run N workers around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once (N × V with `--parallel-verifiers V`). `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Workers and the buffer](#workers-and-the-buffer). |
+| `--parallel-verifiers V` | 1 | Run up to V of a proof's verifier checks at once (3, or 4 for a proof resting on a computation): the first rejection ends the check without waiting for the rest, and an acceptance still needs them all. Verifiers that run code share the run's script slots, waiting for a turn. |
 | `--ctx-budget N` | 65536 | The most one call may take, prompt plus generation, in tokens: each loop's share of the server (a run with `--parallel N` holds up to N × this), and how long a model may think before its trace is compacted. Never sent to the server; each call's `max_tokens` is sized from it. The server's own window (llama.cpp's `-c` per slot, vLLM's `--max-model-len`, SGLang's `--context-length`), where the probe reads it, caps it. Where nothing is read, budgeting above the server's window is caught at once from the server's 400, which names its real limit and the `--ctx-budget` to re-run with. A model in `llm.models` takes a `ctx_budget` field instead (it was `num_ctx`). |
 | `--mode {auto,manual}` | `auto` | Automated selection vs. manual menu at the planning step. |
 | `--hotkey KEY` | `h` | Keystroke that toggles auto/manual mid-run (pass `''` to disable). |
@@ -1416,6 +1478,7 @@ proofs/
     dag.py             # building the DAG from every run's streams, committing lemmas to yours
     checkpoint.py      # runs (ids, locks) and their checkpoints
     interrupts.py      # Ctrl-C: commit sections, the checkpoint on the way out
+    cancel.py          # cancellation scopes: how a stop reaches the calls, waits and scripts in flight
     merkle.py          # the Merkle hash of every lemma
     citations.py       # who cites each lemma, each lemma's depth, ancestry sketches
     certificates.py    # certificate records: recording, validity, counting
@@ -1451,8 +1514,10 @@ proofs/
     __init__.py        # connect(): make and probe a backend, settle its context window
     anthropic.py       # the Anthropic Messages API transport
     routing.py         # model routing: llm.models / llm.routes, which model serves each role
-    base.py            # the Backend interface the loops call, and the types that cross it
+    base.py            # the Backend interface the loops call, the types and errors that cross it
     openai_compat.py   # the OpenAI-compatible transport (llama.cpp or a hosted API)
+    transport.py       # the shared HTTP layer: pooled, streamed, cancellable; error classes
+    limits.py          # each entry's rpm/tpm/concurrency; a deployment's shared cooldown and breaker
   tools/
     __init__.py        # the registry: which tools an agent call is offered
     base.py            # Tool, ToolSet and the two tool-calling protocols
@@ -1669,10 +1734,12 @@ gitignored, holding its checkpoint and a lock the running process holds.
 `proofs verify` and `proofs repair` are runs too, with a lock and no
 checkpoint; a run's scripts go to `scratch/<user_id>/<run_id>/`.
 
-Ctrl-C stops the run and leaves the checkpoint. If Ctrl-C lands while an
-accepted lemma is being committed and certified, the run finishes that step
-first (press Ctrl-C again to force), so a lemma is never left committed
-without its certificate. The checkpoint records what a cancelled run would
+Ctrl-C stops the run and leaves the checkpoint: every worker's model call
+in flight is cut off, its scripts killed, and the checkpoint written once
+the workers are out. If Ctrl-C lands while an accepted lemma is being
+committed and certified, the run finishes that step first (press Ctrl-C
+again to force), so a lemma is never left committed without its
+certificate. The checkpoint records what a cancelled run would
 otherwise lose: where the iteration budget stood, the latest plan, the
 planner's reject list (`rejected_lemmas`: the statements of the last
 `run.max_rejected_lemmas` lemmas that spent every prover round unproved),
@@ -1758,6 +1825,8 @@ takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 | `tools.max_library` | 3 | `--max-library` | Passages one `search_library` call may return. |
 | `llm.max_retries` | 3 | `--max-retries` | Attempts at one model call. |
 | `llm.max_compaction_passes` | 2 | `--max-compaction-passes` | Compaction-and-resume passes one truncated call may get. |
+| `llm.read_timeout` | 5400 | `--read-timeout` | Seconds a model call's reply may stay silent before the call counts as failed and is retried. |
+| `llm.connect_timeout` | 15 | `--connect-timeout` | Seconds a model server may take to accept a connection. |
 
 ### Axioms
 

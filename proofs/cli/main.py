@@ -104,6 +104,7 @@ from .. import llm
 from ..core import migrate, prune, startup, status, streams
 from ..export import command as export_command
 from ..loops import repair, verify
+from ..loops.reasoning import _context_length_message, terminal_message
 from ..axioms import AxiomsError
 from ..axioms import command as axioms_cmd
 from ..library import command as library_cmd
@@ -960,13 +961,20 @@ def main(argv: Optional[List[str]] = None) -> None:
         # axioms.toml unreadable, or edited without proofs axioms lock or
         # update: no command reads a DAG over axioms nobody pinned.
         args.parser.error(str(e))
-    except llm.QuotaExhausted as e:
-        # A model's quota used up, with nothing to fall back to
-        # (--with-fallback): no command can go on, and none should retry.
-        who = e.model.label() if e.model is not None else "a model"
-        print(f"{args.parser.prog}: error: the quota, credit or spend limit "
-              f"of {who} is used up ({e}). Top it up, or route its roles "
-              f"to another model.", file=sys.stderr)
+    except llm.TerminalError as e:
+        # A refusal retrying cannot fix — a quota used up, a key rejected,
+        # a model unknown, a request refused as it stands — with nothing to
+        # fall back to (--with-fallback): no command can go on, and none
+        # should retry.
+        print(f"{args.parser.prog}: error: {terminal_message(e)}",
+              file=sys.stderr)
+        sys.exit(1)
+    except llm.ContextLengthError as e:
+        if e.model is not None:
+            print(f"{args.parser.prog}: error:"
+                  f"{_context_length_message(e, e.model)}", file=sys.stderr)
+        else:
+            print(f"{args.parser.prog}: error: {e}", file=sys.stderr)
         sys.exit(1)
 
 

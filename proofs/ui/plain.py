@@ -42,6 +42,12 @@ class PlainUI:
         """agent has stopped: its row goes."""
         self.board.remove(agent)
 
+    def forget(self, agent: str) -> None:
+        """The calling thread, which was agent, is leaving without its row:
+        someone else retired the row already (fan_out.close), and a new
+        thread may hold the same name now. Nothing to do here; a live
+        renderer drops the thread's label (LiveUI)."""
+
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:
         """Around anything that reads the terminal (the manual menu, a

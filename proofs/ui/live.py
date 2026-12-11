@@ -382,6 +382,19 @@ class LiveUI(PlainUI):
         self._agents[threading.get_ident()] = agent
         super().status(agent, **fields)
 
+    def done(self, agent: str) -> None:
+        # A finished thread's label goes with its row: parallel verifiers
+        # start new threads for every check, and the map would otherwise
+        # grow for the whole run. Only the thread's own entry, so a caller
+        # retiring another thread's row keeps its label.
+        self.forget(agent)
+        super().done(agent)
+
+    def forget(self, agent: str) -> None:
+        ident = threading.get_ident()
+        if self._agents.get(ident) == agent:
+            self._agents.pop(ident, None)
+
     def header(self, **fields: Any) -> None:
         with self._lock:
             for key, value in fields.items():

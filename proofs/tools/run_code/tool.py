@@ -4,6 +4,7 @@ line read back. The files are the calling agent's own (files.py)."""
 
 from __future__ import annotations
 
+import uuid
 from typing import Any, Callable, Dict, Optional
 
 from ..base import Tool
@@ -12,7 +13,8 @@ from . import files
 
 def run_code(runner: Any, hint: str, scripts: "files.Scripts",
              on_harness_error: Callable[[str], None] = lambda _m: None,
-             max_rounds: int = 8, transient: bool = False) -> Tool:
+             max_rounds: int = 8, transient: bool = False,
+             cancel: Any = None) -> Tool:
     """run_code over runner (execution.Runner), writing in scripts: the
     model passes a complete script and its language (a new file, which the
     harness names), or base, one of its files, and edits to make to it (in
@@ -25,7 +27,9 @@ def run_code(runner: Any, hint: str, scripts: "files.Scripts",
     is the rounds a call offered it may spend (tools.code_rounds): a
     computation is written, run, read and corrected, so it needs more than
     a lookup does. transient: the files go when the call ends (a reviser's,
-    a verifier's); the prover's stay for the proof loop to manage."""
+    a verifier's); the prover's stay for the proof loop to manage. cancel
+    is the calling thread's scope (core.cancel): set, a script waiting for
+    a runner slot stops waiting and a running one is killed."""
 
     def handler(args: Dict[str, Any]) -> str:
         code = args.get("code")
@@ -44,7 +48,8 @@ def run_code(runner: Any, hint: str, scripts: "files.Scripts",
             else:
                 return ('error: pass "code", the complete script to run, or '
                         '"base" and "edits" to change one of your files')
-            return runner.run(language, code, scripts.path, name).to_text()
+            return runner.run(language, code, scripts.path, name,
+                              cancel=cancel).to_text()
         except ValueError as e:
             return f"error: {e}"
         except Exception as e:
@@ -110,5 +115,11 @@ class RunCode:
         if make is None:
             return None
         agent = call.agent or call.role
-        return make(files.Scripts(files.loop_dir(ctx) / agent),
-                    transient=agent not in files.KEPT_ROLES)
+        transient = agent not in files.KEPT_ROLES
+        # A transient call's files go when it ends, so it gets a directory
+        # of its own: a verifier abandoned mid-check (a rejection, a check
+        # restarted on the fallback) may still be cleaning up when the next
+        # one of its role starts, and must not remove that one's scripts.
+        name = f"{agent}-{uuid.uuid4().hex[:8]}" if transient else agent
+        return make(files.Scripts(files.loop_dir(ctx) / name),
+                    transient=transient, cancel=ctx.loop.cancel)

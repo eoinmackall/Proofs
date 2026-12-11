@@ -1,5 +1,5 @@
 """The Anthropic Messages API transport: a Backend (llm/base.py) for Claude,
-spoken over plain HTTP with requests, as openai_compat.py speaks its own.
+spoken over plain HTTP (transport.py), as openai_compat.py speaks its own.
 
 Selected with backend "anthropic" (a model's llm.models entry, or
 --backend anthropic); the host defaults to https://api.anthropic.com, the
@@ -44,24 +44,38 @@ not read them, adaptive thinking and structured outputs are assumed (every
 current model takes both), and a max_tokens the API refuses as above the
 cap teaches the cap and is sent again.
 
-Requests are not streamed: one POST per call, waited for under the
-command's read timeout.
+Every call is streamed (transport.stream): the reply is rebuilt from its
+events — text, thinking with its signature, redacted thinking, tool_use
+input from its JSON fragments — into the same content blocks a single
+response would carry, so a tool-call turn sends them back unchanged. A
+prompt's size is counted by POST /v1/messages/count_tokens, over the same
+translated system, messages and tools a call sends (count_tokens); the
+probe checks that the route answers.
+
+Errors are classified by the API's structured fields first (the status,
+error.type, error.details.error_code), and by message wording only where
+the API gives nothing better: a context-length refusal's numbers, and the
+output cap a too-large max_tokens names.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-
+from . import transport
 from .base import (
-    ANTHROPIC_CONTENT_KEY, Backend, ContextLengthError, Profile,
-    QuotaExhausted, Reply, ToolCall, reasoning_chars,
+    ANTHROPIC_CONTENT_KEY, Backend, ContextLengthError, LLMError, Profile,
+    QuotaExhausted, Reply, RequestRejected, ToolCall, TransientError,
+    prompt_chars,
 )
 
 DEFAULT_HOST = "https://api.anthropic.com"
+# The API version every request names. 2026-10-21 refuses temperature,
+# top_p and top_k on every model, which is why no sampling field is ever
+# sent (accepts_sampling, and routing.py refusing a temperature).
 API_VERSION = "2026-10-21"
 # The stop reasons that mean the reply was cut off, not finished.
 _TRUNCATED = ("max_tokens", "model_context_window_exceeded")
@@ -78,16 +92,19 @@ _EXCEEDS_CONTEXT_RE = re.compile(
 _MAX_TOKENS_RE = re.compile(r"max_tokens:\s*(\d+)\s*>\s*(\d+)", re.IGNORECASE)
 
 
-def _error_message(r: requests.Response) -> str:
+def _error_message(r: "transport.Answer") -> str:
     """The error's message from the API's JSON body, else the raw text."""
-    try:
-        body = r.json()
-        message = (body.get("error") or {}).get("message")
-        if isinstance(message, str) and message:
-            return message
-    except ValueError:
-        pass
-    return r.text
+    return transport.parse_error(r.text).message
+
+
+# A mid-stream error event carries the error's type, not a status: the
+# status the same error has as a response, for its class.
+_TYPE_STATUS = {
+    "invalid_request_error": 400, "authentication_error": 401,
+    "billing_error": 402, "permission_error": 403, "not_found_error": 404,
+    "request_too_large": 413, "rate_limit_error": 429, "api_error": 500,
+    "timeout_error": 504, "overloaded_error": 529,
+}
 
 
 def strict_schema(schema: Any) -> Any:
@@ -182,8 +199,9 @@ class AnthropicBackend(Backend):
     accepts_sampling = False
 
     def __init__(self, model: str, host: Optional[str] = None,
-                 timeout: int = 1800,
-                 api_key: Optional[str] = None) -> None:
+                 timeout: float = transport.READ_TIMEOUT,
+                 api_key: Optional[str] = None,
+                 connect_timeout: float = transport.CONNECT_TIMEOUT) -> None:
         super().__init__()
         self.model = model
         self.host = (host or DEFAULT_HOST).rstrip("/")
@@ -191,7 +209,10 @@ class AnthropicBackend(Backend):
         # given with its /v1 already.
         self.api = self.host if self.host.endswith("/v1") else self.host + "/v1"
         self.timeout = timeout
+        self.connect_timeout = connect_timeout
         self.api_key = api_key
+        # The model id as one URL path segment (the models route).
+        self._model_path = urllib.parse.quote(model, safe="")
         self._headers = {"anthropic-version": API_VERSION,
                          "content-type": "application/json"}
         if api_key:
@@ -223,39 +244,46 @@ class AnthropicBackend(Backend):
         every call would fail the same way."""
         prof = Profile(name=self.model)
         try:
-            r = requests.get(f"{self.api}/models/{self.model}",
-                             timeout=30, headers=self._headers)
-        except requests.RequestException as e:
+            r = transport.request("GET", f"{self.api}/models/{self._model_path}",
+                                  headers=self._headers, read=30.0,
+                                  connect=self.connect_timeout)
+        except TransientError as e:
             prof.error = (f"cannot reach {self.api}/models ({e}): is "
                           f"{self.host} the API's base URL?")
             r = None
         if r is not None:
-            if r.status_code in (401, 403):
+            if r.status in (401, 403):
                 prof.error = (
                     f"API key rejected by {self.api}/models "
-                    f"(HTTP {r.status_code}): {_error_message(r)[:200]}. Check "
+                    f"(HTTP {r.status}): {_error_message(r)[:200]}. Check "
                     f"the key (--api-key, or the variable the model's "
                     f"api_key_env names)."
                     if self.api_key else
-                    f"{self.host} needs an API key (HTTP {r.status_code}): "
+                    f"{self.host} needs an API key (HTTP {r.status}): "
                     f"name its variable with api_key_env, or pass --api-key."
                 )
-            elif r.status_code == 404:
+            elif r.status == 404:
                 prof.error = (
                     f"{self.host} has no model {self.model!r} (HTTP 404): "
                     f"check the model id."
                 )
-            elif r.status_code == 200:
+            elif 300 <= r.status < 400:
+                prof.error = str(transport.redirect_error(
+                    r.status, r.headers, f"{self.api}/models/{self._model_path}"))
+            elif r.status == 200:
                 try:
                     body = r.json()
                 except ValueError:
                     body = {}
-                self._read_model(body, prof)
+                self._read_model(body if isinstance(body, dict) else {}, prof)
             else:
                 prof.error = (f"{self.api}/models/{self.model} answered HTTP "
-                              f"{r.status_code}: {_error_message(r)[:200]}")
+                              f"{r.status}: {_error_message(r)[:200]}")
         self.seed_chars_per_token(prof.chars_per_token)
         self.profile = prof
+        if prof.error is None and self.count_tokens(
+                [{"role": "user", "content": "x"}], probing=True) is not None:
+            prof.tokenizer = "anthropic"
         return prof
 
     def _read_model(self, body: Dict[str, Any], prof: Profile) -> None:
@@ -335,68 +363,225 @@ class AnthropicBackend(Backend):
             payload["cache_control"] = {"type": "ephemeral"}
         return payload
 
+    def count_tokens(self, messages: List[Dict[str, Any]],
+                     tools: Optional[List[Dict[str, Any]]] = None,
+                     cancel: Any = None, probing: bool = False
+                     ) -> Optional[int]:
+        """The API's count of this prompt (POST /v1/messages/count_tokens),
+        over the system, messages and tools a call sends; None when the
+        probe found no count route, or this count failed (the caller
+        estimates that one call instead). Counting is free, but has a rate
+        limit of its own: a refused count is an estimated prompt, never a
+        failed call."""
+        if not probing and (self.profile is None
+                            or self.profile.tokenizer != "anthropic"):
+            return None
+        system, converted = translate(messages)
+        body: Dict[str, Any] = {"model": self.model, "messages": converted}
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = _tool_specs(tools)
+        try:
+            r = transport.request(
+                "POST", f"{self.api}/messages/count_tokens",
+                headers=self._headers, json_body=body,
+                read=transport.SHORT_TIMEOUT, connect=self.connect_timeout,
+                cancel=cancel)
+            count = r.json().get("input_tokens") if r.status == 200 else None
+        except (LLMError, ValueError, AttributeError):
+            return None
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            return None
+        if not probing:
+            self.note_usage({"prompt_tokens": count}, prompt_chars(messages))
+        return count
+
     def chat(self, messages: List[Dict[str, Any]], *, think: Any = None,
              schema: Optional[Dict[str, Any]] = None,
              options: Optional[Dict[str, Any]] = None,
              tools: Optional[List[Dict[str, Any]]] = None,
-             tool_choice: Optional[str] = None) -> Reply:
-        """One Messages API call (see the module docstring). A prompt too
-        long for the window raises ContextLengthError; any other HTTP error
-        is raised as requests.HTTPError for the loops' retry and rescue."""
+             tool_choice: Optional[str] = None,
+             cancel: Any = None) -> Reply:
+        """One Messages API call, streamed (see the module docstring). A
+        prompt too long for the window raises ContextLengthError, a spent
+        balance QuotaExhausted, and any other failure its LLMError class
+        for the loops' retry and rescue."""
         payload = self._payload(messages, think, schema, dict(options or {}),
                                 tools, tool_choice)
-        for _attempt in range(2):
-            r = requests.post(f"{self.api}/messages", json=payload,
-                              timeout=self.timeout, headers=self._headers)
-            if r.status_code < 400:
-                break
-            message = _error_message(r)
-            # A spent balance or spend limit: billing_error (402), the
-            # spend-cap 429 (enforced_spend_limit_reached, no retry-after),
-            # or the 400 for a credit balance too low. A rate-limit 429 is
-            # not one: it passes, and goes to the loops' retries.
-            if (r.status_code == 402 or "billing_error" in r.text
-                    or "enforced_spend_limit_reached" in r.text
-                    or "credit balance is too low" in message.lower()):
-                raise QuotaExhausted(f"HTTP {r.status_code}: {message[:300]}")
-            m = _MAX_TOKENS_RE.search(message)
-            if r.status_code == 400 and m and int(m.group(2)) < payload["max_tokens"]:
-                # The output cap, learned from the refusal: sent again.
-                self.max_output = int(m.group(2))
-                payload["max_tokens"] = self.max_output
-                continue
-            m = (_PROMPT_TOO_LONG_RE.search(message)
-                 or _EXCEEDS_CONTEXT_RE.search(message))
-            if m:
-                raise ContextLengthError(int(m.group(2)), int(m.group(1)))
-            if "prompt is too long" in message.lower():
-                raise ContextLengthError(
-                    self.profile.context_limit if self.profile else 0)
+        payload["stream"] = True
+        attempts = 2
+        for attempt in range(attempts):
+            try:
+                acc = _Accumulator()
+                _headers, ended = transport.stream(
+                    f"{self.api}/messages", headers=self._headers,
+                    json_body=payload, on_event=acc.feed, read=self.timeout,
+                    connect=self.connect_timeout, cancel=cancel)
+            except LLMError as e:
+                refined = self._refine(e, payload)
+                if refined is None and attempt < attempts - 1:
+                    continue        # the output cap, learned: sent again
+                raise refined or e
             break
-        r.raise_for_status()
-        body = r.json()
-        served = body.get("model")
-        if isinstance(served, str) and served:
-            self.served_model = served
-
-        raw_usage = body.get("usage") or {}
+        if not ended and acc.stop is None:
+            raise TransientError("the reply's stream ended before it was "
+                                 "finished")
+        if acc.model:
+            self.served_model = acc.model
+        raw_usage = acc.usage
         prompt_tokens = sum(int(raw_usage.get(k) or 0) for k in (
             "input_tokens", "cache_read_input_tokens",
             "cache_creation_input_tokens"))
         usage = {**raw_usage, "prompt_tokens": prompt_tokens,
-                 "completion_tokens": int(raw_usage.get("output_tokens") or 0)}
-        # The prompt's size counted as the loops' estimator counts it
-        # (reasoning._estimate_tokens: content, tool calls, reasoning), not
-        # as the JSON sent — its escapes (a doubled backslash for every
-        # LaTeX command, six characters for a ∀) would inflate the ratio
-        # and make every later prompt look smaller than it is.
-        self.note_usage(usage, sum(
-            len(str(m.get("content") or ""))
-            + len(json.dumps(m.get("tool_calls") or ""))
-            + reasoning_chars(m)
-            for m in messages))
+                 "completion_tokens": int(raw_usage.get("output_tokens") or 0),
+                 # What the API's input-tokens-per-minute limit counts:
+                 # cache reads do not (llm/limits.py).
+                 "rate_tokens": (int(raw_usage.get("input_tokens") or 0)
+                                 + int(raw_usage.get("cache_creation_input_tokens") or 0)
+                                 + int(raw_usage.get("output_tokens") or 0))}
+        self.note_usage(usage, prompt_chars(messages))
+        return acc.reply(usage)
 
-        blocks = body.get("content") or []
+    def _refine(self, e: LLMError, payload: Dict[str, Any]) -> Optional[LLMError]:
+        """The error a refusal really is (see the module docstring), or
+        None when it taught the output cap and the call should be sent
+        again (payload's max_tokens lowered to it)."""
+        if e.status is None:
+            return e
+        body = transport.parse_error(e.body)
+        message = body.message
+        # A spent balance or spend limit: billing_error (402), the
+        # spend-cap 429 (error.details.error_code
+        # enforced_spend_limit_reached, no retry-after), or the 400 for a
+        # credit balance too low. A rate-limit 429 is not one: it passes.
+        if (e.status == 402 or body.type == "billing_error"
+                or "enforced_spend_limit_reached" in (body.code, body.detail_code)
+                or "enforced_spend_limit_reached" in e.body
+                or "credit balance is too low" in message.lower()):
+            if isinstance(e, QuotaExhausted):
+                return e
+            return QuotaExhausted(str(e), status=e.status,
+                                  error_type=body.type, code=e.code,
+                                  body=e.body)
+        if not isinstance(e, RequestRejected):
+            return e
+        m = _MAX_TOKENS_RE.search(message)
+        if m and 0 < int(m.group(2)) < payload["max_tokens"]:
+            with self._lock:
+                self.max_output = int(m.group(2))
+            payload["max_tokens"] = int(m.group(2))
+            return None
+        m = (_PROMPT_TOO_LONG_RE.search(message)
+             or _EXCEEDS_CONTEXT_RE.search(message))
+        if m:
+            return ContextLengthError(int(m.group(2)), int(m.group(1)),
+                                      status=e.status, error_type=body.type,
+                                      body=e.body)
+        if "prompt is too long" in message.lower():
+            return ContextLengthError(
+                self.profile.context_limit if self.profile else 0,
+                status=e.status, error_type=body.type, body=e.body)
+        return e
+
+
+# The field each kind of content delta extends.
+_DELTA_FIELDS = {"text_delta": "text", "thinking_delta": "thinking",
+                 "signature_delta": "signature", "input_json_delta": "input"}
+
+
+class _Accumulator:
+    """A streamed Messages API reply, event by event: its content blocks,
+    rebuilt as a single response carries them; its stop reason; its usage
+    (input counts from message_start, the running output count from each
+    message_delta); and the model that answered."""
+
+    def __init__(self) -> None:
+        self.blocks: Dict[int, Dict[str, Any]] = {}
+        # Each block's deltas by field ("text", "thinking", "signature",
+        # "input"), joined once when the block ends (_finish): a long
+        # thinking trace arrives in thousands of pieces.
+        self.parts: Dict[int, Dict[str, List[str]]] = {}
+        self.stop: Optional[str] = None
+        self.usage: Dict[str, Any] = {}
+        self.model: Optional[str] = None
+
+    def feed(self, event: str, data: str) -> bool:
+        try:
+            ev = json.loads(data)
+        except ValueError:
+            return False
+        if not isinstance(ev, dict):
+            return False
+        kind = ev.get("type") or event
+        if kind == "json":
+            kind = "message"
+        if kind == "error":
+            err = ev.get("error") or {}
+            status = _TYPE_STATUS.get(str(err.get("type")), 500)
+            raise transport.status_error(status, {}, data)
+        if kind == "message_start":
+            msg = ev.get("message") or {}
+            self.model = msg.get("model") or self.model
+            self.usage.update(msg.get("usage") or {})
+        elif kind == "content_block_start":
+            index = int(ev.get("index", len(self.blocks)))
+            self.blocks[index] = dict(ev.get("content_block") or {})
+            self.parts[index] = {}
+        elif kind == "content_block_delta":
+            index = int(ev.get("index", 0))
+            self.blocks.setdefault(index, {"type": "text", "text": ""})
+            parts = self.parts.setdefault(index, {})
+            delta = ev.get("delta") or {}
+            field = _DELTA_FIELDS.get(str(delta.get("type")))
+            if field is not None:
+                key = "partial_json" if field == "input" else field
+                parts.setdefault(field, []).append(str(delta.get(key) or ""))
+        elif kind == "content_block_stop":
+            self._finish(int(ev.get("index", 0)))
+        elif kind == "message_delta":
+            delta = ev.get("delta") or {}
+            if delta.get("stop_reason"):
+                self.stop = delta["stop_reason"]
+            self.usage.update({k: v for k, v in (ev.get("usage") or {}).items()
+                               if v is not None})
+        elif kind == "message_stop":
+            for index in list(self.parts):
+                self._finish(index)
+            return True
+        elif kind == "message":
+            # A whole response in one body (a server that ignored stream).
+            self.model = ev.get("model") or self.model
+            self.usage.update(ev.get("usage") or {})
+            self.stop = ev.get("stop_reason")
+            for i, block in enumerate(ev.get("content") or []):
+                self.blocks[i] = dict(block)
+            return True
+        return False
+
+    def _finish(self, index: int) -> None:
+        """Join a block's buffered deltas into its fields."""
+        block = self.blocks.get(index)
+        parts = self.parts.pop(index, None)
+        if block is None or parts is None:
+            return
+        for field in ("text", "thinking", "signature"):
+            if field in parts:
+                block[field] = (block.get(field) or "") + "".join(parts[field])
+        if block.get("type") in ("tool_use", "server_tool_use"):
+            raw = "".join(parts.get("input") or [])
+            if raw.strip():
+                try:
+                    block["input"] = json.loads(raw)
+                except ValueError:
+                    block["input"] = {}
+            else:
+                block.setdefault("input", {})
+
+    def reply(self, usage: Dict[str, Any]) -> Reply:
+        for index in list(self.parts):
+            self._finish(index)
+        blocks = [self.blocks[i] for i in sorted(self.blocks)]
         text: List[str] = []
         thinking: List[str] = []
         calls: List[ToolCall] = []
@@ -414,13 +599,12 @@ class AnthropicBackend(Backend):
                 calls.append(ToolCall(id=str(b.get("id")),
                                       name=str(b.get("name")),
                                       arguments=json.dumps(b.get("input") or {})))
-        stop = body.get("stop_reason")
         return Reply(
             # A refusal's partial text is no answer: the loops see an empty
             # reply and retry, as for any other empty one.
-            content="" if stop == "refusal" else "".join(text),
+            content="" if self.stop == "refusal" else "".join(text),
             thinking="\n\n".join(t for t in thinking if t),
-            truncated=stop in _TRUNCATED,
+            truncated=self.stop in _TRUNCATED,
             usage=usage,
             tool_calls=calls,
             # The whole content, in order, for a tool-call turn to send back

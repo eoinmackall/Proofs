@@ -9,7 +9,7 @@ description = "A distributed system for constructing proofs to conjectures, coor
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
-dependencies = ["requests", "rich", "orjson"]
+dependencies = ["httpx2>=2.4", "rich", "orjson"]
 
 [project.optional-dependencies]
 # Faster, finer ancestry sketches for --strategy breadth (core/citations.py).

@@ -49,7 +49,7 @@ from ..core.dag import (
     _committed_in_run, _committed_uncertified, _settled, _uncertified_message,
     commit_lemma_to_dag, load_file, new_lemma_id,
 )
-from ..core.interrupts import _commit_section
+from ..core.interrupts import _commit_section, wait_for_workers
 from ..validity.steps import VERIFIER_AGENTS
 from .manual import _operator_citation_check, _verify_operator_proof, choose
 from .json_repair import parse_json_or_none
@@ -60,10 +60,11 @@ from .prompts import (
     agent_tools, candidate, planner_dag_view, rejected_block, replan_note,
     reviser_system,
 )
+from ..core.cancel import Cancel
 from .citation_checks import recover_checks
 from .proof import run_proof_loop
 from .reasoning import (
-    Cancelled, _fail_context_length, _fail_quota, extract, reason,
+    Cancelled, _fail_context_length, _fail_terminal, extract, reason,
 )
 from .schemas import LEMMA_GENERATOR_SCHEMA, PLANNER_SCHEMA
 
@@ -402,7 +403,7 @@ class ParallelState:
         # replan supersedes a plan being written (request_replan) by moving
         # the epoch on, and a plan from an older epoch is never installed.
         self.plan_epoch = 0
-        self.plan_cancel: Optional[threading.Event] = None
+        self.plan_cancel: Optional[Cancel] = None
         # The scheduler's state, under cond: whether a worker is planning,
         # the focus (a priority's index) of each running generate task by
         # its worker, how many workers are waiting for a task, and the plan
@@ -478,9 +479,15 @@ class ParallelState:
         self._stop_all()
 
     def _stop_all(self) -> None:
+        """Stop the run: no task is handed out again, every waiting worker
+        wakes to see it, and the work in flight on every worker — a model
+        call, a retry or outage wait, a script — is abandoned (the run's
+        root cancel scope). What a worker abandons is no loss: its round
+        stays as its last on_round published it, for the checkpoint."""
         self.stop_event.set()
         with self.cond:
             self.cond.notify_all()
+        self.ctx.run.cancel.set("the run is stopping")
 
     # -- the scheduler -----------------------------------------------------
 
@@ -521,7 +528,7 @@ class ParallelState:
                         ready, wake = self._ready_locked("planner", now, wake)
                         if ready:
                             self.planning = True
-                            self.plan_cancel = threading.Event()
+                            self.plan_cancel = Cancel()
                             return ("plan", (self.plan_epoch, self.plan_cancel))
                     if self.plan is not None and not self.planning:
                         n = self._restock_locked(code)
@@ -1364,13 +1371,18 @@ def _parallel_manual_step(
         ]
         plan = state.plan_snapshot() or {}
         summary = str(plan.get("plan_summary") or "")
-        choice = choose(
-            ctx,
-            shortlist, lambda: new_lemma_id(ctx), ctx.run.hotkey, summary,
-            check_citations=_operator_citation_check(
-                dag, axiom_ids, susp.suspended
-            ),
-        )
+        me = threading.current_thread().name
+        ctx.run.at_menu.add(me)
+        try:
+            choice = choose(
+                ctx,
+                shortlist, lambda: new_lemma_id(ctx), ctx.run.hotkey, summary,
+                check_citations=_operator_citation_check(
+                    dag, axiom_ids, susp.suspended
+                ),
+            )
+        finally:
+            ctx.run.at_menu.discard(me)
         if choice.action == "quit":
             ctx.ui.log(
                 "\nStopped by the operator; the DAG and the checkpoint "
@@ -1446,13 +1458,16 @@ def _parallel_manual_step(
 
 
 def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str],
-              conjecture: str, epoch: int, cancel: threading.Event) -> None:
-    """A plan task, as the worker runs it: under the task's cancel event,
-    which the operator's replan sets (its next model request then raises
-    Cancelled), with the scheduler's planning flag cleared however the
-    round ends. The operator's note goes back for the next plan however
-    this one ends without a plan installed, a crash included."""
-    ctx.loop.cancel = cancel
+              conjecture: str, epoch: int, cancel: Cancel) -> None:
+    """A plan task, as the worker runs it: under a scope cancelled by
+    either the worker's own (a stop of the run) or the task's, which the
+    operator's replan sets (its model call in flight is then abandoned,
+    and Cancelled raised), with the scheduler's planning flag cleared
+    however the round ends. The operator's note goes back for the next
+    plan however this one ends without a plan installed, a crash
+    included."""
+    worker_cancel = ctx.loop.cancel
+    ctx.loop.cancel = Cancel(worker_cancel, cancel)
     operator_note = state.take_operator_note(epoch)
     installed = False
     try:
@@ -1461,12 +1476,14 @@ def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str]
             steering["comments_block"], steering["plan_axiom_block"], epoch,
             operator_note)
     except Cancelled:
+        if worker_cancel is not None and worker_cancel.is_set():
+            raise           # the run is stopping, not just this plan
         ctx.ui.log("The operator asked for a new plan; the one being written "
                    "is dropped.", verbose)
     finally:
         if not installed:
             state.return_operator_note(operator_note, epoch)
-        ctx.loop.cancel = None
+        ctx.loop.cancel = worker_cancel
         state.end_planning(epoch)
 
 
@@ -1758,6 +1775,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         f"\n{parallel_loops} worker(s), each planning, "
         f"generating or proving as the run needs; up to {state.batch} "
         f"candidate(s) per generator call, {len(state.buffer)} buffer slots, "
+        + (f"up to {ctx.settings.parallel_verifiers} verifier check(s) of a "
+           f"proof at once, " if ctx.settings.parallel_verifiers > 1 else "")
         + ("re-planning only when asked." if every < 0 else
            f"re-planning every {every} commit(s)."),
         verbose,
@@ -1815,6 +1834,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         lctx = ctx.for_loop(
             agent=lid,
             code_loop=_may_run_code(ctx, i),
+            cancel=ctx.run.cancel.child(),
         )
         restarts = 0
         progress_at_start = state.progress_of(lid)
@@ -1855,11 +1875,18 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                     lctx.run.failed = True
                     _fail_context_length(lctx, e, stop=state.request_stop)
                     return
-                except llm.QuotaExhausted as e:
-                    # A spent quota with nothing to fall back to: every
-                    # restart would be refused the same way.
+                except llm.TerminalError as e:
+                    # A refusal retrying cannot fix (a spent quota, a
+                    # rejected key, an unknown model, a rejection nothing
+                    # rescued) with nothing to fall back to: every restart
+                    # would be refused the same way. A clean stop, with the
+                    # round kept for the checkpoint.
                     lctx.run.failed = True
-                    _fail_quota(lctx, e, stop=state.request_stop)
+                    _fail_terminal(lctx, e, stop=state.request_stop)
+                    return
+                except Cancelled:
+                    # The run is stopping (its root scope was set): the
+                    # worker leaves with its round as last published.
                     return
                 except Exception as e:
                     # Logged unconditionally: a crash the operator must see
@@ -1945,8 +1972,9 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         if state.running():
             for t in threads:
                 t.start()
-            for t in threads:
-                t.join()
+            # Joined here, on the main thread, which also answers a Ctrl-C
+            # (core/interrupts.py: the handler only counts it).
+            wait_for_workers(ctx, threads, state)
     finally:
         ctx.run.parallel = None
 

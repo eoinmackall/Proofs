@@ -5,80 +5,140 @@
 from __future__ import annotations
 
 import contextlib
-import email.utils
 import json
 import random
 import re
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
-import requests
-
 from .. import llm
+from ..core import cancel as cancel_mod
 from .. import tools as tools_mod
 from ..workspace import settings as settings_mod
 from .json_repair import _loads, clean_json_text, strip_thinking
 
-REQUEST_TIMEOUT = 5400       # 90 minutes: thinking models are slow, but a
+# The caller stopped waiting for this call: a verifier whose verdict no
+# longer matters, a superseded plan, a run being stopped (core.cancel). A
+# BaseException: raised from the request in flight, at the checks _chat
+# makes after a reply and before each tool runs, and from every wait.
+Cancelled = llm.Cancelled
 
 
-class Cancelled(Exception):
-    """The caller stopped waiting for this call (a verifier whose verdict
-    no longer matters: another one rejected the proof first). Raised in
-    place of the next request, never in the middle of one."""
-
-
-def _chat(ctx, m: "llm.Model", *args: Any, **kwargs: Any) -> "llm.Reply":
-    """m's backend.chat, unless the calling thread has been cancelled
+def _chat(ctx, m: "llm.Model", messages: List[Dict[str, Any]],
+          **kwargs: Any) -> "llm.Reply":
+    """m's backend.chat under the calling thread's cancel scope
     (LoopState.cancel): every request of reason() and extract() goes
-    through here, so a cancelled verifier sends no further tool round,
-    retry or compaction pass. A context-length refusal is tagged with m,
-    whose window it was (_fail_context_length)."""
+    through here, so a cancelled call sends no further tool round, retry
+    or compaction pass, and the request in flight is abandoned. A reply
+    that arrives after the cancel is dropped (Cancelled), so none of the
+    tools it asks for runs.
+
+    A context-length refusal of a prompt that fits the server's window
+    with room to spare — its size was estimated, and was a little larger
+    than thought — is sent once more with the generation budget the
+    server's own numbers leave (_retry_budget). Every LLMError is tagged
+    with m, whose server it was (_fail_context_length, _fail_terminal)."""
     cancel = ctx.loop.cancel
-    if cancel is not None and cancel.is_set():
-        raise Cancelled()
+    cancel_mod.check(cancel)
+    options = kwargs.get("options")
+    retried = False
+    while True:
+        ticket = _admit(ctx, m, messages, cancel)
+        try:
+            reply = m.backend.chat(messages, cancel=cancel, **kwargs)
+        except llm.LLMError as e:
+            if ticket is not None:
+                ticket.failed(e)
+            if not isinstance(e, llm.ContextLengthError):
+                e.model = m
+                raise
+            e.model = m
+            budget = None if retried else _retry_budget(e, m, options)
+            if budget is None:
+                raise
+            retried = True
+            ctx.ui.log(
+                f"  {m.label()} refused the call as too long for its "
+                f"{e.server_limit:,}-token window (the prompt is "
+                f"{e.prompt_tokens:,} tokens); sending it again with "
+                f"{budget:,} tokens for the reply.")
+            options = kwargs["options"] = {**options, "num_predict": budget}
+            continue
+        except BaseException:
+            # Cancelled, or a bug: the call is abandoned, not failed.
+            if ticket is not None:
+                ticket.release()
+            raise
+        if ticket is not None:
+            ticket.done(reply.usage)
+        cancel_mod.check(cancel)
+        return reply
+
+
+def _admit(ctx, m: "llm.Model", messages: List[Dict[str, Any]],
+           cancel: Any) -> Any:
+    """Wait at m's quota-scope gate (llm/limits.py) for room to send a
+    call, charging its estimated prompt: the gate's ticket, or None for a
+    model with no gate. The gate's breaker error when it is refusing
+    calls (tagged with m); Cancelled when the thread is cancelled while it
+    waits. A wait is shown on the status board."""
+    gate = getattr(m, "gate", None)
+    if gate is None:
+        return None
     try:
-        return m.backend.chat(*args, **kwargs)
-    except (llm.ContextLengthError, llm.QuotaExhausted) as e:
+        return gate.admit(
+            _estimate_tokens(m, messages), cancel,
+            on_wait=lambda why: ctx.status(
+                event=f"waiting for {m.name}: {why}"))
+    except llm.LLMError as e:
         e.model = m
         raise
 
 
-def _retry_after(e: Exception) -> Optional[float]:
-    """The seconds an HTTP error's Retry-After header asks for, or None."""
-    response = getattr(e, "response", None)
-    value = response.headers.get("Retry-After") if response is not None else None
-    if not value:
+# The margin a context-length retry keeps below the server's window: its
+# count of the prompt is exact, but templates and stop tokens add a few.
+_RETRY_MARGIN_TOKENS = 64
+
+
+def _retry_budget(e: "llm.ContextLengthError", m: "llm.Model",
+                  options: Optional[Dict[str, Any]]) -> Optional[int]:
+    """The generation budget to send a refused call again with, or None
+    when it should not be sent again: the server named no prompt size,
+    its window is smaller than this run's budget (a mis-sized budget,
+    which the command stops on with the setting that fixes it), the
+    prompt alone does not fit, or what is left is less than
+    COMPACT_MIN_ROOM."""
+    if (e.prompt_tokens is None or not e.server_limit
+            or e.server_limit < int(m.ctx_budget * COMPACT_THRESHOLD)
+            or not options or not options.get("num_predict")):
         return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        pass
-    try:
-        when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return None
-    return max(0.0, when.timestamp() - time.time())
+    room = e.server_limit - e.prompt_tokens - _RETRY_MARGIN_TOKENS
+    budget = min(int(options["num_predict"]) - 1, room)
+    return budget if budget >= COMPACT_MIN_ROOM else None
+
+
+def _count_tokens(ctx, m: "llm.Model", messages: List[Dict[str, Any]],
+                  tools: Optional[List[Dict[str, Any]]] = None
+                  ) -> Optional[int]:
+    """m's server count of a prompt (Backend.count_tokens), under the
+    calling thread's cancel scope."""
+    return m.backend.count_tokens(messages, tools, cancel=ctx.loop.cancel)
 
 
 def _retry_pause(ctx, attempt: int, e: Exception, label: str,
                  verbose: bool) -> None:
     """Wait before retry number attempt + 1 of a request that failed in
     transport (see RETRY_BASE_SECONDS), saying so first. A cancelled
-    verifier (LoopState.cancel) stops waiting at once: its next request
-    raises Cancelled."""
+    call (LoopState.cancel) stops waiting at once: Cancelled."""
     delay = min(RETRY_CAP_SECONDS, RETRY_BASE_SECONDS * 2 ** (attempt - 1))
-    # Jitter: verifiers refused together do not retry together.
-    delay *= random.uniform(0.75, 1.25)
-    asked = _retry_after(e)
+    asked = getattr(e, "retry_after", None)
     if asked is not None:
         delay = max(delay, min(asked, RETRY_AFTER_CAP_SECONDS))
+    # Jitter, after the server's Retry-After too: callers refused together
+    # do not come back together.
+    delay *= random.uniform(1.0, 1.25)
     ctx.ui.log(f"  {label}: retrying in {delay:.0f}s.", verbose)
-    cancel = ctx.loop.cancel
-    if cancel is not None:
-        cancel.wait(delay)
-    else:
-        time.sleep(delay)
+    cancel_mod.sleep(ctx.loop.cancel, delay)
 
 
 def _native_tools(ctx, m: "llm.Model") -> bool:
@@ -86,8 +146,7 @@ def _native_tools(ctx, m: "llm.Model") -> bool:
 
 
 def _disable_native_tools(ctx, m: "llm.Model", why: str, verbose: bool) -> None:
-    if m.native_tools_ok is not False:
-        m.native_tools_ok = False
+    if m.learn("native_tools_ok", False):
         ctx.ui.log(
             f"The server of {m.label()} refused native tool calls "
             f"({why[:200]}); using the JSON tool protocol with it for the "
@@ -235,11 +294,6 @@ def _lookup_room(ctx_budget: int) -> int:
     return min(LOOKUP_ROOM, ctx_budget // 4)
 
 
-# HTTP statuses that mean "this request is malformed", not "the server is
-# down": answered by changing the request, never by waiting.
-_REJECTED_STATUSES = (400, 422)
-
-
 def _model_for(ctx, role: str) -> "llm.Model":
     """The model role's calls go to on this thread: the model it is pinned
     to (a failed-over call, a verification check restarted on the
@@ -286,23 +340,55 @@ def pinned(ctx, pins: Mapping[str, "llm.Model"]) -> Iterator[None]:
         ctx.loop.pinned.update(saved)
 
 
-def _fail_quota(ctx, e: "llm.QuotaExhausted", stop: Any = None) -> None:
-    """Run-level handling of a spent quota with nothing to fall back to:
-    one message per model, then the stop the caller names. Logged
-    unconditionally, like a context-length stop."""
+def terminal_message(e: "llm.TerminalError") -> str:
+    """What to tell the operator about a call that retrying cannot fix:
+    what the API said, and what fixes it."""
     m = e.model
-    said = f"quota:{m.name}" if m is not None else "quota"
-    if said not in ctx.run.said:
+    who = m.label() if m is not None else "the model"
+    kind = getattr(e, "kind", "refused")
+    if kind == "quota":
+        return (f"The API of {who} refused a call: its quota, credit or "
+                f"spend limit is used up ({e}). Waiting does not bring it "
+                f"back: top it up, or route its roles to another model.")
+    if kind == "auth":
+        where = (f"the key in ${m.spec.api_key_env}" if m is not None
+                 and m.spec.api_key_env else "its API key (--api-key)")
+        return (f"The API of {who} refused a call ({e}): the key is "
+                f"rejected or not allowed to use this model. Check "
+                f"{where}, and that it belongs to {m.spec.host if m else 'this host'}.")
+    if kind == "not_found":
+        return (f"The API of {who} answered 404 ({e}): the model or the "
+                f"route is unknown there. Check the model id and the base "
+                f"URL.")
+    if kind == "rejected":
+        return (f"The server of {who} refused a request it will refuse "
+                f"again however often it is sent ({e}). If it names a "
+                f"field (an effort level, a parameter), change that "
+                f"setting on the model, or route its roles to another "
+                f"model.")
+    return f"The API of {who} refused a call ({e}); retrying cannot help."
+
+
+def _fail_terminal(ctx, e: "llm.TerminalError", stop: Any = None) -> None:
+    """Run-level handling of a call retrying cannot fix (a spent quota, a
+    rejected key, an unknown model, a rejection nothing rescued) with
+    nothing to fall back to: one message per model and kind, then the stop
+    the caller names. Logged unconditionally, like a context-length
+    stop."""
+    m = e.model
+    said = f"terminal:{getattr(e, 'kind', '')}:{m.name if m is not None else ''}"
+    with ctx.run.said_lock:
+        first = said not in ctx.run.said
         ctx.run.said.add(said)
-        who = m.label() if m is not None else "the model"
-        ctx.ui.log(
-            f"\nThe API of {who} refused a call: its quota, credit or spend "
-            f"limit is used up ({e}). Waiting does not bring it back: top it "
-            f"up, or route its roles to another model. The checkpoint is "
-            f"safe; re-running resumes from the last safe boundary."
-        )
+    if first:
+        ctx.ui.log(f"\n{terminal_message(e)} The checkpoint is safe; "
+                   f"re-running resumes from the last safe boundary.")
     if stop is not None:
         stop()
+
+
+# The name it had while only a spent quota was terminal.
+_fail_quota = _fail_terminal
 
 
 def _served_model(ctx, role: str) -> str:
@@ -385,8 +471,10 @@ def _fail_context_length(ctx, e: "llm.ContextLengthError",
     _chat), once per model."""
     m = e.model
     said = f"context-length:{m.name}" if m is not None else "context-length"
-    if said not in ctx.run.said:
+    with ctx.run.said_lock:
+        first = said not in ctx.run.said
         ctx.run.said.add(said)
+    if first:
         if m is not None:
             ctx.ui.log(_context_length_message(e, m))
         else:
@@ -400,7 +488,8 @@ def _fail_context_length(ctx, e: "llm.ContextLengthError",
 
 
 def _headroom(m: "llm.Model", messages: List[Dict[str, Any]],
-              tools: Optional[List[Dict[str, Any]]] = None) -> int:
+              tools: Optional[List[Dict[str, Any]]] = None,
+              cancel: Any = None) -> int:
     """Tokens m's context budget has left for generation after the prompt
     (messages, and the tools field when one is sent).
 
@@ -411,18 +500,19 @@ def _headroom(m: "llm.Model", messages: List[Dict[str, Any]],
     for compaction. The prompt is counted by the server where it can
     count (_prompt_tokens), so the sum is exact at any prompt length.
     """
-    return _room(_prompt_tokens(m, messages, tools), m.ctx_budget)
+    return _room(_prompt_tokens(m, messages, tools, cancel), m.ctx_budget)
 
 
 def _prompt_tokens(m: "llm.Model", messages: List[Dict[str, Any]],
-                   tools: Optional[List[Dict[str, Any]]] = None) -> int:
+                   tools: Optional[List[Dict[str, Any]]] = None,
+                   cancel: Any = None) -> int:
     """The size in tokens of the prompt messages (and tools, the
     OpenAI-style field) make on m: the server's own count, chat template
     included, where it offers one (Backend.count_tokens); else estimated
     from characters (_estimate_tokens). An estimate's error grows with the
     prompt — LaTeX runs nearer 2.5 characters a token than 4 — so on a
     server that counts, nothing that sizes a call is estimated."""
-    counted = m.backend.count_tokens(messages, tools)
+    counted = m.backend.count_tokens(messages, tools, cancel=cancel)
     if counted is not None:
         return counted
     estimate = _estimate_tokens(m, messages)
@@ -577,7 +667,7 @@ def _compact_pass(ctx, m: "llm.Model", part: str, prev: str, tail: str,
     _compact_trace to take the passes to the fallback.
     """
     messages = _compact_messages(part, prev, tail, part_no, last)
-    room = _headroom(m, messages)
+    room = _headroom(m, messages, cancel=ctx.loop.cancel)
     # A chunk is sized to leave _summary_room for the summary (a quarter
     # of a small window); far less than that means the estimate was off
     # and the pass would be cut short or refused.
@@ -594,9 +684,11 @@ def _compact_pass(ctx, m: "llm.Model", part: str, prev: str, tail: str,
         ctx.ui.log(f"  compaction chunk {part_no} is too long for "
                    f"{m.label()} ({e}); keeping the previous summary.", verbose)
         return prev
-    except (requests.RequestException, ValueError, KeyError) as e:
-        ctx.ui.log(f"  compaction chunk {part_no} transport error: {e}",
-            verbose)
+    except (llm.TransientError, llm.RequestRejected) as e:
+        # A rescue, not a stage that can fail the call: a pass that does
+        # not come back keeps what the summary had. A terminal refusal
+        # (a key, a quota) is raised: every later call would meet it too.
+        ctx.ui.log(f"  compaction chunk {part_no} failed: {e}", verbose)
         return prev
     summary = (reply.content or "").strip()
     if reply.truncated or not summary:
@@ -637,14 +729,15 @@ def _compact_trace(ctx, role: str, thinking: str, tail: str, verbose: bool,
         try:
             summary = _compact_pass(ctx, m, part, summary, tail, part_no,
                                     last, verbose)
-        except llm.QuotaExhausted:
-            # The compaction model's quota used up: the rest of the trace
-            # goes to the fallback (--with-fallback), chunked again from
-            # here for its window, or the refusal goes up to the command.
+        except llm.TerminalError as e:
+            # The compaction model cannot serve (its quota used up, its key
+            # refused): the rest of the trace goes to the fallback
+            # (--with-fallback), chunked again from here for its window,
+            # or the refusal goes up to the command.
             fallback = _fallback_for(ctx, m)
             if fallback is None:
                 raise
-            ctx.ui.log(f"  compaction: {m.label()}'s quota is used up; "
+            ctx.ui.log(f"  compaction: {m.label()} cannot serve ({e}); "
                        f"summarising the rest on the fallback, "
                        f"{fallback.label()}.", verbose)
             m, ratio = fallback, fallback.backend.chars_per_token()
@@ -762,7 +855,7 @@ def _resume_compacted(
             f" + answer~{int(len(answer)/_ratio)} tokens",
             verbose,
         )
-        room = _headroom(m, messages)
+        room = _headroom(m, messages, cancel=ctx.loop.cancel)
         if room < COMPACT_MIN_ROOM:
             ctx.ui.log(f"  {role} compaction left only ~{room} tokens of room; "
                 f"not enough to continue.", verbose)
@@ -774,8 +867,8 @@ def _resume_compacted(
         try:
             reply = _chat(ctx, m, messages, think=True, schema=None,
                           options=options)
-        except (requests.RequestException, ValueError, KeyError) as e:
-            ctx.ui.log(f"  {role} continuation transport error: {e}", verbose)
+        except (llm.TransientError, llm.RequestRejected) as e:
+            ctx.ui.log(f"  {role} continuation failed: {e}", verbose)
             return "", _partial()
         cont_content, cont_thinking = _split_inline_thinking(
             reply.content or "", reply.thinking or "")
@@ -868,9 +961,11 @@ def reason(
     """_reason, with the tools it was offered closed when the call ends
     (ToolSet.close: a reviser's or a verifier's scripts go with it), and
     the fallback (--with-fallback) taken when the role's model cannot
-    serve the call: its quota is used up (llm.QuotaExhausted, at once), or
-    it never answered through the retries ("unavailable"). Per call: the
-    next call goes to the role's own model first.
+    serve the call: a refusal retrying cannot fix (llm.TerminalError — a
+    spent quota, a rejected key, an unknown model, a rejection no rescue
+    fixed — at once), or it never answered through the retries
+    ("unavailable"). Per call: the next call goes to the role's own model
+    first (unless its breaker is open: llm/limits.py).
 
     The call is sent again from the start, pinned to the fallback. Its
     prompt is fitted again for the fallback's window when it is the one
@@ -878,21 +973,22 @@ def reason(
     sent as it is, and "too_large" if it does not fit. A verifier's call
     is not sent on: VerifierFailover restarts its whole check on the
     fallback, since a certificate names one model. With no fallback — or
-    the role already on it — a spent quota is raised to the command and a
-    silent server is "unavailable", as without the flag."""
+    the role already on it — a terminal refusal is raised to the command
+    and a silent server is "unavailable", as without the flag."""
     toolsets = [tools]
     try:
         m = _model_for(ctx, role)
         try:
             result = _reason(ctx, system_prompt, user_prompt, role, verbose, tools)
-        except llm.QuotaExhausted as e:
+        except llm.TerminalError as e:
             # Only a refusal by the role's own model fails the call over:
             # a stage's model (compaction) fails over by itself, and one
             # that reaches here had nothing to fall back to.
             fallback = _fallback_for(ctx, m) if e.model in (None, m) else None
             if fallback is None:
                 raise
-            why = f"its quota is used up ({e})"
+            why = ("its quota is used up" if e.kind == "quota"
+                   else "it refused the call") + f" ({e})"
         else:
             fallback = (_fallback_for(ctx, m) if result[1] == "unavailable"
                         else None)
@@ -1024,7 +1120,8 @@ def _reason(
         return room - reserve - _RESULT_FRAME_TOKENS < _MIN_RESULT_TOKENS
 
     if tools and _no_lookup_room(_headroom(
-            m, messages, tools.specs() if native else None)):
+            m, messages, tools.specs() if native else None,
+            cancel=ctx.loop.cancel)):
         # The task alone already reaches into the reply's reserve: no
         # lookup could fit, so none is offered — not the tools field, not
         # the protocol in the system prompt.
@@ -1177,8 +1274,8 @@ def _reason(
         # the budget holds or less than it does. The server counts the
         # prompt exactly, tools field included, where it can; that count
         # is then what _used builds on until the conversation is reshaped.
-        counted = m.backend.count_tokens(
-            outgoing, tools.specs() if native else None)
+        counted = _count_tokens(ctx, m, outgoing,
+                                tools.specs() if native else None)
         if counted is not None:
             measured = (counted, len(outgoing))
         room = _room(_used(outgoing), ctx_budget)
@@ -1231,20 +1328,25 @@ def _reason(
             system_prompt = base_system + "\n\n" + tools.json_protocol()
             messages[0] = {"role": "system", "content": system_prompt}
             continue
-        except requests.HTTPError as e:
+        except llm.RequestRejected as e:
             # The server is up and refused this conversation: change the
-            # conversation rather than wait for the server.
-            status = e.response.status_code if e.response is not None else None
-            if (status in _REJECTED_STATUSES
-                    and _rescue(f"conversation was refused (HTTP {status})")):
+            # conversation rather than wait for the server. A refusal
+            # nothing changes is final — the same request would be refused
+            # however often it was sent, so it is never retried.
+            if _rescue(f"conversation was refused (HTTP {e.status})"):
                 answered = True
                 continue
-            attempt += 1
-            ctx.ui.log(f"  {role} transport error (attempt {attempt}): {e}", verbose)
-            if settings_mod.below(attempt, ctx.settings.llm_max_retries):
-                _retry_pause(ctx, attempt, e, role, verbose)
-            continue
-        except (requests.RequestException, ValueError, KeyError) as e:
+            raise llm.TerminalError.from_rejection(e) from None
+        except llm.TransientError as e:
+            # No answer, or "later" (408, 409, 429, 5xx, 529): worth a
+            # retry after a pause. Retries spent on these leave the call
+            # "unavailable" — waited out (_reason_until_answered) or failed
+            # over, never charged to the model as a bad reply. A refusal by
+            # the model's open breaker (llm/limits.py) was never sent: the
+            # call is unavailable now, with no retries spent on it.
+            if getattr(e, "from_breaker", False):
+                ctx.ui.log(f"  {role}: {e}", verbose)
+                return "", "unavailable", None
             attempt += 1
             ctx.ui.log(f"  {role} transport error (attempt {attempt}): {e}", verbose)
             if settings_mod.below(attempt, ctx.settings.llm_max_retries):
@@ -1261,8 +1363,7 @@ def _reason(
         hit_ceiling = reply.truncated
         if probing and (reply.tool_calls or content.strip()):
             probing = False
-            if not m.echo_reasoning:
-                m.echo_reasoning = True
+            if m.learn("echo_reasoning", True):
                 ctx.ui.log(f"{m.label()} needs its reasoning sent back with "
                     f"its tool calls; sending it for the rest of the run.",
                     verbose)
@@ -1282,6 +1383,8 @@ def _reason(
                     ],
                 })
                 for c in reply.tool_calls:
+                    # A cancel between two tool calls runs none of the rest.
+                    cancel_mod.check(ctx.loop.cancel)
                     # Each result is held to the room left once the ones
                     # before it in this round are in.
                     result = tools.run(c.name, c.arguments,
@@ -1309,6 +1412,7 @@ def _reason(
                 if offer:
                     rounds += 1
                     name, arguments = call
+                    cancel_mod.check(ctx.loop.cancel)
                     result = tools.run(name, arguments,
                                        budget=_result_budget())
                     _record(name, arguments, result)
@@ -1394,18 +1498,20 @@ def extract(
 
     The call goes to the model the extract stage is routed to, role's by
     default (llm/routing.py). With --with-fallback it is sent once more to
-    the fallback when that model's quota is used up or it never answered;
-    an extraction records nothing, so it needs no restart of anything.
+    the fallback when that model refuses it for good (llm.TerminalError)
+    or never answered; an extraction records nothing, so it needs no
+    restart of anything.
     """
     m = _stage_model(ctx, "extract", role)
     try:
         result, answered = _extract(ctx, m, instruction, source_text, schema,
                                     role, verbose)
-    except llm.QuotaExhausted as e:
+    except llm.TerminalError as e:
         fallback = _fallback_for(ctx, m)
         if fallback is None:
             raise
-        why = f"its quota is used up ({e})"
+        why = ("its quota is used up" if e.kind == "quota"
+               else "it refused the call") + f" ({e})"
     else:
         fallback = None if answered else _fallback_for(ctx, m)
         if fallback is None:
@@ -1415,7 +1521,8 @@ def extract(
                f"sending it to the fallback, {fallback.label()}.", verbose)
     # The source fitted the extraction model's window, not necessarily the
     # fallback's: one that leaves no room for the copy is not sent.
-    room = _headroom(fallback, [{"role": "user", "content": source_text}])
+    room = _headroom(fallback, [{"role": "user", "content": source_text}],
+                     cancel=ctx.loop.cancel)
     if room < COMPACT_MIN_ROOM:
         ctx.ui.log(f"  {role} extraction: the text leaves only ~{room} tokens "
                    f"of {fallback.label()}'s window; not sending it.", verbose)
@@ -1478,7 +1585,15 @@ def _extract(
         # window. That may be less than the source itself — the source plus a
         # copy of it do not always both fit — which is window physics, not a
         # budget to be nudged.
-        options["num_predict"] = _headroom(m, call_messages)
+        options["num_predict"] = _headroom(m, call_messages,
+                                           cancel=ctx.loop.cancel)
+        if options["num_predict"] < COMPACT_MIN_ROOM:
+            # Never a request for (next to) nothing: the source leaves no
+            # room for its copy, and a server refuses max_tokens 0.
+            ctx.ui.log(f"  {role} extraction: the text leaves only "
+                       f"~{options['num_predict']} tokens of {m.label()}'s "
+                       f"window; not sending it.", verbose)
+            return {}, True
 
         content: Optional[str] = None
         try:
@@ -1505,24 +1620,34 @@ def _extract(
                         schema=schema if use_schema else None,
                         options=options,
                     )
-                except requests.HTTPError as e:
-                    status = e.response.status_code if e.response is not None else None
-                    if status not in _REJECTED_STATUSES:
-                        raise
-                    said = (e.response.text if e.response is not None else "").lower()
+                except llm.RequestRejected as e:
+                    status = e.status
+                    said = " ".join(filter(None, (
+                        e.param, e.code, e.body))).lower()
                     names_schema = any(w in said for w in _SCHEMA_WORDS)
                     if use_schema and (names_schema or not greedy):
                         use_schema = False
-                        m.schema_mode_broken = True
+                        m.learn("schema_mode_broken", True)
                         call_messages = _prompt_only(messages, schema)
-                        options["num_predict"] = _headroom(m, call_messages)
+                        options["num_predict"] = _headroom(
+                            m, call_messages, cancel=ctx.loop.cancel)
+                        if options["num_predict"] < COMPACT_MIN_ROOM:
+                            # The schema written into the prompt left no
+                            # room for the copy: not sent.
+                            ctx.ui.log(
+                                f"  {role} extraction: with the schema in "
+                                f"the prompt, the text leaves only "
+                                f"~{options['num_predict']} tokens of "
+                                f"{m.label()}'s window; not sending it.",
+                                verbose)
+                            return {}, True
                         ctx.ui.log(f"  {role} extraction: {m.label()} refused the "
                                    f"structured-output request (HTTP {status}); "
                                    f"asking for the JSON in the prompt instead, "
                                    f"for the rest of the run.", verbose)
                     elif greedy:
                         greedy = False
-                        m.greedy_refused = True
+                        m.learn("greedy_refused", True)
                         options = {k: v for k, v in options.items()
                                    if k not in _GREEDY_OPTIONS}
                         ctx.ui.log(f"  {role} extraction: {m.label()} refused the "
@@ -1530,7 +1655,9 @@ def _extract(
                                    f"greedy sampling fields, for the rest of the run.",
                                    verbose)
                     else:
-                        raise
+                        # Neither extra is left to drop: the request is
+                        # refused as it stands, and will be every time.
+                        raise llm.TerminalError.from_rejection(e) from None
             answered = True
             content = reply.content or ""
             if reply.truncated:
@@ -1549,7 +1676,7 @@ def _extract(
                     verbose,
                 )
                 use_schema = False
-                m.schema_mode_broken = True
+                m.learn("schema_mode_broken", True)
                 continue
 
             parsed = _loads(clean_json_text(
@@ -1581,8 +1708,10 @@ def _extract(
                 ]
                 continue
             return parsed, True
-        except (requests.RequestException, KeyError, TypeError) as e:
+        except (llm.TransientError, KeyError, TypeError) as e:
             ctx.ui.log(f"  {role} extraction transport error (attempt {attempt}): {e}", verbose)
+            if getattr(e, "from_breaker", False):
+                break       # not sent: the model is held off (llm/limits.py)
             if settings_mod.below(attempt, ctx.settings.llm_max_retries):
                 _retry_pause(ctx, attempt, e, f"{role} extraction", verbose)
         except json.JSONDecodeError as e:
@@ -1609,7 +1738,8 @@ def _wait_for_server(ctx, role: str, should_stop, verbose: bool) -> bool:
     """Wait SERVER_WAIT_SECONDS after a call the server never answered.
     True when the caller should retry, False when should_stop fired
     during the wait (the engine then returns its published round as
-    stopped). Logged unconditionally: a stalled run must say why."""
+    stopped). A cancelled thread stops waiting at once (Cancelled).
+    Logged unconditionally: a stalled run must say why."""
     ctx.ui.log(
         f"The server did not answer the {role}; this round is not "
         f"counted. Retrying in {SERVER_WAIT_SECONDS}s (Ctrl-C stops the "
@@ -1620,7 +1750,7 @@ def _wait_for_server(ctx, role: str, should_stop, verbose: bool) -> bool:
     while time.monotonic() < deadline:
         if should_stop is not None and should_stop():
             return False
-        time.sleep(1)
+        cancel_mod.sleep(ctx.loop.cancel, 1)
     return True
 
 
