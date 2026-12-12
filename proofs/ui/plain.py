@@ -15,6 +15,11 @@ class PlainUI:
     silences everything that passes verbose. The status board is kept but
     not drawn: in plain output the log lines are the record."""
 
+    # Whether a log line is shown with the agent that logged it (LiveUI):
+    # plain lines are not, so the walks of verify and repair prefix each
+    # worker's lines with its name instead (loops/schedule.py).
+    labels_lines = False
+
     def __init__(self) -> None:
         self.board = Board()
 

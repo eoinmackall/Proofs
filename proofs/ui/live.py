@@ -23,7 +23,9 @@ that redraw writes to the terminal while the block is up — a log() just
 records the line, and a stray print from anywhere is caught (_Sink) and
 recorded the same way — so no two threads ever race to move the cursor.
 Anything that reads the terminal (the manual menu, a pasted proof, a y/N)
-runs inside paused(), which takes the block off the screen until it is done.
+runs inside paused(), which takes the block off the screen until it is done;
+meanwhile only the paused thread's lines print, and the other threads' are
+recorded as under the block, so none lands in the middle of what is shown.
 
 rich is imported here only: a run without it (or not on a terminal) uses
 ui.plain instead (choose()).
@@ -303,6 +305,8 @@ class _Sink(io.TextIOBase):
 class LiveUI(PlainUI):
     """PlainUI's surface, drawn as one compact live block."""
 
+    labels_lines = True
+
     def __init__(self) -> None:
         from rich.console import Console
         from rich.live import Live
@@ -324,23 +328,42 @@ class LiveUI(PlainUI):
         )
         _reflowing(self._live, self.console)
         self._running = False
+        # Set by close(), for good: a paused() that ends after it (a worker
+        # answering a prompt the run has stopped waiting for) does not
+        # bring the block back.
+        self._closed = False
         self._pauses = 0
+        # Whether the first of the pauses in progress took the block down,
+        # so the last to end (on whichever thread) puts it back.
+        self._resume = False
+        # The threads inside paused(), by how deep: their log lines print,
+        # being what the operator was paused for; every other thread's are
+        # recorded, as under the block, rather than printed through it.
+        self._pausing: Dict[int, int] = {}
+        # Serialises taking the block on and off screen (start, close,
+        # paused): never held while logging, which takes _lock.
+        self._drawing = threading.RLock()
 
     # -- drawing on and off ------------------------------------------------
 
+    # _running is true whenever a _Sink is sys.stdout or sys.stderr: a
+    # log() with _running false prints to sys.stdout, and printed into a
+    # sink it would be logged again, and again (RecursionError). So the
+    # flag goes up before the sinks go in, and down after they come out.
+
     def _show(self) -> None:
+        self._running = True
         sys.stdout = _Sink(self, self._streams[0], err=False)
         sys.stderr = _Sink(self, self._streams[1], err=True)
         self._live.start()
-        self._running = True
 
     def _hide(self) -> None:
         self._live.stop()
-        self._running = False
-        # The terminal back first: a sink's flush logs, and with the block
-        # off a log prints to sys.stdout.
         sinks = (sys.stdout, sys.stderr)
         sys.stdout, sys.stderr = self._streams
+        self._running = False
+        # The terminal back before the flush: a sink's flush logs, and
+        # with the block off a log prints to sys.stdout.
         for sink in sinks:
             if isinstance(sink, _Sink):
                 sink.flush()
@@ -348,12 +371,27 @@ class LiveUI(PlainUI):
     # -- the run's lifetime ------------------------------------------------
 
     def start(self) -> None:
-        if not self._running:
-            self._show()
+        with self._drawing:
+            if not self._running and not self._closed:
+                self._show()
 
     def close(self) -> None:
-        if self._running:
-            self._hide()
+        with self._drawing:
+            with self._lock:
+                # Once is enough: the shutdowns close early (the block down
+                # before their notices) and their callers close again.
+                # Nothing brings the block back after the first.
+                if self._closed:
+                    return
+                self._closed = True
+                # Closed in a pause that took the block down: its last
+                # lines, and those held while paused, are nowhere on
+                # screen, and the block will not come back to show them.
+                paused_block = self._pauses > 0 and self._resume
+            if self._running:
+                self._hide()
+            elif not paused_block:
+                return
             # The block is gone (transient); its last lines stay behind.
             log = self.recent()
             if log:
@@ -364,7 +402,12 @@ class LiveUI(PlainUI):
     def log(self, message: str, verbose: bool = True, err: bool = False) -> None:
         if not verbose:
             return
-        if not self._running:
+        with self._lock:
+            # Held only for a block that will come back to show it (or
+            # close() to print it): with none, the line prints.
+            held = (self._pauses and self._resume and not self._closed
+                    and threading.get_ident() not in self._pausing)
+        if not self._running and not held:
             super().log(message, verbose, err)
             return
         text = _one_line(message)
@@ -410,17 +453,32 @@ class LiveUI(PlainUI):
 
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:
-        with self._lock:
-            self._pauses += 1
-            first = self._pauses == 1
-        was_running = self._running
-        if first and was_running:
-            self._hide()
+        ident = threading.get_ident()
+        with self._drawing:
+            with self._lock:
+                self._pauses += 1
+                self._pausing[ident] = self._pausing.get(ident, 0) + 1
+                first = self._pauses == 1
+                if first:
+                    self._resume = self._running
+            if first and self._resume:
+                self._hide()
         try:
             yield
         finally:
-            with self._lock:
-                self._pauses -= 1
-                last = self._pauses == 0
-            if last and was_running:
-                self._show()
+            with self._drawing:
+                with self._lock:
+                    last = self._pauses == 1
+                    closed = self._closed
+                try:
+                    # The block back before the pause ends: until it is
+                    # up, other threads' lines stay held, rather than
+                    # printed to the terminal as it draws.
+                    if last and self._resume and not closed:
+                        self._show()
+                finally:
+                    with self._lock:
+                        self._pauses -= 1
+                        self._pausing[ident] -= 1
+                        if not self._pausing[ident]:
+                            del self._pausing[ident]

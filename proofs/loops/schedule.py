@@ -102,9 +102,10 @@ class DagScheduler:
 
 
 class _PrefixUI:
-    """A worker's UI: the shared one, its log lines prefixed with the
-    worker's name, so the interleaved lines of N workers can be told
-    apart (verify and repair print plain lines, which carry no label)."""
+    """A worker's UI under plain output: the shared one, its log lines
+    prefixed with the worker's name, so the interleaved lines of N workers
+    can be told apart. The live block labels each line with its agent
+    already (PlainUI.labels_lines), and gets no prefix."""
 
     def __init__(self, ui: Any, prefix: str) -> None:
         self._ui = ui
@@ -150,21 +151,53 @@ def run_workers(
     cancels the work in flight — a commit in progress makes no model call
     and finishes first — and is raised here as KeyboardInterrupt. An
     exception in a worker stops the walk and the others, and is raised
-    here once they are out."""
-    workers = max(1, min(workers, len(sched)))
-    if workers == 1:
-        while True:
-            lid = sched.claim()
-            if lid is None:
-                return
-            try:
-                work(ctx, lid)
-            except BaseException:
-                sched.stop()
-                raise
-            finally:
-                sched.settle(lid)
+    here once they are out.
 
+    The live block (ui.live), when the command has one, is up for the walk
+    alone: started here and taken down on every way out, before the
+    caller logs what the walk came to — its counts, an interrupt notice —
+    which the block would cut to a line each."""
+    workers = max(1, min(workers, len(sched)))
+    if workers > 1:
+        ctx.ui.log(f"Working on up to {workers} lemma(s) at once.", verbose)
+    ctx.ui.start()
+    try:
+        if workers == 1:
+            _run_serial(ctx, sched, work)
+        else:
+            _run_parallel(ctx, sched, work, workers)
+    finally:
+        ctx.ui.close()
+
+
+def _starting(wctx, lid: str) -> None:
+    """A worker's row as it takes lid: the lemma, a clock started afresh
+    (a role change starts it: Board.update) and no event left over from
+    the last lemma. It is also what labels the thread's log lines with
+    the worker (LiveUI.status), from the lemma's first line on."""
+    wctx.status(role="starting", lemma=lid, attempt="", event="")
+
+
+def _run_serial(ctx, sched: DagScheduler, work: Callable[[Any, str], None]) -> None:
+    """run_workers with one worker: the calling thread, on ctx itself."""
+    while True:
+        lid = sched.claim()
+        if lid is None:
+            return
+        _starting(ctx, lid)
+        try:
+            work(ctx, lid)
+        except BaseException:
+            sched.stop()
+            raise
+        finally:
+            sched.settle(lid)
+
+
+def _run_parallel(
+    ctx, sched: DagScheduler, work: Callable[[Any, str], None], workers: int,
+) -> None:
+    """run_workers with `workers` threads, each on a context of its own."""
     errors: List[BaseException] = []
     errors_lock = threading.Lock()
 
@@ -172,12 +205,18 @@ def run_workers(
         name = f"worker-{i + 1}"
         wctx = ctx.for_loop(agent=name, cancel=ctx.run.cancel.child())
         wctx.code = replace(ctx.code)
-        wctx.ui = _PrefixUI(ctx.ui, f"[{name}] ")
+        if not ctx.ui.labels_lines:
+            wctx.ui = _PrefixUI(ctx.ui, f"[{name}] ")
         try:
             while True:
+                # Until claim returns: no lemma is ready (each waits on one
+                # in flight), and the row should not keep the last one's
+                # role and clock.
+                wctx.status(role="waiting for work", lemma="", attempt="")
                 lid = sched.claim()
                 if lid is None:
                     return
+                _starting(wctx, lid)
                 try:
                     work(wctx, lid)
                 except Cancelled:
@@ -194,7 +233,6 @@ def run_workers(
         finally:
             ctx.ui.done(name)
 
-    ctx.ui.log(f"Working on up to {workers} lemma(s) at once.", verbose)
     threads = [
         threading.Thread(target=worker, args=(i,), name=f"worker-{i + 1}",
                          daemon=True)
@@ -240,6 +278,10 @@ def _stop_workers(ctx, sched: DagScheduler,
     """After a Ctrl-C: hand out nothing more, abandon the model calls and
     scripts in flight, and wait for the workers to leave — for any commit
     in progress to finish, at the least."""
+    # The block down first (run_workers' own close is then a no-op): the
+    # notices below print as they come, and are not held behind a worker
+    # paused at a prompt, which may never come back to show them.
+    ctx.ui.close()
     ctx.ui.log("\nInterrupted — stopping the workers (Ctrl-C again to "
                "force)...", err=True)
     sched.stop()

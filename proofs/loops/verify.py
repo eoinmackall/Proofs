@@ -65,6 +65,7 @@ def _reexecute(
     """_reexecute_locked, one lemma at a time (_REEXECUTE_LOCK)."""
     if not ctx.code.run_code or not computations.entries(node):
         return "skip", "", ""
+    ctx.status(role="waiting to show its scripts")
     # A worker waiting for the lock through a Ctrl-C, or a sibling's crash,
     # leaves at once (Cancelled) without showing or asking anything: a plain
     # acquire would hold up the shutdown behind the one at the prompt.
@@ -107,34 +108,40 @@ def _reexecute_locked(
                     f"script {computations.short(e)} is {e['lang']}, and this "
                     f"verification was not given that tool (--tools)", "")
         scripts.append((e, text))
-    ctx.ui.log(f"\n{lemma_id} rests on {len(scripts)} computation(s). Read "
-               f"them before running them:")
-    for e, text in scripts:
-        ctx.ui.log(f"\n----- [code:{computations.short(e)}] {e['lang']}, "
-                   f"recorded RESULT: {json.dumps(e.get('produced_output'), sort_keys=True)}")
-        ctx.ui.log(text.rstrip("\n"))
-        ctx.ui.log("-----")
-    if not sys.stdin.isatty():
-        return ("inconclusive",
-                "--run-code asks before running anything, and there is no "
-                "terminal to ask on", "")
-    # At the terminal: no cancel reaches a read of it, so a shutdown does
-    # not wait for this thread (RunState.at_menu, schedule.run_workers).
-    me = threading.current_thread().name
-    ctx.run.at_menu.add(me)
-    try:
-        with ctx.ui.paused():
+    ctx.status(role="waiting for you")
+    # The scripts are shown with the live block off (paused), as the
+    # question is: under it a log line shows only its first line, and the
+    # operator is asked to read them in full.
+    with ctx.ui.paused():
+        ctx.ui.log(f"\n{lemma_id} rests on {len(scripts)} computation(s). "
+                   f"Read them before running them:")
+        for e, text in scripts:
+            ctx.ui.log(f"\n----- [code:{computations.short(e)}] {e['lang']}, "
+                       f"recorded RESULT: {json.dumps(e.get('produced_output'), sort_keys=True)}")
+            ctx.ui.log(text.rstrip("\n"))
+            ctx.ui.log("-----")
+        if not sys.stdin.isatty():
+            return ("inconclusive",
+                    "--run-code asks before running anything, and there is "
+                    "no terminal to ask on", "")
+        # At the terminal: no cancel reaches a read of it, so a shutdown
+        # does not wait for this thread (RunState.at_menu,
+        # schedule.run_workers).
+        me = threading.current_thread().name
+        ctx.run.at_menu.add(me)
+        try:
             answer = input(f"Run these {len(scripts)} script(s) in the sandbox? [y/N] ")
-    except EOFError:
-        answer = ""
-    finally:
-        ctx.run.at_menu.discard(me)
+        except EOFError:
+            answer = ""
+        finally:
+            ctx.run.at_menu.discard(me)
     # Answered after a Ctrl-C: nothing runs.
     cancel_mod.check(ctx.loop.cancel)
     if answer.strip().lower() not in ("y", "yes"):
         return "inconclusive", "the operator declined to run the scripts", ""
     # The re-runs' files go when the comparison is done: nothing cites them.
     rerun_dir = files.loop_dir(ctx) / "rerun"
+    ctx.status(role="re-running scripts")
     try:
         return _rerun(ctx, scripts, rerun_dir, verbose)
     finally:
@@ -301,6 +308,7 @@ def _verify_stored_lemma(
         )
         ref = refutations.load(path)
         swap_dag(ctx, lambda dag: dag.with_refutation(path, ref))
+        ctx.status(event="a script did not reproduce")
         ctx.ui.log(f"{message}\nRefutation for {lemma_id} written: {path}", verbose)
         return "rejected", message
     if outcome == "inconclusive":
@@ -452,7 +460,8 @@ def review_stored(
         if missing is None and completed < len(remaining):
             return 'no_verdict', 'check interrupted'
     if missing is not None:
-        _step, role, justification = missing
+        step, role, justification = missing
+        ctx.status(event=f"verifier {step}/{len(steps)} gave no verdict")
         ctx.ui.log(
             f"No verdict on {lemma_id} from {role}; no refutation is "
             f"written and nothing is certified. Re-run once the server "
@@ -486,8 +495,10 @@ def _accept_stored(
             f"certificate file is writable.",
             verbose,
         )
+        ctx.status(event="certificate not written")
         return "no_verdict", f"the certificate could not be written: {e}"
     swap_dag(ctx, lambda dag: dag.with_certificate(line))
+    ctx.status(event=f"certified {lemma_id}")
     ctx.ui.log(
         f"Certificate for {lemma_id}: accepted by {ctx.user} "
         f"(model {_recorded_model(ctx, VERIFIER_ROLE)}).",
@@ -521,6 +532,7 @@ def _verify_session(
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
     roles: Sequence[str] = VERIFIER_ROLES,
+    ui: Any = None,
 ) -> None:
     """The shared setup of proofs verify and proofs repair: the backend
     and the conjecture's paths, the run's, minus the run's — no
@@ -541,7 +553,13 @@ def _verify_session(
     passed), over the built-in defaults. roles are
     the roles the command calls, whose models are connected: the
     verifiers for proofs verify; repair adds the prover and the reviser.
+    ui is the command's UI (--ui, chosen by cli/main.py before
+    setup_code, which reports through it too), None for ctx's own: a
+    live block is drawn for the walk alone (schedule.run_workers); the
+    setup before it and the counts after it print as plain lines.
     """
+    if ui is not None:
+        ctx.ui = ui
     conjecture = Path(conjecture_dir).resolve()
     try:
         ctx.settings = settings_mod.resolve(settings_file, settings_flags)
@@ -557,8 +575,11 @@ def _verify_session(
         parser.error(str(e))
     ctx.paths = Paths.from_run_paths(paths)
     # A run of its own, with a lock and no checkpoint (core/checkpoint.py).
-    attach_run(ctx, open_fresh_run(paths.root, user_id), checkpoint=False)
+    run = open_fresh_run(paths.root, user_id)
+    attach_run(ctx, run, checkpoint=False)
     ctx.ui.log(workspace.describe(paths), verbose)
+    ctx.ui.header(conjecture=paths.root.name, model=ctx.models.summary(),
+                  run=run.id)
 
 
 def verify_entry(
@@ -576,6 +597,7 @@ def verify_entry(
     verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
+    ui: Any = None,
 ) -> int:
     """proofs verify NAME LEMMA_ID [--full]: the three verifier checks on
     the stored proof of a lemma that is already in the DAG, with the
@@ -606,7 +628,7 @@ def verify_entry(
         conjecture_dir=root, user_id=user_id, model_flags=model_flags,
         verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
-        settings_file=settings_file,
+        settings_file=settings_file, ui=ui,
     )
     dag = ctx.dag
     if lemma_id not in dag.lemmas:
@@ -657,16 +679,21 @@ def verify_entry(
         sched.stop()
         with lock:
             stops.setdefault(outcome, lid)
-        if outcome == "rejected":
-            wctx.ui.log(f"{lid} rejected; verification stops here.", verbose)
-        elif outcome == "no_verdict":
-            wctx.ui.log(
-                f"{lid} got no verdict; verification stops here, "
-                f"with nothing written.",
+
+    try:
+        run_workers(ctx, sched, work, parallel, verbose)
+    finally:
+        # After the walk, with the live block down: logged under it, these
+        # would push the verdict's own line out of the few it shows.
+        if "rejected" in stops:
+            ctx.ui.log(f"{stops['rejected']} rejected; verification stops "
+                       f"here.", verbose)
+        if "no_verdict" in stops:
+            ctx.ui.log(
+                f"{stops['no_verdict']} got no verdict; verification stops "
+                f"here, with nothing written.",
                 verbose,
             )
-
-    run_workers(ctx, sched, work, parallel, verbose)
     if "rejected" in stops or "cycle" in stops:
         return 1
     if "no_verdict" in stops:
@@ -687,6 +714,7 @@ def verify_uncertified_entry(
     verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
+    ui: Any = None,
 ) -> int:
     """proofs verify NAME --uncertified: bring back, from the roots up,
     every suspended lemma that only a verification stands between and the
@@ -718,7 +746,7 @@ def verify_uncertified_entry(
         conjecture_dir=root, user_id=user_id, model_flags=model_flags,
         verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
-        settings_file=settings_file,
+        settings_file=settings_file, ui=ui,
     )
     name = Path(ctx.paths.conjecture_root).name
     kinds = suspension_kinds(ctx.dag)
@@ -743,6 +771,8 @@ def verify_uncertified_entry(
     lock = threading.Lock()
     counts = {"certified": 0, "rejected": 0, "skipped": 0, "started": 0,
               "no_verdict": 0, "cycle": 0}
+    # The first lemma that got no verdict, which stops the walk.
+    no_verdict: Dict[str, str] = {}
 
     def summary() -> None:
         done = counts["certified"] + counts["rejected"] + counts["cycle"]
@@ -796,17 +826,20 @@ def verify_uncertified_entry(
                 counts["cycle"] += 1
                 return
             counts["no_verdict"] += 1
+            no_verdict.setdefault("lid", lid)
         sched.stop()
-        wctx.ui.log(
-            f"{lid} got no verdict; the verification stops here, "
-            f"with nothing written for it. Re-run once the server "
-            f"answers.",
-            verbose,
-        )
 
     try:
         run_workers(ctx, sched, work, parallel, verbose)
     finally:
+        # After the walk, with the live block down (as in verify_entry).
+        if no_verdict:
+            ctx.ui.log(
+                f"{no_verdict['lid']} got no verdict; the verification stops "
+                f"here, with nothing written for it. Re-run once the server "
+                f"answers.",
+                verbose,
+            )
         summary()
     if counts["no_verdict"]:
         return EXIT_NO_VERDICT

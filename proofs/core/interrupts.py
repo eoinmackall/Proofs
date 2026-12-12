@@ -163,6 +163,10 @@ def shutdown(ctx, threads: Sequence[threading.Thread], state: Any) -> None:
     The checkpoint is a snapshot of the shared state, which every loop
     keeps at its last step, so an interrupt mid-call loses only that call:
     the next run re-runs the interrupted round, not the whole lemma."""
+    # The live block down first (the caller's close is then a no-op): the
+    # notices below print as they come, and are not held behind a worker
+    # paused at the manual menu, which may never come back to show them.
+    ctx.ui.close()
     ctx.ui.log("\nInterrupted — stopping the workers and writing the "
                "checkpoint (Ctrl-C again to force)...", err=True)
     state.request_stop()

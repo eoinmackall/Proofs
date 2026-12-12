@@ -696,7 +696,8 @@ under the workspace root's `conjectures/` or a path to it — anything after it 
 to the tool unchanged. `parse` shares `run`'s server options (`--host`,
 `--api-key`, `--backend`, `--model`, `--ctx-budget`, `--route`) and its DIR / `--verbose`
 pair; it has no proving options, because it has no loop. `verify` and
-`repair` take the same server options too, and `repair` also takes the
+`repair` take the same server options too, with `--verbose` and `--ui`,
+and `repair` also takes the
 lemma-window and tool options (`--strategy`, `--window-size`,
 `--lemmas-all`, `--my-lemmas`, `--tool-mode`), since its re-proof runs the prover and
 reviser. `prune`, `status` and `export` talk to no model and take no
@@ -1280,9 +1281,10 @@ first three kinds hold, as far as the proofs allow.
   once, so N changes how long a walk takes, not what it does. A stop — a
   rejection under `--full`, a missing verdict — starts nothing new and lets
   the lemmas in flight finish; Ctrl-C abandons them (a commit in progress
-  finishes first). With N > 1 each worker's log lines are prefixed with
-  its name (`[worker-2]`), and `--run-code` still asks about one lemma's
-  scripts at a time.
+  finishes first). With N > 1 each worker has a row on the
+  [status board](#the-status-board) (`--ui plain`: its log lines are
+  prefixed with its name, `[worker-2]`), and `--run-code` still asks about
+  one lemma's scripts at a time, with the board off while they are shown.
 - **`proofs status DIR LEMMA_ID`** lists, for the lemma and everything it
   cites, each lemma's current hash, the stream file of its current version,
   its valid certificates with how many times each was issued, and whether
@@ -1746,6 +1748,14 @@ manual menu, a pasted proof or a y/N is on screen. When the run ends the
 block is cleared and the log lines it last showed are printed. `--ui plain`
 turns it off; it is off anyway when the output is not a terminal, and when
 `rich` is not installed (`nix develop` provides it).
+
+`proofs verify` and `proofs repair` draw the same board while they check
+lemmas — one lemma, or a walk (`--full`, `--uncertified`, a repair and the
+lemmas above it): a row per worker of `--parallel N` (`main` with one),
+with the lemma it is on, and `waiting for work` while the lemmas left wait
+on ones in flight.
+The setup lines before the walk and the counts after it print in full,
+with the board off; so do a lemma's scripts under `--run-code`.
 
 ### Cancelling a run (Ctrl-C) and resuming
 

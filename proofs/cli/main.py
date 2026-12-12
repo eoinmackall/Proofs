@@ -111,6 +111,7 @@ from ..library import command as library_cmd
 from ..tools.run_code import codetools, sandbox
 from ..tools.run_code import setup as code_setup
 from ..tools.run_code import limits as limits_mod
+from ..ui import live
 from ..workspace import config
 from ..workspace import layout as workspace
 from ..workspace import settings as settings_mod
@@ -122,7 +123,7 @@ from ..workspace import settings as settings_mod
 
 def _add_backend_flags(sp: argparse.ArgumentParser, help_for: str) -> None:
     """The model and transport flags verify and repair take, the run's
-    (cli/flags.py), and --verbose. help_for names the work in the
+    (cli/flags.py), --verbose and --ui. help_for names the work in the
     --verbose help ("the verification", "the re-verification")."""
     flags.add_backend_flags(sp)
     sp.add_argument(
@@ -130,6 +131,15 @@ def _add_backend_flags(sp: argparse.ArgumentParser, help_for: str) -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=f"log {help_for} to stdout (default: on; --no-verbose silences it)",
+    )
+    sp.add_argument(
+        "--ui", choices=("auto", "live", "plain"), default="auto",
+        help=(
+            "How the walk reports: live keeps a status board of every "
+            "agent at the bottom of the terminal, under the last few log "
+            "lines; plain prints every log line. auto (default): live on "
+            "a terminal, plain otherwise."
+        ),
     )
 
 
@@ -142,6 +152,15 @@ _DIR_HELP = (
     "The conjecture directory: a NAME under the workspace root's "
     "conjectures/, or a path to it."
 )
+
+
+def _command_ui(args: argparse.Namespace):
+    """verify's and repair's UI (--ui), chosen before setup_code so the
+    code harness reports through it too, as proofs run's does."""
+    ui, note = live.choose(args.ui, args.verbose)
+    if note:
+        ui.log(f"note: {note}", err=True)
+    return ui
 
 
 def _positive(text: str) -> int:
@@ -718,9 +737,10 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         # One lemma: nothing for --parallel to spread over, so setup_code
         # sizes the code slots for its verifiers alone.
         args.parallel_lemmas = 1
+    ui = _command_ui(args)
     # --tools: check the tools and re-launch inside the sandbox (tools/run_code/setup.py).
     code = code_setup.setup_code(args, parser, args.workspace_root,
-                                 conjecture=str(root))
+                                 conjecture=str(root), ui=ui)
     common = dict(
         code=code,
         root=str(root),
@@ -733,6 +753,7 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         verifiers=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
         settings_file=args.settings,
+        ui=ui,
     )
     if args.uncertified:
         rc = verify.verify_uncertified_entry(**common)
@@ -772,8 +793,9 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
             )
     # --tools: the re-proving prover and reviser may run code, and the
     # whole repair runs inside the sandbox (tools/run_code/setup.py).
+    ui = _command_ui(args)
     code = code_setup.setup_code(args, parser, args.workspace_root,
-                               conjecture=str(p.parent.parent))
+                               conjecture=str(p.parent.parent), ui=ui)
     rc = repair.repair_entry(
         code=code,
         parallel=args.parallel_lemmas,
@@ -790,6 +812,7 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         model_flags=flags.model_flags(args),
         verbose=args.verbose,
         parser=parser,
+        ui=ui,
     )
     # 0 repaired (the lemma re-verified or re-proved, and every dependent
     # re-verified or re-proved), 1 a re-proof failed (its lemma and its
@@ -800,8 +823,9 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
 
 def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = _require_conjecture_dir(args.path, args.workspace_root, parser)
+    ui = _command_ui(args)
     code = code_setup.setup_code(args, parser, args.workspace_root,
-                                 conjecture=str(root))
+                                 conjecture=str(root), ui=ui)
     rc = repair.repair_all_entry(
         code=code,
         parallel=args.parallel_lemmas,
@@ -818,6 +842,7 @@ def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         model_flags=flags.model_flags(args),
         verbose=args.verbose,
         parser=parser,
+        ui=ui,
     )
     # 0 nothing failed, 1 a lemma could not be re-proved or was refused,
     # 3 a verifier gave no verdict (the run stopped there), 130 Ctrl-C.

@@ -9,7 +9,7 @@ import signal
 import threading
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .. import llm
 from ..core import certificates, merkle, refutations
@@ -79,26 +79,27 @@ class _Repairer:
                 verbose,
             )
         self.verifier_sys = _verifier_prompts(ctx, parser)
+        # The prover's and reviser's prompts are checked here, before the
+        # walk, as the verifiers' are: a parser.error inside it would be
+        # written under the live block (ui.live), and lost.
+        self._prompts = self._load_prompts(ctx)
         self._proof_inputs: Optional[Dict[str, Any]] = None
-        self._inputs_failed = False
         self._inputs_lock = threading.Lock()
+        # Under _failures_lock: each failed re-proof's report (its summary
+        # and attempt notes), for the walk to log once it is over
+        # (_repair_walk) — under the live block, its few lines would keep
+        # only the last notes, not the summary.
+        self._failures: List[List[str]] = []
+        self._failures_lock = threading.Lock()
 
-    def _inputs(self, ctx) -> Dict[str, Any]:
-        """The prover's and reviser's prompts and the axiom blocks,
-        read the first time a lemma has to be re-proved."""
-        with self._inputs_lock:
-            if self._inputs_failed:
-                # Another worker has already reported it (parser.error).
-                raise SystemExit(2)
-            if self._proof_inputs is None:
-                try:
-                    self._proof_inputs = self._load_inputs(ctx)
-                except SystemExit:
-                    self._inputs_failed = True
-                    raise
-            return self._proof_inputs
+    def take_failures(self) -> List[List[str]]:
+        """The failed re-proofs' reports so far, in the order they failed;
+        cleared."""
+        with self._failures_lock:
+            out, self._failures = self._failures, []
+        return out
 
-    def _load_inputs(self, ctx) -> Dict[str, Any]:
+    def _load_prompts(self, ctx) -> Dict[str, str]:
         prover_sys = load_file(ctx.paths.prompt_paths["prover.md"])
         reviser_sys = load_file(ctx.paths.prompt_paths["reviser.md"])
         empty = [
@@ -113,17 +114,24 @@ class _Repairer:
             reviser_system(reviser_sys, REVISER_ACTIONS)
         except ValueError as e:
             self.parser.error(str(e))
-        axioms, axiom_block, _planner_axiom_block, reviser_axiom_block = (
-            _build_axiom_blocks(ctx)
-        )
-        return {
-            "prover_sys": prover_sys,
-            "reviser_sys": reviser_sys,
-            "axioms": axioms,
-            "axiom_block": axiom_block,
-            "reviser_axiom_block": reviser_axiom_block,
-            "axiom_ids": {str(a["id"]) for a in axioms},
-        }
+        return {"prover_sys": prover_sys, "reviser_sys": reviser_sys}
+
+    def _inputs(self, ctx) -> Dict[str, Any]:
+        """The prompts and the axiom blocks, the blocks built the first
+        time a lemma has to be re-proved."""
+        with self._inputs_lock:
+            if self._proof_inputs is None:
+                axioms, axiom_block, _planner_axiom_block, reviser_axiom_block = (
+                    _build_axiom_blocks(ctx)
+                )
+                self._proof_inputs = {
+                    **self._prompts,
+                    "axioms": axioms,
+                    "axiom_block": axiom_block,
+                    "reviser_axiom_block": reviser_axiom_block,
+                    "axiom_ids": {str(a["id"]) for a in axioms},
+                }
+            return self._proof_inputs
 
     def verify(self, ctx, lid: str, run_code: bool = False) -> Tuple[str, Optional[str]]:
         """verify_stored_lemma on lid, re-running its scripts when run_code
@@ -223,18 +231,20 @@ class _Repairer:
             toggle_hotkey=lambda: None,
         )
         if not result["proved"]:
-            ctx.ui.log(
+            # Logged after the walk (take_failures); the caller's own line
+            # says the repair failed as it happens.
+            report = [
                 f"{lid} could not be re-proved in {result['rounds']} prover "
                 f"round(s)"
                 + ("" if result["exhausted"]
                    else ", given up before its rounds ran out (see the notes "
                         "below)")
                 + "; the stored proof stays, with its refutation counting "
-                "against it.",
-                verbose,
-            )
-            for note in result["attempt_notes"]:
-                ctx.ui.log(f"   · {note}", verbose)
+                "against it."
+            ]
+            report += [f"   · {note}" for note in result["attempt_notes"]]
+            with self._failures_lock:
+                self._failures.append(report)
             return False
         # The acceptance put every objection on the table: the
         # lemma's refutations are dismissed, the addressed file among
@@ -519,6 +529,13 @@ def _repair_walk(
         run_workers(ctx, sched, work, parallel, verbose)
     finally:
         counts["unreached_deps"] = len(work_set) - total - reached[0]
+        # After the walk, with the live block down: logged under it, a
+        # report's notes would push its summary out of the few lines the
+        # block shows.
+        for report in repairer.take_failures():
+            ctx.ui.log("", verbose)
+            for line in report:
+                ctx.ui.log(line, verbose)
 
 
 def _dependents_line(counts: Counter) -> str:
@@ -567,6 +584,7 @@ def _session(
     window_size: int, verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
+    ui: Any = None,
 ) -> None:
     """The verify session, with the re-proof's lemma window and tool mode."""
     _verify_session(
@@ -577,7 +595,7 @@ def _session(
         roles=(*VERIFIER_ROLES, "prover", "reviser"),
         verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
-        settings_file=settings_file,
+        settings_file=settings_file, ui=ui,
     )
     ctx.settings.lemmas_all, ctx.settings.my_lemmas = lemmas_all, my_lemmas
     ctx.settings.strategy, ctx.settings.strategy_dial = strategy
@@ -602,6 +620,7 @@ def repair_entry(
     verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
+    ui: Any = None,
 ) -> int:
     """proofs repair path_to_refutation (see refutations.py,
     repair_entry()): the refutation file supplies the lemma's id, so
@@ -690,7 +709,7 @@ def repair_entry(
         tool_mode=tool_mode, strategy=strategy, window_size=window_size,
         verifiers=verifiers,
         settings_flags=settings_flags,
-        settings_file=settings_file,
+        settings_file=settings_file, ui=ui,
     )
     dag = ctx.dag
     if lemma_id not in dag.lemmas:
@@ -769,6 +788,7 @@ def repair_all_entry(
     verifiers: int = 1,
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
+    ui: Any = None,
 ) -> int:
     """proofs repair --all DIR: repair every lemma a refutation counts
     against, each the way proofs repair repairs the one its file names,
@@ -805,7 +825,7 @@ def repair_all_entry(
         tool_mode=tool_mode, strategy=strategy, window_size=window_size,
         verifiers=verifiers,
         settings_flags=settings_flags,
-        settings_file=settings_file,
+        settings_file=settings_file, ui=ui,
     )
     name = Path(ctx.paths.conjecture_root).name
     dag = ctx.dag
