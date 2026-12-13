@@ -155,7 +155,7 @@ Usage
     proofs run conjectures/algebra_example --host http://localhost:8081 --model qwen3.8-27b
     proofs run conjectures/algebra_example --host http://localhost:8081 --model qwen3.8-27b --mode manual
     proofs verify algebra_example alice/3f9a2c1b4d5e6f70/42 --full
-    proofs repair conjectures/algebra_example/refutations/alice--3f9a2c1b4d5e6f70--42--bob--20250102T030405Z.json
+    proofs repair algebra_example --lemma alice/3f9a2c1b4d5e6f70/42
     proofs status algebra_example alice/3f9a2c1b4d5e6f70/42
     proofs export algebra_example --format latex -o ~/tex
     proofs export algebra_example alice/3f9a2c1b4d5e6f70/42 --format html -o ~/graphs
@@ -406,9 +406,7 @@ def main(
     )
     ctx.ui.header(conjecture=paths.root.name, model=ctx.models.summary(),
                   run=run.id)
-    # The DAG is built once, here (a stream that cannot be read stops the
-    # run with its file and line), and what the build found worth saying
-    # is said once.
+    # Build the first snapshot; subsequent refreshes report new warnings.
     try:
         dag = ctx.dag
     except (streams.StreamError, AxiomsError) as e:

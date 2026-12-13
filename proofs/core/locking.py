@@ -17,14 +17,86 @@ This module imports nothing from this package.
 from __future__ import annotations
 
 import os
-from typing import Optional, Union
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator, Optional, Union
 
 try:
     import fcntl
 except ImportError:  # Windows: no flock; see the module docstring
     fcntl = None  # type: ignore[assignment]
 
-__all__ = ["hold", "is_held"]
+__all__ = ["hold", "is_held", "workspace"]
+
+
+def _open_existing(path: Path):
+    """The lock file opened for reading, or None when there is none (no
+    such file, nor its directory). Any other error raises."""
+    try:
+        return path.open('r')
+    except FileNotFoundError:
+        return None
+
+
+# The workspace locks this thread holds, by root: {root: write}. flock is
+# per open file, so a thread taking the lock again on a second descriptor
+# would wait on itself (prune loads the DAG under its exclusive lock).
+_held = threading.local()
+
+
+@contextmanager
+def workspace(root: Path, *, write: bool, create: bool = True) -> Iterator[None]:
+    """Serialize publication and prune, not model calls. A reader sees
+    neither half of a prune nor a certificate awaiting its lemma. This
+    sidecar is outside the run directories prune removes.
+
+    Re-entrant within a thread: a nested request the outer lock covers
+    takes nothing more. create=False (a one-shot reader: status, export)
+    waits on an existing lock but never makes one."""
+    held = getattr(_held, 'roots', None)
+    if held is None:
+        held = _held.roots = {}
+    key = str(Path(root).resolve())
+    if key in held and (held[key] or not write):
+        yield
+        return
+    directory = root / 'checkpoints'
+    path = directory / 'workspace.lock'
+    if write:
+        directory.mkdir(exist_ok=True)
+        lock = path.open('a')
+    else:
+        # A reader opens the lock itself rather than asking whether it
+        # exists (Path.exists hides a permission error as "no"). Only "no
+        # such file" means there is no lock to wait on; any other failure
+        # raises: someone else may hold it and be writing (a checkout
+        # read-only to this user is not read-only to every user). A shared
+        # flock needs no write access.
+        lock = _open_existing(path)
+        if lock is None and create:
+            try:
+                directory.mkdir(exist_ok=True)
+                lock = path.open('a')
+            except OSError:
+                # It cannot be made here (a read-only checkout: export,
+                # status). Unlocked only if it still does not exist.
+                lock = _open_existing(path)
+    if lock is None:
+        yield
+        return
+    with lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        previous = held.get(key)
+        held[key] = write
+        try:
+            yield
+        finally:
+            if previous is None:
+                del held[key]
+            else:
+                held[key] = previous
 
 
 def hold(path: Union[str, os.PathLike]) -> Optional[int]:

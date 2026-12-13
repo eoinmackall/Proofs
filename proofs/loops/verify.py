@@ -13,11 +13,12 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 from .. import llm
 from ..core import cancel as cancel_mod
 from ..core import certificates, merkle, refutations
+from ..core.refresh import publish, unusable_citation, walk_blocked
 from ..core.checkpoint import attach_run, open_fresh_run
 from ..core.context import Code, Context, Paths
 from ..core.dag import (
-    Dag, _citation_closure, _dependency_order, describe_suspension, load_file,
-    suspension_kinds, swap_dag, writer,
+    Dag, RecordMissing, _citation_closure, _dependency_order, describe_suspension,
+    load_file, suspension_kinds, version_of, writer,
 )
 from ..tools.run_code import computations, execution, files
 from ..validity import verdicts
@@ -84,7 +85,9 @@ def _reexecute_locked(
 
     Every script is shown in full and the operator asked to confirm before
     anything runs — the scripts are other people's code, and the sandbox
-    is a second line, not the first. Returns (outcome, message, tool):
+    is a second line, not the first. The question names the runner's
+    sandbox, or says plainly that there is none (--unsandboxed-code).
+    Returns (outcome, message, tool):
     outcome is "skip" (nothing to run, or --run-code not given), "match"
     (every script exited 0 with the RESULT the lemma records; each
     execution is recorded in the run's computations stream), "mismatch" (one did not: message says
@@ -127,10 +130,25 @@ def _reexecute_locked(
         # At the terminal: no cancel reaches a read of it, so a shutdown
         # does not wait for this thread (RunState.at_menu,
         # schedule.run_workers).
+        # The question names what will actually confine the scripts: the
+        # runner's backend, or nothing at all under --unsandboxed-code
+        # (backend None). These may be other users' scripts.
+        backend = ctx.code.runner.backend
+        if backend is None:
+            ctx.ui.log(
+                "\nWARNING: --unsandboxed-code is in effect. These scripts "
+                "are NOT sandboxed: they run as you, with your permissions, "
+                "network and files, and they may have been written by "
+                "another user or their agents.")
+            question = (f"Run these {len(scripts)} script(s) UNSANDBOXED, "
+                        f"with your permissions, network and files? [y/N] ")
+        else:
+            question = (f"Run these {len(scripts)} script(s) in the "
+                        f"{backend.name} sandbox? [y/N] ")
         me = threading.current_thread().name
         ctx.run.at_menu.add(me)
         try:
-            answer = input(f"Run these {len(scripts)} script(s) in the sandbox? [y/N] ")
+            answer = input(question)
         except EOFError:
             answer = ""
         finally:
@@ -190,6 +208,29 @@ def _rerun(ctx, scripts, rerun_dir: Path, verbose: bool) -> Tuple[str, str, str]
     return "match", "", ""
 
 
+def dangling_message(lemma_id: str, missing_lemmas: Sequence[str],
+                     missing_axioms: Sequence[str]) -> str:
+    """Why a stored proof citing results that are not there is not put to
+    the verifiers: each missing lemma and axiom, and the way back."""
+    lines = [f"Cannot verify {lemma_id}: its proof cites missing results:"]
+    lines += [f"  lemma {lid}" for lid in missing_lemmas]
+    lines += [f"  axiom {aid}" for aid in missing_axioms]
+    lines += ["", "Restore the missing results or repair the proof.",
+              "No certificate or refutation was written."]
+    return "\n".join(lines)
+
+
+def _dangling(dag: Dag, lemma_id: str) -> Optional[str]:
+    """dangling_message for lemma_id when its proof, as dag holds it, cites
+    a lemma or an axiom dag does not hold (Dag.missing_citations); None when
+    every citation resolves. A cited lemma that exists but is suspended is
+    not this: verify and repair may check a proof standing on one."""
+    missing_lemmas, missing_axioms = dag.missing_citations(dag.lemmas[lemma_id])
+    if not (missing_lemmas or missing_axioms):
+        return None
+    return dangling_message(lemma_id, missing_lemmas, missing_axioms)
+
+
 def verify_stored_lemma(
     ctx,
     dag: Any,
@@ -198,13 +239,26 @@ def verify_stored_lemma(
     conjecture_text: str,
     verifier_sys: Dict[str, str],
     verbose: bool,
+    evidence: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
 ) -> Tuple[str, Optional[str]]:
     """_verify_stored_lemma, with any verifier pins a failed-over check
     (--with-fallback) sets kept for its refutation or certificate and
-    dropped after it: the next lemma starts on the verifiers' own model."""
+    dropped after it: the next lemma starts on the verifiers' own model.
+    ("changed", why) without a model call for a lemma an outside change
+    moved while the walk ran (RunState.walk_changed).
+
+    evidence, when given, receives the refutations put to the verifiers and,
+    on a rejection, the one written for it, as (path, record): exactly what
+    a later re-proof may dismiss (proofs repair), never an objection filed
+    meanwhile that no verifier saw."""
+    if walk_blocked(ctx, dag, lemma_id):
+        why = (f"{lemma_id} or a lemma it stands on changed during the run (a pull, another run or a "
+               f"prune); skipped, nothing written")
+        ctx.ui.log(why, verbose)
+        return "changed", why
     with pinned(ctx, {}):
         return _verify_stored_lemma(ctx, dag, axioms, lemma_id,
-                                    conjecture_text, verifier_sys, verbose)
+                                    conjecture_text, verifier_sys, verbose, evidence)
 
 
 def _verify_stored_lemma(
@@ -215,6 +269,7 @@ def _verify_stored_lemma(
     conjecture_text: str,
     verifier_sys: Dict[str, str],
     verbose: bool,
+    evidence: Optional[List[Tuple[Path, Dict[str, Any]]]] = None,
 ) -> Tuple[str, Optional[str]]:
     """The three verifier checks on a lemma that is already in the DAG,
     with the refutation bookkeeping around them (see refutations.py).
@@ -251,12 +306,27 @@ def _verify_stored_lemma(
     the refutations are kept rather than dismissed with no record of the
     acceptance in their place.
 
+    A proof citing a lemma or an axiom the DAG does not hold is not put to
+    the verifiers at all (_dangling): it is suspended whatever its
+    certificates (suspension.py), so a certificate would not bring it
+    back, and a verifier cannot judge a step resting on a statement it is
+    not shown. The same check runs again under the publication lock, for
+    a prune or a refresh that took a cited result away meanwhile.
+
     Returns (outcome, justification): ("accepted", None), ("rejected", the
-    rejecting justification), or ("no_verdict", why there was none).
+    rejecting justification), ("no_verdict", why there was none),
+    ("dangling", why) when the proof cites a missing lemma or axiom
+    (nothing written), or ("changed", why) when the lemma changed from
+    outside before the result could be written (nothing written).
     """
     node = dag.lemmas.get(str(lemma_id))
     if node is None:
         raise KeyError(f"{lemma_id!r} is not a lemma of the DAG")
+    why = _dangling(dag, lemma_id)
+    if why is not None:
+        ctx.ui.log(why, verbose)
+        ctx.status(event="cites missing results")
+        return "dangling", why
     h = dag.hash(lemma_id)
 
     on_file = dag.refutations_for(lemma_id)
@@ -301,16 +371,6 @@ def _verify_stored_lemma(
     if why is not None:
         ctx.ui.log(why, verbose)
         return "no_verdict", why
-    if outcome == "mismatch":
-        path = refutations.record(
-            ctx.paths.conjecture_root, lemma_id, h, ctx.user,
-            verdicts.execution_model(tool), "reject", message, node["file"],
-        )
-        ref = refutations.load(path)
-        swap_dag(ctx, lambda dag: dag.with_refutation(path, ref))
-        ctx.status(event="a script did not reproduce")
-        ctx.ui.log(f"{message}\nRefutation for {lemma_id} written: {path}", verbose)
-        return "rejected", message
     if outcome == "inconclusive":
         ctx.ui.log(f"  Re-execution inconclusive: {message}. Nothing is recorded "
             f"for it; the verifiers read the proof as usual.", verbose)
@@ -318,22 +378,71 @@ def _verify_stored_lemma(
         ctx.ui.log(f"  Every computation of {lemma_id} reproduced; recorded in "
             f"the run's computations stream.", verbose)
 
-    outcome, justification = with_verifier_failover(ctx, lambda: review_stored(
-        ctx, dag, axioms, lemma_id, conjecture_text, verifier_sys, verbose, on_file,
-    ), verbose)
-    if outcome == "no_verdict":
-        return outcome, justification
-    if outcome == "rejected":
-        path = refutations.record(
-            ctx.paths.conjecture_root, lemma_id, h, ctx.user,
-            _recorded_model(ctx, VERIFIER_ROLE),
-            "reject", justification, node["file"],
-        )
-        ref = refutations.load(path)
-        swap_dag(ctx, lambda dag: dag.with_refutation(path, ref))
-        ctx.ui.log(f"Refutation for {lemma_id} written: {path}", verbose)
-        return outcome, justification
-    return _accept_stored(ctx, lemma_id, h, on_file, verbose)
+    if outcome == 'mismatch':
+        ctx.status(event='a script did not reproduce')
+        ctx.ui.log(message, verbose)
+        outcome, justification, model = 'rejected', message, verdicts.execution_model(tool)
+        # No verifier read the objections on file; the re-execution
+        # answered only the execution refutations, by failing again.
+        shown = [(p, r) for p, r in on_file if p in exec_counting]
+    else:
+        shown = on_file
+        try:
+            outcome, justification = with_verifier_failover(ctx, lambda: review_stored(
+                ctx, dag, axioms, lemma_id, conjecture_text, verifier_sys, verbose, on_file,
+            ), verbose)
+        except RecordMissing as e:
+            # A prune or a pull took a version of this snapshot away while
+            # the scripts ran. A changed lemma is skipped like any other;
+            # a record missing with nothing changed is a real error.
+            current = ctx.refresh()
+            if not any(_moved(ctx, dag, current, lid) for lid in {lemma_id, e.lemma_id}):
+                raise
+            why = f'{lemma_id} changed during its verification; nothing was written'
+            ctx.ui.log(why, verbose)
+            return 'changed', why
+        if outcome == 'no_verdict':
+            return outcome, justification
+        model = _recorded_model(ctx, VERIFIER_ROLE)
+    with publish(ctx) as current:
+        if _moved(ctx, dag, current, lemma_id):
+            why = f'{lemma_id} changed during its verification; nothing was written'
+            ctx.ui.log(why, verbose)
+            return 'changed', why
+        why = _dangling(current, lemma_id)
+        if why is not None:
+            ctx.ui.log(why, verbose)
+            return 'dangling', why
+        bad = unusable_citation(ctx, current, current.lemmas[lemma_id])
+        if bad is not None:
+            why = (f'{lemma_id}: {bad}, which it cites, became suspended during its '
+                   f'verification; nothing was written')
+            ctx.ui.log(why, verbose)
+            return 'changed', why
+        if evidence is not None:
+            evidence.extend(shown)
+        if outcome == 'rejected':
+            path = refutations.record(
+                current.root, lemma_id, h, ctx.user, model, 'reject', justification,
+                current.lemmas[lemma_id]['file'],
+            )
+            ctx.ui.log(f'Refutation for {lemma_id} written: {path}', verbose)
+            if evidence is not None:
+                evidence.append((path, refutations.load(path)))
+            return outcome, justification
+        return _accept_stored(ctx, lemma_id, h, on_file, verbose)
+
+
+def _moved(ctx, dag: Dag, current: Dag, lemma_id: str) -> bool:
+    """Whether lemma_id is not as the snapshot dag had it in current:
+    removed, re-versioned, re-hashed, forked or unforked, or flagged by the
+    walk's change detection (refresh.walk_blocked). A fork that keeps the
+    same winner leaves the hash and version alone, hence the fork test."""
+    if lemma_id not in current.lemmas or walk_blocked(ctx, current, lemma_id):
+        return True
+    return (current.hashes.get(lemma_id) != dag.hashes.get(lemma_id)
+            or version_of(current.lemmas[lemma_id]) != version_of(dag.lemmas[lemma_id])
+            or (lemma_id in current.forked) != (lemma_id in dag.forked))
 
 
 def review_stored(
@@ -342,11 +451,17 @@ def review_stored(
     on_file: List[Tuple[Path, Dict[str, Any]]], *,
     accepted: Collection[str] = (),
     on_verdict: Optional[Callable[[str, str, str], None]] = None,
+    on_flush: Optional[Callable[[], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> Tuple[str, Optional[str]]:
     """Read one stored proof on a fixed snapshot. No evidence is written or
     dismissed here. A citation audit can checkpoint each completed agent and
-    supply its already-accepted agents on resume. Never re-executes scripts."""
+    supply its already-accepted agents on resume. Never re-executes scripts.
+
+    on_flush, when given, saves what on_verdict recorded, once, when the
+    check ends however it ends (before this returns or raises): one
+    checkpoint write per check, not one per verdict. Without it,
+    on_verdict saves each verdict itself."""
     node = dag.lemmas[lemma_id]
     h = dag.hash(lemma_id)
     cited_lemmas = [str(c) for c in node.get("cited_lemmas", [])]
@@ -432,31 +547,37 @@ def review_stored(
                 verbose,
             )
         completed = 0
-        for agent, (decision, justification) in results:
-            completed += 1
-            kind = verdicts.record_kind(decision)
-            if on_verdict and kind != verdicts.NOTHING:
-                on_verdict(agent, decision, justification)
-            step, role = steps.index(agent) + 1, role_of(agent)
-            ctx.ui.log(
-                f"Verifier {step}/{len(steps)} ({role}): "
-                f"{decision.upper() or '???'} — {justification}",
-                verbose,
-            )
-            if kind == verdicts.REFUTATION:
-                rest = results.abandoned()
-                if rest:
-                    ctx.ui.log(
-                        f"Not waiting for {', '.join(role_of(a) for a in rest)}.",
-                        verbose,
-                    )
-                ctx.status(event=f"verifier {step}/{len(steps)} rejected")
-                return "rejected", justification
-            if kind == verdicts.NOTHING and missing is None:
-                missing = (step, role, justification)
-                results.drain()
-            elif should_stop and should_stop() and completed < len(remaining):
-                results.drain()
+        unsaved = False
+        try:
+            for agent, (decision, justification) in results:
+                completed += 1
+                kind = verdicts.record_kind(decision)
+                if on_verdict and kind != verdicts.NOTHING:
+                    on_verdict(agent, decision, justification)
+                    unsaved = on_flush is not None
+                step, role = steps.index(agent) + 1, role_of(agent)
+                ctx.ui.log(
+                    f"Verifier {step}/{len(steps)} ({role}): "
+                    f"{decision.upper() or '???'} — {justification}",
+                    verbose,
+                )
+                if kind == verdicts.REFUTATION:
+                    rest = results.abandoned()
+                    if rest:
+                        ctx.ui.log(
+                            f"Not waiting for {', '.join(role_of(a) for a in rest)}.",
+                            verbose,
+                        )
+                    ctx.status(event=f"verifier {step}/{len(steps)} rejected")
+                    return "rejected", justification
+                if kind == verdicts.NOTHING and missing is None:
+                    missing = (step, role, justification)
+                    results.drain()
+                elif should_stop and should_stop() and completed < len(remaining):
+                    results.drain()
+        finally:
+            if unsaved:
+                on_flush()
         if missing is None and completed < len(remaining):
             return 'no_verdict', 'check interrupted'
     if missing is not None:
@@ -478,7 +599,7 @@ def _accept_stored(
 ) -> Tuple[str, Optional[str]]:
     """Publish a successful manual verification; dismiss only objections read."""
     try:
-        line = certificates.record(
+        certificates.record(
             writer(ctx, certificates.DIR_NAME), lemma_id, h, ctx.user,
             _recorded_model(ctx, VERIFIER_ROLE),
         )
@@ -497,22 +618,18 @@ def _accept_stored(
         )
         ctx.status(event="certificate not written")
         return "no_verdict", f"the certificate could not be written: {e}"
-    swap_dag(ctx, lambda dag: dag.with_certificate(line))
     ctx.status(event=f"certified {lemma_id}")
     ctx.ui.log(
         f"Certificate for {lemma_id}: accepted by {ctx.user} "
         f"(model {_recorded_model(ctx, VERIFIER_ROLE)}).",
         verbose,
     )
-    dismissed = []
-    for path, _ref in on_file:
+    for path, ref in on_file:
         try:
-            refutations.delete(path)
-            dismissed.append(path)
-            ctx.ui.log(f"Refutation dismissed: {path}", verbose)
+            if refutations.dismiss(path, ref):
+                ctx.ui.log(f"Refutation dismissed: {path}", verbose)
         except OSError as e:
             ctx.ui.log(f"Could not delete the refutation {path}: {e}", verbose)
-    swap_dag(ctx, lambda dag: dag.without_refutations(dismissed))
     ctx.ui.log(
         f"Lemma {lemma_id} passed all verifier checks.",
         verbose,
@@ -560,7 +677,6 @@ def _verify_session(
     """
     if ui is not None:
         ctx.ui = ui
-    conjecture = Path(conjecture_dir).resolve()
     try:
         ctx.settings = settings_mod.resolve(settings_file, settings_flags)
         models_mod.connect(ctx, ctx.settings, model_flags, verbose, roles)
@@ -639,7 +755,9 @@ def verify_entry(
     # it is the path back to them. The warning names a lemma the run must
     # not build on as one.
     susp = dag.suspension()
-    if not full and susp.has(lemma_id):
+    # A lemma citing what is not there is not verified at all
+    # (verify_stored_lemma says why): no "verified anyway" for it.
+    if not full and susp.has(lemma_id) and _dangling(dag, lemma_id) is None:
         ctx.ui.log(
             f"{lemma_id} is suspended ({'; '.join(susp.reasons(lemma_id))}); "
             f"it is loaded and verified anyway — the verification is how "
@@ -661,8 +779,11 @@ def verify_entry(
         )
     sched = DagScheduler(dag, order)
     lock = threading.Lock()
-    # The first rejection, else the first missing verdict, else a cycle.
+    # The first rejection, else the first missing verdict, else a cycle or
+    # a proof citing missing results.
     stops: Dict[str, str] = {}
+    # Lemmas changed from outside while the walk ran: skipped, not stops.
+    changed: List[str] = []
 
     def work(wctx, lid: str) -> None:
         try:
@@ -676,12 +797,19 @@ def verify_entry(
             outcome = "cycle"
         if outcome == "accepted":
             return
+        if outcome == "changed":
+            with lock:
+                changed.append(lid)
+            return
         sched.stop()
         with lock:
             stops.setdefault(outcome, lid)
 
     try:
-        run_workers(ctx, sched, work, parallel, verbose)
+        moved = run_workers(ctx, sched, work, parallel, verbose)
+        # Changed after it was verified: its result is about a version
+        # that is gone.
+        changed.extend(sorted(moved - set(changed)))
     finally:
         # After the walk, with the live block down: logged under it, these
         # would push the verdict's own line out of the few it shows.
@@ -694,9 +822,23 @@ def verify_entry(
                 f"here, with nothing written.",
                 verbose,
             )
-    if "rejected" in stops or "cycle" in stops:
+        if "dangling" in stops:
+            ctx.ui.log(
+                f"{stops['dangling']} cites missing results; verification "
+                f"stops here, with nothing written. Restore them or repair "
+                f"the proof.",
+                verbose,
+            )
+        if changed:
+            ctx.ui.log(
+                f"{len(changed):,} lemma(s) changed from outside during the run "
+                f"(e.g. {min(changed)}); run again to verify their current "
+                f"versions.",
+                verbose,
+            )
+    if "rejected" in stops or "cycle" in stops or "dangling" in stops:
         return 1
-    if "no_verdict" in stops:
+    if "no_verdict" in stops or changed:
         return EXIT_NO_VERDICT
     return 0
 
@@ -770,37 +912,92 @@ def verify_uncertified_entry(
     )
     lock = threading.Lock()
     counts = {"certified": 0, "rejected": 0, "skipped": 0, "started": 0,
-              "no_verdict": 0, "cycle": 0}
+              "no_verdict": 0, "cycle": 0, "dangling": 0, "changed": 0}
+    # Under lock: the lemmas an outside change took out of this walk, and
+    # what stands on them. An uncertified one among them counts as
+    # "changed", not "skipped": run again for it (exit 3).
+    changed_here: set = set()
+    # Walk lemmas that changed only after they were settled.
+    late: set = set()
+    # Under lock: the lemmas this walk certified, or expected to come back
+    # by themselves (the cites kind, once what they cite is certified); and,
+    # after it, those of them still suspended (they, or a lemma they stand
+    # on, even outside the walk, were refuted, uncertified, re-proved or
+    # removed meanwhile). Lemmas skipped for a known blocker are not in it.
+    certified_ids: set = set()
+    undone: set = set()
     # The first lemma that got no verdict, which stops the walk.
     no_verdict: Dict[str, str] = {}
 
     def summary() -> None:
-        done = counts["certified"] + counts["rejected"] + counts["cycle"]
+        done = (counts["certified"] + counts["rejected"] + counts["cycle"]
+                + counts["dangling"])
         ctx.ui.log(
             f"\nCertified {counts['certified']:,}; rejected "
             f"{counts['rejected']:,} (each with a refutation for proofs "
             f"repair); skipped {counts['skipped']:,} citing a lemma that "
             f"stays suspended; "
+            + (f"{counts['dangling']:,} cite missing results (restore them "
+               f"or repair the proof; nothing written); "
+               if counts["dangling"] else "")
             + (f"{counts['no_verdict']:,} got no verdict; "
                if counts["no_verdict"] else "")
-            + f"{total - done - counts['skipped'] - counts['no_verdict']:,} "
+            + (f"{counts['changed']:,} changed from outside, or cite one that "
+               f"did, and were skipped (run again for those); "
+               if counts["changed"] else "")
+            + f"{total - done - counts['skipped'] - counts['no_verdict'] - counts['changed']:,} "
             f"not reached.",
             verbose,
         )
+        # Lemmas of the cites kind are not in the counts above.
+        cited_changed = changed_here - kinds["uncertified"]
+        if cited_changed:
+            ctx.ui.log(
+                f"{len(cited_changed):,} cited lemma(s) changed from outside "
+                f"during the run (e.g. {min(cited_changed)}); run again.",
+                verbose,
+            )
+        if late:
+            ctx.ui.log(
+                f"{len(late):,} lemma(s) changed from outside after this run "
+                f"settled them (e.g. {min(late)}); run again.",
+                verbose,
+            )
+        if undone:
+            ctx.ui.log(
+                f"{len(undone):,} lemma(s) this run certified, or expected to "
+                f"come back, are still suspended (e.g. {min(undone)}): they or "
+                f"something they stand on changed from outside; run again.",
+                verbose,
+            )
         ctx.ui.log(describe_suspension(ctx.dag, name) or
                    "No lemma is suspended now.", verbose)
 
     sched = DagScheduler(ctx.dag, _dependency_order(ctx.dag, walk))
 
     def work(wctx, lid: str) -> None:
-        cited = wctx.dag.lemmas[lid].get("cited_lemmas") or []
+        dag = wctx.dag      # before walk_blocked: see refresh._refresh_locked
+        node = dag.lemmas.get(lid)
+        if node is None or walk_blocked(wctx, dag, lid):
+            # Changed from outside: skipped, and what cites it with it.
+            with lock:
+                stuck.add(lid)
+                changed_here.add(lid)
+                if lid in kinds["uncertified"]:
+                    counts["changed"] += 1
+            return
+        cited = node.get("cited_lemmas") or []
         with lock:
             if any(c in stuck for c in cited):
                 stuck.add(lid)
+                by_change = any(c in changed_here for c in cited)
+                if by_change:
+                    changed_here.add(lid)
                 if lid in kinds["uncertified"]:
-                    counts["skipped"] += 1
+                    counts["changed" if by_change else "skipped"] += 1
                 return
             if lid in kinds["cites"]:
+                certified_ids.add(lid)      # comes back once what it cites does
                 return
             counts["started"] += 1
             n = counts["started"]
@@ -817,6 +1014,7 @@ def verify_uncertified_entry(
         with lock:
             if outcome == "accepted":
                 counts["certified"] += 1
+                certified_ids.add(lid)
                 return
             stuck.add(lid)
             if outcome == "rejected":
@@ -825,12 +1023,23 @@ def verify_uncertified_entry(
             if outcome == "cycle":
                 counts["cycle"] += 1
                 return
+            if outcome == "dangling":
+                counts["dangling"] += 1
+                return
+            if outcome == "changed":
+                changed_here.add(lid)
+                counts["changed"] += 1
+                return
             counts["no_verdict"] += 1
             no_verdict.setdefault("lid", lid)
         sched.stop()
 
     try:
-        run_workers(ctx, sched, work, parallel, verbose)
+        late.update(run_workers(ctx, sched, work, parallel, verbose,
+                                dependents_of_changed=True,
+                                known_blocked=frozenset(stuck)) - changed_here)
+        final = ctx.dag.suspension()     # run_workers refreshed it last
+        undone.update(lid for lid in certified_ids if final.has(lid))
     finally:
         # After the walk, with the live block down (as in verify_entry).
         if no_verdict:
@@ -843,4 +1052,6 @@ def verify_uncertified_entry(
         summary()
     if counts["no_verdict"]:
         return EXIT_NO_VERDICT
-    return 1 if counts["rejected"] or counts["cycle"] else 0
+    if counts["rejected"] or counts["cycle"] or counts["dangling"]:
+        return 1
+    return EXIT_NO_VERDICT if counts["changed"] or changed_here or late or undone else 0

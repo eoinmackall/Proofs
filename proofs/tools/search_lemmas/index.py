@@ -3,7 +3,7 @@
 An in-memory SQLite FTS5 table (SQLite's own full-text index, in the
 standard library's sqlite3), built in a background thread the first time
 search_lemmas is offered, from the DAG as it stands then, and kept up to
-date by the run's commits (core/dag.py, _append_version). It is never
+date by stream refreshes (core/refresh.py). It is never
 written to disk: every run builds its own.
 
 The index holds row numbers and the words of each statement, not the
@@ -93,8 +93,9 @@ class LemmaIndex:
         self._ids: List[str] = []           # row number -> lemma id
         self._rows: Dict[str, int] = {}     # lemma id -> row number
         self._doc_freq: Dict[str, int] = {}
-        # Commits made while the build runs, applied when it ends.
-        self._pending: Dict[str, str] = {}
+        # Changes made while the build runs, applied when it ends: a
+        # statement to put, or None for an id to remove.
+        self._pending: Dict[str, Optional[str]] = {}
         self.error: Optional[str] = None
         self.reported = False
 
@@ -132,7 +133,10 @@ class LemmaIndex:
                 self._ids, self._doc_freq = ids, doc_freq
                 self._rows = {lid: n for n, lid in enumerate(ids)}
                 for lid, statement in self._pending.items():
-                    self._put_locked(lid, statement)
+                    if statement is None:
+                        self._remove_locked(lid)
+                    else:
+                        self._put_locked(lid, statement)
                 self._pending.clear()
         except sqlite3.OperationalError as e:
             self.error = (f"this Python's SQLite has no FTS5 ({e})"
@@ -153,6 +157,22 @@ class LemmaIndex:
                     self._pending[lemma_id] = statement
                 return
             self._put_locked(lemma_id, statement)
+
+    def remove(self, lemma_id: str) -> None:
+        """A lemma no longer in the DAG (a prune): its words leave the
+        index. Its row number is not reused; the term counts, like put's,
+        are approximate."""
+        with self._lock:
+            if self._conn is None:
+                if self.error is None:
+                    self._pending[lemma_id] = None
+                return
+            self._remove_locked(lemma_id)
+
+    def _remove_locked(self, lemma_id: str) -> None:
+        row = self._rows.pop(lemma_id, None)
+        if row is not None:
+            self._conn.execute("DELETE FROM lemmas WHERE rowid = ?", (row,))
 
     def _put_locked(self, lemma_id: str, statement: str) -> None:
         row = self._rows.get(lemma_id)

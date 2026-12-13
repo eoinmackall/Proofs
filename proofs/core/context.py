@@ -120,10 +120,23 @@ class RunState:
     commits_in_progress: int = 0
     sigint_pending: bool = False
     deferred_interrupt: Any = None
-    # The in-memory DAG (core.dag.Dag), loaded on first use: the state the
-    # command started from, plus its own commits. Here rather than on the
-    # Context so every thread's copy shares it.
+    # Latest complete snapshot and its proof-free stream index. A verify
+    # or repair walk fixes its dependency order before starting workers.
     dag: Any = None
+    stream_index: Any = None
+    # Bumped each time a new snapshot is installed, from any source.
+    snapshot_number: int = 0
+    fixed_walk: Set[str] = field(default_factory=set)
+    # Lemmas of that walk an outside change moved while it ran: skipped.
+    # Replaced, never changed in place, so it can be read without the lock.
+    walk_changed: Set[str] = field(default_factory=set)
+    # Whether the walk also skips what stands on a changed lemma (verify
+    # --uncertified, repair: refresh.walk_blocked), and that test's cache.
+    walk_dependents: bool = False
+    walk_blocked_cache: Any = None
+    # What that walk knew to be blocked when it started (and so may be
+    # cited by what it settles: refresh.unusable_citation).
+    walk_known_blocked: frozenset = frozenset()
     # The search index over the DAG's statements (tools/search_lemmas),
     # started the first time search_lemmas is offered and kept up to date
     # by the commits; None until then.
@@ -210,12 +223,17 @@ class Context:
 
     @property
     def dag(self) -> Any:
-        """The in-memory DAG (core.dag.Dag): loaded from the files the first
-        time it is asked for, then changed only by this command's commits."""
+        """Cheap snapshot access. Only writers need a live stream index."""
         if self.run.dag is None:
+            if self.run_id:
+                return self.refresh()
             from .dag import Dag
             self.run.dag = Dag.load(self)
         return self.run.dag
+
+    def refresh(self) -> Any:
+        from .refresh import refresh
+        return refresh(self)
 
     def status(self, **fields: str) -> None:
         """Update this thread's row on the status board (ui.status): role,

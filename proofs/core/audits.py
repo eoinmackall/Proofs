@@ -32,37 +32,32 @@ class Evidence:
 
 def write_checks(ctx, dag: Dag, checks: Iterable[Check],
                  cert_writer: streams.Writer, *,
-                 existing: Collection[str] = ()) -> Evidence:
+                 existing: Collection[str] = ()) -> None:
     """Under the DAG lock. `existing` identifies records already on disk
     after a crash. No mutation of the DAG snapshot. A late accept never
     dismisses a refutation that was not actually put to these verifiers."""
-    evidence = Evidence()
     for check in checks:
         if check.get('published') or not check.get('outcome'):
             continue
         lid, h, key = check['lemma_id'], check['hash'], check['check_id']
+        current = dag.hashes.get(lid) == h
         if check['outcome'] == 'rejected':
             if key not in existing:
                 path = refutations.record(
                     dag.root, lid, h, ctx.user, check['model'], 'reject',
-                    check['justification'], check['file'], check_id=key,
+                    check['justification'], dag.lemmas[lid]['file'] if current else check['file'],
+                    check_id=key,
                 )
-                evidence.refutations.append((path, refutations.load(path)))
                 ctx.ui.log(f'Citation recheck rejected {lid}: {path.name}')
         elif check['outcome'] == 'accepted':
             if key not in existing:
-                evidence.certificates.append(certificates.record(
-                    cert_writer, lid, h, ctx.user, check['model'], check_id=key,
-                ))
+                certificates.record(cert_writer, lid, h, ctx.user, check['model'], check_id=key)
             shown = check.get('objections')
-            if shown and dag.hashes.get(lid) == h:
+            if shown and current:
                 for path, ref in dag.refutations_for(lid):
                     # Match the contents too: a file name could be reused.
                     if shown.get(path.name) == ref:
                         try:
-                            refutations.delete(path)
+                            refutations.dismiss(path, ref)
                         except OSError as exc:
                             ctx.ui.log(f'Could not dismiss {path}: {exc}')
-                        else:
-                            evidence.dismissed.append(path)
-    return evidence

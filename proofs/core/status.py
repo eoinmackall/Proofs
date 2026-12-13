@@ -53,16 +53,24 @@ def status_entry(
         f"Status for {lemma_id}: {len(order)} lemma(s) in its dependency "
         f"closure, dependencies first:"
     )
+    # A large closure must not scan the entire certificate ledger per id.
+    by_lemma = {lid: [] for lid in order}
+    for line in dag.certificates:
+        lid = line.get('lemma_id')
+        if lid in by_lemma:
+            by_lemma[lid].append(line)
     for i, lid in enumerate(order, 1):
         h = dag.hashes.get(lid)
         node = dag.lemmas[lid]
+        location = f"{node['file']}:{node['line']}"
         if h is None:
-            ctx.ui.log(f"  {i}/{len(order)} {lid}  ({node['file']})")
+            ctx.ui.log(f"  {i}/{len(order)} {lid}  ({location})")
             ctx.ui.log("     no Merkle hash (a citation cycle) — no "
                        "certificate is valid for it")
             continue
-        ctx.ui.log(f"  {i}/{len(order)} {lid}  hash {h}  ({node['file']})")
-        issued = certificates.tally(dag.certificates, lid)
+        ctx.ui.log(f"  {i}/{len(order)} {lid}  hash {h}  ({location})")
+        ctx.ui.log(f"     proved by {node['prover']}/{node['run_id']}")
+        issued = certificates.tally(by_lemma[lid], lid)
         valid = [c for c in issued if c["hash"] == h]
         stale = sum(c["count"] for c in issued if c["hash"] != h)
         for c in valid:

@@ -77,9 +77,19 @@ def record(writer: "streams.Writer", lemma_id: str, lemma_hash: str,
 def load_all(conjecture_dir: Union[str, os.PathLike]) -> List[Dict[str, Any]]:
     """Every certificate of every verifier's runs."""
     return [
-        rec for _u, _r, _p, _n, rec in streams.records(dir_for(conjecture_dir))
+        normalized(rec) for _u, _r, _p, _n, rec in streams.records(dir_for(conjecture_dir))
         if rec.get("type") == TYPE
     ]
+
+
+def normalized(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """The record with its lemma id as the DAG keys lemmas (whitespace
+    stripped, as a hand edit or a merge may leave it), so every reader of
+    it (cold load, live refresh, suspension) sees the same id."""
+    lid = rec.get("lemma_id")
+    if isinstance(lid, str) and lid != lid.strip():
+        return dict(rec, lemma_id=lid.strip())
+    return rec
 
 
 def count(cert: Mapping[str, Any]) -> int:
@@ -92,7 +102,7 @@ def count(cert: Mapping[str, Any]) -> int:
 def key(cert: Mapping[str, Any]) -> tuple:
     """What makes two certificate records duplicates: the same lemma,
     hash, verifier and model."""
-    return (str(cert.get("lemma_id") or ""), str(cert.get("hash") or ""),
+    return (str(cert.get("lemma_id") or "").strip(), str(cert.get("hash") or ""),
             str(cert.get("verifier") or ""), str(cert.get("model") or ""))
 
 

@@ -166,12 +166,15 @@ def run_index(ctx: Any) -> Optional[LemmaIndex]:
     (loops/strategies.py) searches it too."""
     index = ctx.run.search_index
     if index is None:
-        # Under the DAG lock: no commit falls between the DAG the build
-        # reads and the index the commits update.
+        # The first snapshot is loaded before the lock (ctx.dag can refresh,
+        # which takes the lock itself); then, under the lock, the plain
+        # attribute: no commit falls between the DAG the build reads and
+        # the index the commits update.
+        ctx.dag
         with ctx.run.dag_lock:
             index = ctx.run.search_index
             if index is None:
-                index = ctx.run.search_index = LemmaIndex.start(ctx.dag.lemmas)
+                index = ctx.run.search_index = LemmaIndex.start(ctx.run.dag.lemmas)
     if index.failed():
         if not index.reported:
             index.reported = True

@@ -130,6 +130,7 @@ def _verify_operator_proof(
         again from the start on the fallback model when a verifier's call
         fails over (--with-fallback), so the certificate names one
         model."""
+        accepted = set()
         with fan_out(ctx, list(VERIFIER_AGENTS), run_step,
                      ctx.settings.parallel_verifiers) as results:
             if results.parallel:
@@ -142,6 +143,17 @@ def _verify_operator_proof(
                                    f"{', '.join(role_of(a) for a in rest)}.",
                                    verbose)
                     return False
+                accepted.add(agent)
+        # An explicit acceptance from every verifier, never the absence of
+        # a rejection: a check that ended short (cancelled) adds nothing.
+        if accepted != set(VERIFIER_AGENTS):
+            ctx.ui.log(
+                f"The verification of your proof of {lemma_id} did not "
+                f"finish ({len(accepted)} of {len(VERIFIER_AGENTS)} verifiers "
+                f"accepted); nothing was added. Back to the menu.",
+                verbose,
+            )
+            return False
         return True
 
     def _operator_verdict(agent: str, decision: str,

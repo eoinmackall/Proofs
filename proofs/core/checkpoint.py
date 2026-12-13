@@ -398,7 +398,9 @@ def _validate_checks(raw: Any) -> Optional[List[Dict[str, Any]]]:
             return None
         if check.get('outcome') == 'rejected' and not isinstance(check.get('justification'), str):
             return None
-        checks.append(dict(check, verdicts=_validate_verdicts(check.get('verdicts'))))
+        restored = dict(check, verdicts=_validate_verdicts(check.get('verdicts')))
+        restored.pop('version', None)  # Don't re-emit a superseded per-check field.
+        checks.append(restored)
     return checks
 
 

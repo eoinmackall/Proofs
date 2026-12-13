@@ -27,7 +27,7 @@ from .prompts import (
 from .reasoning import (
     VERIFIER_ROLE, _incomplete_report, _reason_until_answered, lemmas_relied_on,
     _recorded_model, _requested_model, _same_model, _served_model,
-    _wait_for_server, compaction_passes, extract, pinned,
+    Cancelled, _wait_for_server, compaction_passes, extract, pinned,
 )
 from .schemas import REVISER_SCHEMA
 from .verifiers import (
@@ -379,6 +379,7 @@ def _proof_loop(
     toggle_hotkey,
     should_stop=None,
     audit_citations: bool = False,
+    never_cite=None,
 ) -> Dict[str, Any]:
     """Steps 2-5 of the proof loop: prover -> verifiers -> reviser, shared
     by every worker of proofs run and by proofs repair.
@@ -447,6 +448,12 @@ def _proof_loop(
     id of its own, and the suspended lemma is lifted only by proofs verify
     or proofs
     repair re-accepting it.
+
+    `never_cite`, when given, is called with each round's DAG and returns
+    lemmas withheld from the round as if suspended: proofs repair passes the
+    repaired lemma and everything above it, which a live refresh can bring
+    back from suspension (another process re-verifies the lemma) and which
+    its new proof would close a citation cycle through.
 
     Returns {"proved", "exhausted", "lemma_id", "committed_id", "target",
     "result", "attempt_notes", "rounds", "stopped"}. result is the prover's
@@ -696,6 +703,9 @@ def _proof_loop(
         # Each attempt's check starts on the verifiers' own model: a
         # fallback (--with-fallback) lasts one check and its certificate.
         unpin_verifiers(ctx)
+        # First: a refresh can stop the run (another run's proof settled
+        # the conjecture), and then this round must not begin.
+        dag = get_dag()
         if should_stop is not None and should_stop():
             return {
                 "proved": False,
@@ -708,13 +718,14 @@ def _proof_loop(
                 "rounds": rounds,
                 "stopped": True,
             }
-        dag = get_dag()
         # The suspension as this round stands (see suspension.py),
         # recomputed with the DAG rather than taken once per lemma: a
         # sibling loop's commit, or a certificate that failed to
         # land, changes it between rounds, and a lemma suspended since the
         # last round must not be offered to the prover in this one.
         suspended = dag.suspension().suspended
+        if never_cite is not None:
+            suspended = suspended | frozenset(never_cite(dag))
         # The lemmas this prover round is shown (strategies.py): only the
         # ones the last reviser named, none at first; it finds the rest with
         # the tools.
@@ -1080,10 +1091,11 @@ def _proof_loop(
         )
         steps = verifier_steps({"code": code})
 
-        def run_check() -> Tuple[Optional[str], bool, Optional[Tuple[int, str, str]]]:
+        def run_check() -> Tuple[Optional[str], bool, Optional[Tuple[int, str, str]], Set[str]]:
             """The round's verifier checks: (the rejection's justification,
             whether a stop came while waiting, the first missing verdict:
-            its step, justification and decision).
+            its step, justification and decision, the verifiers that
+            explicitly accepted — saved or new).
             Run again from the start on the fallback model when a
             verifier's call fails over (with_verifier_failover); the
             verdicts the verifiers' own model gave are then dropped by the
@@ -1115,11 +1127,14 @@ def _proof_loop(
             # did when it came in; any other saved verdict stands in for its
             # verifier, and the rest run.
             missing: Optional[Tuple[int, str, str]] = None
+            accepted: Set[str] = set()
             for step, agent in enumerate(steps, 1):
                 prior = saved_verdicts.get(agent)
                 if prior is None:
                     continue
                 decision, justification = prior["decision"], prior["justification"]
+                if decision == verdicts.ACCEPT:
+                    accepted.add(agent)
                 ctx.ui.log(
                     f"Verifier {step}/{len(steps)} ({role_of(agent)}): "
                     f"{decision.upper() or '???'} (saved) — {justification}",
@@ -1169,52 +1184,74 @@ def _proof_loop(
             with fan_out(ctx, to_run, run_step, ctx.settings.parallel_verifiers) as results:
                 if results.parallel:
                     ctx.status(role="verifiers")
-                for agent, outcome in results:
-                    if outcome is None:
-                        stopped = True
-                        break
-                    decision, justification = outcome
-                    step = steps.index(agent) + 1
-                    ctx.ui.log(
-                        f"Verifier {step}/{len(steps)} ({role_of(agent)}): "
-                        f"{decision.upper() or '???'} — {justification}",
-                        verbose,
-                    )
-                    # Checkpoint: the verdict, as soon as it is in.
-                    in_flight_state["verdicts"].append({
-                        "agent": agent,
-                        "decision": decision,
-                        "justification": justification,
-                        "model": _recorded_model(ctx, VERIFIER_ROLE),
-                        "requested": _requested_model(ctx, VERIFIER_ROLE),
-                        "hash": verified_hash,
-                    })
-                    if decision != verdicts.ACCEPT:
-                        in_flight_state["stage"] = "revise"
-                    on_round(in_flight_state)
-                    if decision == verdicts.REJECT:
-                        rest = results.abandoned()
-                        if rest:
-                            ctx.ui.log(
-                                f"Not waiting for "
-                                f"{', '.join(role_of(a) for a in rest)}.",
-                                verbose,
-                            )
-                        ctx.status(event=f"verifier {step}/{len(steps)} rejected")
-                        reject_just = justification
-                        break
-                    if decision != verdicts.ACCEPT and missing is None:
-                        missing = (step, justification, decision)
-                        results.drain()
-            return reject_just, stopped, missing
+                # The verdicts are recorded in in_flight_state as they come
+                # and published (on_round: a whole-run checkpoint write,
+                # fsynced) once, when the check ends, however it ends
+                # (finally): a rejection, a stop, a missing verdict, a
+                # cancel. A Ctrl-C reaches here as a cancel, so it saves
+                # them too; only a hard crash loses them, and a resumed
+                # run re-runs those verifiers.
+                unsaved = False
+                try:
+                    for agent, outcome in results:
+                        if outcome is None:
+                            stopped = True
+                            break
+                        decision, justification = outcome
+                        step = steps.index(agent) + 1
+                        ctx.ui.log(
+                            f"Verifier {step}/{len(steps)} ({role_of(agent)}): "
+                            f"{decision.upper() or '???'} — {justification}",
+                            verbose,
+                        )
+                        in_flight_state["verdicts"].append({
+                            "agent": agent,
+                            "decision": decision,
+                            "justification": justification,
+                            "model": _recorded_model(ctx, VERIFIER_ROLE),
+                            "requested": _requested_model(ctx, VERIFIER_ROLE),
+                            "hash": verified_hash,
+                        })
+                        unsaved = True
+                        if decision == verdicts.ACCEPT:
+                            accepted.add(agent)
+                        else:
+                            in_flight_state["stage"] = "revise"
+                        if decision == verdicts.REJECT:
+                            rest = results.abandoned()
+                            if rest:
+                                ctx.ui.log(
+                                    f"Not waiting for "
+                                    f"{', '.join(role_of(a) for a in rest)}.",
+                                    verbose,
+                                )
+                            ctx.status(event=f"verifier {step}/{len(steps)} rejected")
+                            reject_just = justification
+                            break
+                        if decision != verdicts.ACCEPT and missing is None:
+                            missing = (step, justification, decision)
+                            results.drain()
+                finally:
+                    if unsaved:
+                        on_round(in_flight_state)
+            return reject_just, stopped, missing, accepted
 
         if reported:
             # Nothing to verify: the prover claimed no proof, so its
             # investigation goes straight to the reviser below.
-            reject_just, stopped, missing = None, False, None
+            reject_just, stopped, missing, accepted = None, False, None, set()
         else:
-            reject_just, stopped, missing = with_verifier_failover(
+            reject_just, stopped, missing, accepted = with_verifier_failover(
                 ctx, run_check, verbose)
+            if (reject_just is None and missing is None and not stopped
+                    and accepted != set(steps)):
+                # A proof is committed on an explicit acceptance from
+                # every verifier, never on the absence of a rejection. A
+                # check that ended without one from each did not finish
+                # (it was cancelled): nothing is committed.
+                raise Cancelled(
+                    f"the verifier check of {lemma_id} ended with "
+                    f"{len(accepted)} of {len(steps)} acceptances")
         no_verdict = reject_just is None and missing is not None
         # A verifier that ran out of context, or whose prompt did not fit
         # (verdicts.OVERFLOWS): an overflow, counted for

@@ -47,6 +47,7 @@ from ..core.checkpoint import (
 )
 from ..core.dag import (
     _committed_in_run, _committed_uncertified, _settled, _uncertified_message,
+    describe_suspension,
     commit_lemma_to_dag, load_file, new_lemma_id,
 )
 from ..core.interrupts import _commit_section, wait_for_workers
@@ -355,7 +356,7 @@ class ParallelState:
                     the reservations, and the scheduler's own state — the
                     plan, the running plan and generate tasks, the waiting
                     workers; every worker with nothing to do waits on it
-      state_lock    the per-loop slots, the DAG version, the operator note
+      state_lock    the per-loop slots, own_commits, the operator note
       rejected_lock the shared reject list
       run.dag_lock  the commits to the run's streams (Context.run)
       run.checkpoint_lock  the checkpoint's snapshot-then-replace
@@ -393,11 +394,11 @@ class ParallelState:
         # no finished task between them. Run-local, not checkpointed.
         self.progress: Dict[str, int] = {lid: 0 for lid in loop_ids}
         self.max_iterations = max_iterations
-        # The plan in force (under cond); the DAG version when it was
-        # installed (plan_due); and whether the operator has asked for a
-        # new one.
+        # The plan in force (under cond); own_commits when it was
+        # installed (_plan_due_locked); and whether the operator has asked
+        # for a new one.
         self.plan: Optional[Dict[str, Any]] = None
-        self.plan_version = 0
+        self.own_commits_at_plan = 0
         self.plan_stale = False
         # The running plan task's epoch and cancel event: the operator's
         # replan supersedes a plan being written (request_replan) by moving
@@ -415,7 +416,10 @@ class ParallelState:
         self.idle = 0
         self.not_before: Dict[str, float] = {}
         self.hold: Dict[str, Tuple[Any, ...]] = {}
-        self.dag_version = 0
+        # Lemmas this run has committed: what run.replan_every counts.
+        # Other runs' lemmas, pulled or refreshed in, never count.
+        self.own_commits = 0
+        self.refresh_failed = False
         self.rejected_lemmas: List[Dict[str, str]] = []
         self.rejected_lock = threading.Lock()
         # The operator's last 'replan' reason, for the next plan only
@@ -570,7 +574,7 @@ class ParallelState:
             return True
         every = self.ctx.settings.replan_every
         return (every >= 0
-                and self.dag_version_snapshot() - self.plan_version >= every)
+                and self.own_commits_snapshot() - self.own_commits_at_plan >= every)
 
     def _restock_locked(self, code: bool) -> int:
         """How many candidates a generate task should be asked for now, 0
@@ -753,7 +757,7 @@ class ParallelState:
                     if isinstance(p, str) and p.strip()
                 ],
             }
-            self.plan_version = self.dag_version_snapshot()
+            self.own_commits_at_plan = self.own_commits_snapshot()
             self.plan_stale = False
             self.cond.notify_all()
         self.write_checkpoint()
@@ -826,14 +830,14 @@ class ParallelState:
         checks: Sequence[Dict[str, Any]] = (),
     ) -> str:
         """Commit a lemma to the shared DAG (commit_lemma_to_dag, under the
-        DAG lock, so the loops commit one at a time). Then bump the DAG
-        version (the count the next re-plan waits on), take the lemma off
+        DAG lock, so the loops commit one at a time). Then count it in
+        own_commits (what the next re-plan waits on), take the lemma off
         the reject list, check whether the DAG now settles the conjecture
         (check_dag), wake the scheduler, and checkpoint. Returns the id the
         lemma was committed under."""
         committed = commit_lemma_to_dag(self.ctx, lemma_id, node, verified_hash, verbose, checks)
         with self.state_lock:
-            self.dag_version += 1
+            self.own_commits += 1
         with self.rejected_lock:
             drop_rejection(self.rejected_lemmas, node["statement"])
         self.check_dag()
@@ -842,10 +846,36 @@ class ParallelState:
         self.write_checkpoint()
         return committed
 
+    def external_update(self, old, dag) -> None:
+        """An external batch is visible to all workers. Wake tasks held
+        for changed input even if only the evidence has changed (the new
+        snapshot_number frees them); it never counts toward a replan."""
+        with self.cond:
+            self.cond.notify_all()
+        self.ctx.ui.log(f'Workspace refreshed: {len(dag.lemmas):,} lemmas, '
+                        f'{len(dag.suspension().suspended):,} suspended.', self.verbose)
+        for warning in dag.warnings:
+            if warning not in old.warnings:
+                self.ctx.ui.log(f'warning: {warning}', err=True)
+        if dag.suspension().suspended != old.suspension().suspended:
+            line = describe_suspension(dag, dag.root.name)
+            if line:
+                self.ctx.ui.log(line, self.verbose)
+        self.check_dag()
+
+    def refresh(self) -> None:
+        """The refresh before the final resolution check, on the main thread."""
+        try:
+            self.ctx.refresh()
+        except streams.StreamError as exc:
+            self.refresh_failed = self.ctx.run.failed = True
+            self.ctx.ui.log(f'{exc}. Stopping; resume from checkpoint.', err=True)
+            self.request_stop()
+
     def check_dag(self) -> None:
         """After every change to the DAG, and once at the start: stop the
         run when the DAG settles the conjecture — a loop's proof, the
-        operator's, or (at the start) another user's pulled file. No
+        operator's, or another user's pulled file. No
         model's opinion ever settles it (resolution.py)."""
         with self.dag_check_lock:
             dag = self.ctx.dag
@@ -855,9 +885,9 @@ class ParallelState:
             self.ctx.ui.log("Possible resolution; stopping the loops for the final DAG check.", self.verbose)
             self.set_resolution(kind)
 
-    def dag_version_snapshot(self) -> int:
+    def own_commits_snapshot(self) -> int:
         with self.state_lock:
-            return self.dag_version
+            return self.own_commits
 
     # -- the shared reject list -----------------------------------------------
 
@@ -919,7 +949,7 @@ class ParallelState:
         if cp.get("plan") is not None:
             with self.cond:
                 self.plan = cp["plan"]
-                self.plan_version = 0
+                self.own_commits_at_plan = 0
                 self.plan_stale = False
         # A claim survives only where its loop holds the lemma in flight;
         # any other claim (taken, but no round published) is released.
@@ -981,9 +1011,9 @@ def _clean_candidate(ctx, raw: Any, conjecture: str) -> Optional[Dict[str, Any]]
 
 def _steering_inputs(state: ParallelState) -> Tuple[Any, ...]:
     """What the steering prompts are built from, in a comparable form: the
-    DAG's version, the plan, the reject list and the buffer."""
+    DAG snapshot, the plan, the reject list and the buffer."""
     return (
-        state.dag_version_snapshot(),
+        state.ctx.run.snapshot_number,
         json.dumps(state.plan_snapshot(), sort_keys=True, default=str),
         json.dumps(state.rejected_snapshot(), sort_keys=True, default=str),
         json.dumps(state.buffer.snapshot(), sort_keys=True, default=str),
@@ -1537,7 +1567,9 @@ def _parallel_worker(
         verbose,
     )
     while state.running():
-        dag_now = ctx.dag
+        dag_now = ctx.refresh()
+        if not state.running():
+            break
         susp_now = dag_now.suspension()
         pending = state.take_in_flight(loop_id)
         if pending is not None:
@@ -1672,7 +1704,7 @@ def _parallel_worker(
             ),
             audit_citations=True,
             on_proof=on_proof,
-            get_dag=lambda: ctx.dag,
+            get_dag=ctx.refresh,
             toggle_hotkey=lambda: check_mode_toggle(ctx, verbose),
             should_stop=lambda: not state.running(),
         )
@@ -1978,7 +2010,9 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     finally:
         ctx.run.parallel = None
 
-    if write_failed.is_set():
+    if not write_failed.is_set() and not state.refresh_failed:
+        state.refresh()  # including a pull just before the final resolution check
+    if write_failed.is_set() or state.refresh_failed:
         try:
             state.write_checkpoint()
         except CitationCheckpointError as e:

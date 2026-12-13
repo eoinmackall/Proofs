@@ -5,8 +5,10 @@ current hash, so the proof in the files is the one a verification rejected,
 and no repair has replaced it — is wrong as it stands. proofs prune removes
 it: every record of it (its original and any reproofs) from the dags/
 streams, every certificate of it from the certificates/ streams, and its
-refutation files. The lemmas citing it stay, suspended — proofs repair can
-still revive them — unless --with-dependents is given, which removes them
+refutation files. The lemmas citing it stay, suspended — a lemma citing a
+removed one is dangling, and proofs repair DIR --all --dangling (or --lemma
+ID, one at a time) re-proves it without what was removed; the lemmas above
+come back with it — unless --with-dependents is given, which removes them
 too, transitively. The computations/ streams and code/ are left alone.
 
 Prune also compacts what it keeps. A lemma repaired one or more times has
@@ -39,6 +41,7 @@ Nothing is kept by age. The run directories under checkpoints/ with nothing to r
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -50,7 +53,7 @@ from . import certificates, locking, refutations, streams
 from .checkpoint import CHECKPOINT_FILENAME, CHECKPOINTS_DIRNAME, RUN_LOCK_FILENAME, flights_in
 from .context import Context
 from .dag import DIR_NAME as DAGS_DIRNAME
-from .dag import LEMMA, REPROOF, dependents
+from .dag import Dag, LEMMA, REPROOF, _record_id, _version, dependents, version_of
 
 
 def live_runs(root: Path) -> Set[Tuple[str, str]]:
@@ -212,6 +215,169 @@ def _rewrite(base: Path, runs: _Runs, edit) -> int:
     return removed
 
 
+
+def _digest(rec: Mapping[str, Any]) -> str:
+    """A record's identity by content, in place of the record itself (its
+    proof text is not kept): earlier rounds move the lines."""
+    return hashlib.sha256(json.dumps(rec, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()
+
+
+class _Occurrences:
+    """Which record of a stream file is which, across the prune's rewrites.
+
+    A record is known by its line when the prune read the file (its
+    occurrence: two identical records are not interchangeable, since the
+    load keeps the first record of each version) and its digest. A rewrite
+    keeps the records' order, so after one the i-th record left is the
+    i-th survivor; each file's survivors are kept here, and every record a
+    later rewrite meets is checked against them before anything is
+    written."""
+
+    def __init__(self) -> None:
+        self.survivors: Dict[Path, List[Tuple[int, Optional[str]]]] = {}
+
+    def drop(self, path: Path, doomed: Dict[int, str]) -> int:
+        """Rewrite path without the records at those original lines (each
+        with its digest). Returns how many went."""
+        prior = self.survivors.get(path)
+        kept: List[Tuple[int, Optional[str]]] = []
+        position = [0]
+
+        def edit(line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            i = position[0]
+            position[0] += 1
+            if prior is None:
+                original, expected = line, None      # the file as the prune read it
+            elif i < len(prior):
+                original, expected = prior[i]
+            else:
+                raise streams.StreamError(path, line, _CHANGED_UNDER_PRUNE)
+            digest = None
+            if expected is not None or original in doomed:
+                digest = _digest(rec)
+                if expected is not None and digest != expected:
+                    raise streams.StreamError(path, line, _CHANGED_UNDER_PRUNE)
+            if original in doomed:
+                if digest != doomed[original]:
+                    raise streams.StreamError(path, line, _CHANGED_UNDER_PRUNE)
+                return None
+            kept.append((original, digest or _digest(rec)))
+            return rec
+
+        removed = streams.rewrite(path, edit)
+        self.survivors[path] = kept
+        return removed
+
+
+_CHANGED_UNDER_PRUNE = ("this stream changed while the prune was rewriting it "
+                        "(git does not take the workspace lock); nothing more was "
+                        "written to it. Prune again")
+
+
+def _deletion_order(
+    root: Path, recs: List[Tuple[Path, int, str, Dict[str, Any]]],
+    at: Tuple[Path, int], current_version: str,
+) -> Optional[List[Tuple[Path, int, str]]]:
+    """An order to delete every record of one lemma but its current one
+    (recs in load order, as (path, line, digest, version node); the
+    current one at `at`), returned as (path, line, digest) — the very
+    occurrence, as identical records are not interchangeable — such that after each
+    deletion the load (_leaves, which keeps the first record of each
+    version) still has the current version among its candidates and no
+    candidate it did not have before. Deleting a version's only superseder
+    first would make that older version a candidate again. None when the
+    current record is not at `at`, or no such order is found."""
+    from .dag import _leaves
+    nodes = recs
+    if not any((path, line) == at and version_of(node) == current_version
+               for path, line, _rec, node in nodes):
+        return None
+    chain = _chain_order(nodes, at, current_version)
+    if chain is not None:
+        return chain
+
+    # Anything else (a version recorded twice, a fork, a circle): check
+    # every step against the load itself. The oldest remaining record (one
+    # whose superseded version is no longer there) is tried first, which
+    # is the safe choice in an ordinary history.
+    def candidates(items) -> Set[str]:
+        return {version_of(v) for v in _leaves([n for *_, n in items])}
+
+    def oldest_first(items):
+        present = {version_of(n) for *_, n in items}
+        return sorted(items, key=lambda r: r[3].get("type") == REPROOF
+                      and r[3].get("supersedes") in present)
+
+    allowed = candidates(nodes)
+    if current_version not in allowed:
+        return None
+    order: List[Tuple[Path, int, str]] = []
+    remaining = nodes
+    while len(remaining) > 1:
+        for item in oldest_first(remaining):
+            if (item[0], item[1]) == at:
+                continue
+            trial = [r for r in remaining if r is not item]
+            got = candidates(trial)
+            if current_version in got and got <= allowed:
+                order.append((item[0], item[1], item[2]))
+                remaining, allowed = trial, got
+                break
+        else:
+            return None
+    return order
+
+
+def _chain_order(nodes, at: Tuple[Path, int],
+                 current_version: str) -> Optional[List[Tuple[Path, int, str]]]:
+    """The deletion order of a plain history in O(K): every record a version
+    of its own, each superseded by at most one reproof, and one path of
+    supersedes from a single root to the current record through all of
+    them. Root first is then safe at every step: what remains is a chain
+    ending at the current version, every other version in it superseded
+    by the next, so the current version is the load's one candidate
+    throughout. None for any other history (_deletion_order checks each
+    step of those against the load)."""
+    by_version: Dict[str, Any] = {}
+    for item in nodes:
+        v = version_of(item[3])
+        if v in by_version:
+            return None                          # a version recorded twice
+        by_version[v] = item
+
+    def target(item) -> Optional[str]:
+        node = item[3]
+        t = node.get("supersedes")
+        if node.get("type") != REPROOF or t == version_of(node) or t not in by_version:
+            return None
+        return t
+
+    successor: Dict[str, Any] = {}
+    roots = []
+    for item in nodes:
+        t = target(item)
+        if t is None:
+            roots.append(item)
+        elif t in successor:
+            return None                          # two versions supersede one: a fork
+        else:
+            successor[t] = item
+    if len(roots) != 1:
+        return None
+    walk = [roots[0]]
+    while len(walk) <= len(nodes):
+        nxt = successor.get(version_of(walk[-1][3]))
+        if nxt is None:
+            break
+        walk.append(nxt)
+    last = walk[-1]
+    if (len(walk) != len(nodes) or (last[0], last[1]) != at
+            or version_of(last[3]) != current_version):
+        return None
+    return [(item[0], item[1], item[2]) for item in walk[:-1]]
+
+
 def _dependents_through(dag: Any, start: Set[str], kept: Set[str]) -> Tuple[Set[str], Set[str]]:
     """(the lemmas standing on start, directly or transitively, through no
     lemma of kept; the lemmas of kept the walk reached and stopped at)."""
@@ -247,6 +413,11 @@ def prune_entry(
     ctx.paths.conjecture_root = str(paths.root)
     ctx.ui.log(workspace.describe(paths))
     root = Path(paths.root)
+    with locking.workspace(root, write=True):
+        return _prune(ctx, root, with_dependents)
+
+
+def _prune(ctx: Context, root: Path, with_dependents: bool) -> int:
     # Before the DAG is read: the runs held here cannot append while the
     # prune works from what it read (see _Runs).
     try:
@@ -261,21 +432,12 @@ def prune_entry(
     try:
         dag = ctx.dag
 
-        refuted = {
-            lid for lid in dag.lemmas
-            if dag.hashes.get(lid) is not None and any(
-                refutations.is_counting(ref, dag.hashes[lid])
-                for _path, ref in dag.refutations_for(lid)
-            )
-        }
+        refuted = {ref['lemma_id'] for _, ref in dag.refutations
+                   if refutations.is_counting(ref, dag.hashes.get(ref['lemma_id']))}
         protected = _pending_check_ids(root)
 
         def certified(lid: str) -> bool:
-            h = dag.hashes.get(lid)
-            return bool(h) and any(
-                c.get("lemma_id") == lid and certificates.is_valid(c, h)
-                for c in dag.certificates
-            )
+            return bool(dag.lemmas[lid].get('verified_count'))
 
         # A lemma with a record in a live run's stream is left for the next
         # prune: that stream may not be rewritten now.
@@ -284,7 +446,7 @@ def prune_entry(
         for u, r, _p, _n, rec in streams.records(root / DAGS_DIRNAME):
             if rec.get("type") not in (LEMMA, REPROOF):
                 continue
-            lid = str(rec.get("id") or "")
+            lid = _record_id(rec)
             record_count[lid] = record_count.get(lid, 0) + 1
             if runs.live(u, r):
                 live_ids.add(lid)
@@ -319,59 +481,114 @@ def prune_entry(
             and (record_count.get(lid, 0) > 1 or node.get("type") == REPROOF)
             and (lid not in dag.forked or certified(lid))
         }
-        # Every other record of a compacted lemma goes, so its current one
-        # must be exactly where the DAG says; a lemma whose is not (a file
-        # changed since the load) is left for the next prune.
-        current: Set[Tuple[Path, int]] = set()
-        moved: Set[str] = set()
-        files: Dict[Path, Dict[int, Dict[str, Any]]] = {}
-        for lid in sorted(compact):
-            where = ((root / dag.lemmas[lid]["file"]).resolve(), dag.lemmas[lid]["line"])
-            if where[0] not in files:
-                files[where[0]] = dict(streams.read_file(where[0])[1]) if where[0].exists() else {}
-            if str(files[where[0]].get(where[1], {}).get("id") or "") != lid:
+        # Every other record of a compacted or removed lemma goes before its
+        # current one, so its current one must be exactly where the DAG
+        # says; a lemma whose is not (a file changed since the load) is left
+        # for the next prune. The streams are rewritten one at a time, and a
+        # prune can stop between any two: every state it can stop in must
+        # resolve each lemma as before (_deletion_order), never to an older
+        # version (certified, its refutation then stale).
+        targets = compact | remove
+        # Proof-free, as the DAG keeps them: each record's version node (its
+        # hashes and what it supersedes) and a digest to find it again by.
+        # No proof text is held past the line it is read from.
+        records: Dict[str, List[Tuple[Path, int, str, Dict[str, Any]]]] = {}
+        for _u, _r, path, line, rec in streams.records(root / DAGS_DIRNAME):
+            lid = _record_id(rec)
+            if lid in targets and rec.get("type") in (LEMMA, REPROOF):
+                records.setdefault(lid, []).append(
+                    (path, line, _digest(rec), _version(rec, path, line, '', '', root, '')))
+        moved = set()
+        # Each lemma's deletions as steps: a run of consecutive ones in the
+        # same file is one rewrite (every prefix of the order is safe, so
+        # several at once are too).
+        orders: Dict[str, List[Tuple[Path, List[Tuple[int, str]]]]] = {}
+        current_files: Set[Path] = set()
+        for lid in targets:
+            node = dag.lemmas[lid]
+            order = _deletion_order(root, records.get(lid, []),
+                                    (root / node['file'], node['line']), version_of(node))
+            if order is None:
                 moved.add(lid)
                 continue
-            current.add(where)
+            steps: List[Tuple[Path, List[Tuple[int, str]]]] = []
+            for path, line, digest in order:
+                if steps and steps[-1][0] == path:
+                    steps[-1][1].append((line, digest))
+                else:
+                    steps.append((path, [(line, digest)]))
+            orders[lid] = steps
+            current_files.add(root / node['file'])
         compact -= moved
+        remove -= moved
+        rounds = max((len(o) for o in orders.values()), default=0)
 
-        def edit_lemma(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            lid = rec.get("id")
-            if rec.get("type") not in (LEMMA, REPROOF) or (lid not in remove and lid not in compact):
+        def edit_current(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            # After the rounds, a record of these lemmas is its current one
+            # (the lines have moved, so it is known by being left).
+            lid = _record_id(rec)
+            if rec.get("type") not in (LEMMA, REPROOF) or lid not in orders:
                 return rec
             if lid in remove:
-                return None
-            if (path.resolve(), line) not in current:
                 return None
             out = {k: v for k, v in rec.items() if k != "supersedes"}
             out["type"] = LEMMA
             return out
 
-        lemma_records = _rewrite(root / DAGS_DIRNAME, runs, edit_lemma)
+        # Round k takes the k-th step of each lemma's order, at most one per
+        # lemma and in one file, so a stop mid-round leaves every lemma in a
+        # state _deletion_order checked. Then the current records: a removed
+        # lemma just goes (what cites it is suspended), a compacted one
+        # loses its supersedes.
+        lemma_records = 0
+        occurrences = _Occurrences()
+        for k in range(rounds):
+            doomed: Dict[Path, Dict[int, str]] = {}
+            for order in orders.values():
+                if k < len(order):
+                    path, items = order[k]
+                    doomed.setdefault(path, {}).update(items)
+            for path, lines in sorted(doomed.items()):
+                lemma_records += occurrences.drop(path, lines)
+        for path in sorted(current_files):
+            if path.exists():
+                lemma_records += streams.rewrite(
+                    path, lambda line, rec, path=path: edit_current(path, line, rec))
         # A certificate stays only while its hash is its lemma's current
         # hash: one of a removed lemma, of a lemma no stream holds, or of a
         # proof no longer current goes. Of the duplicates that stay (same
         # lemma, hash, verifier, model), the earliest is kept with the count
         # of them all, and the rest go. Live runs' streams are not touched.
-        kept_ids = set(dag.lemmas) - remove
+        # Judged against the DAG the lemma rewrites left, not the one read
+        # before them: removing or compacting one lemma can change which
+        # version of another wins (a citation cycle the load settles across
+        # lemmas), and a certificate valid for the new winner is kept. Every
+        # certificate of a lemma still forked is kept: a fork ranks its
+        # certified versions first, so dropping one could move the winner.
+        rewritten = Dag.load(ctx)
+        left_alone = conflicted | set(rewritten.conflicts)
 
         def current_cert(rec: Mapping[str, Any]) -> bool:
-            lid = rec.get("lemma_id")
-            return (lid in kept_ids and bool(dag.hashes.get(lid))
-                    and rec.get("hash") == dag.hashes[lid])
+            lid = certificates.normalized(rec).get("lemma_id")
+            if lid not in rewritten.lemmas:
+                return False
+            if lid in rewritten.forked:
+                return True
+            h = rewritten.hashes.get(lid)
+            return bool(h) and rec.get("hash") == h
 
         groups: Dict[tuple, List[Tuple[str, int, Path, int, Dict[str, Any]]]] = {}
         stale_certs = 0
         for order, (u, r, path, line, rec) in enumerate(
                 streams.records(certificates.dir_for(root))):
             if runs.live(u, r) or rec.get('check_id') in protected or rec.get("type") != certificates.TYPE \
-                    or rec.get("lemma_id") in conflicted:
+                    or certificates.normalized(rec).get("lemma_id") in left_alone:
                 continue
             if not current_cert(rec):
                 stale_certs += 1
                 continue
             groups.setdefault(certificates.key(rec), []).append(
-                (str(rec.get("date") or ""), order, path.resolve(), line, rec))
+                (str(rec.get("date") or ""), order, path, line, rec))
         # Merging takes two passes, duplicates deleted first and the total
         # written after: the files are rewritten one at a time, and a prune
         # stopped between them must not leave the total beside the
@@ -380,46 +597,58 @@ def prune_entry(
         # rechecked more often (citation_checks.selected), never less. The
         # record keeping the total is found again by its file and content:
         # the first pass moves its line.
-        totals: Dict[Path, List[Tuple[Dict[str, Any], int]]] = {}
+        totals = {}
         duplicates: Set[Tuple[Path, int]] = set()
-        for members in groups.values():
-            first, *rest = sorted(members, key=lambda m: m[:2])
-            if rest:
-                totals.setdefault(first[2], []).append(
-                    (first[4], sum(certificates.count(m[4]) for m in members)))
-            duplicates |= {(m[2], m[3]) for m in rest}
+        for key, members in groups.items():
+            if len(members) > 1:
+                first = min(members, key=lambda m: m[:2])
+                totals[key] = (first[2], first[4], sum(certificates.count(m[4]) for m in members))
+                duplicates.update((m[2], m[3]) for m in members if m is not first)
+        del groups
 
         def drop_cert(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            if (rec.get("type") != certificates.TYPE or rec.get("lemma_id") in conflicted
+            if (rec.get("type") != certificates.TYPE
+                    or certificates.normalized(rec).get("lemma_id") in left_alone
                     or rec.get('check_id') in protected):
                 return rec
-            if not current_cert(rec) or (path.resolve(), line) in duplicates:
+            if not current_cert(rec) or (path, line) in duplicates:
                 return None
             return rec
 
         def count_cert(path: Path, line: int, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            for first, total in totals.get(path.resolve(), ()):
-                if rec == first and total != certificates.count(rec):
-                    return {**rec, "count": total}
+            group = totals.get(certificates.key(rec))
+            if group and group[:2] == (path, rec):
+                merged = {**rec, 'count': group[2]}
+                merged.pop('version', None)  # The count can span multiple content versions.
+                return merged
             return rec
 
         _rewrite(certificates.dir_for(root), runs, drop_cert)
-        _rewrite(certificates.dir_for(root), runs, count_cert)
+        if totals:
+            _rewrite(certificates.dir_for(root), runs, count_cert)
         # A refutation goes with its lemma, and once it no longer counts
         # while the lemma's current version is certified: the proof it
-        # rejected is not the one in the files any more.
+        # rejected is not the one in the files any more. Both judged against
+        # the DAG the rewrites left, not the one read before them: removing
+        # or compacting one lemma can change which version of another wins
+        # (a citation cycle the load settles across lemmas), and an
+        # objection that counts against the result is never discarded. Nor
+        # is one of a fork (its winner can still change), or of a lemma a
+        # live run's stream holds a record of (the next prune decides).
+        after = Dag.load(ctx)
         refutation_files = stale_refutations = 0
         for path, ref in dag.refutations:
             lid = ref.get("lemma_id")
-            if lid in conflicted or lid in in_live or ref.get('check_id') in protected:
+            if (lid in conflicted or lid in after.conflicts or lid in live_ids
+                    or ref.get('check_id') in protected):
                 continue
-            if lid in remove or lid not in dag.lemmas:
-                refutations.delete(path)
-                refutation_files += 1
-            elif (not refutations.is_counting(ref, dag.hashes.get(lid) or "")
-                    and certified(lid)):
-                refutations.delete(path)
-                stale_refutations += 1
+            if lid not in after.lemmas:
+                if lid in remove or lid not in dag.lemmas:
+                    refutation_files += refutations.dismiss(path, ref)
+            elif (lid not in after.forked
+                    and not refutations.is_counting(ref, after.hashes.get(lid) or "")
+                    and after.lemmas[lid].get('verified_count')):
+                stale_refutations += refutations.dismiss(path, ref)
         scratch_dirs, scratch_runs = _clear_scratch(root, runs)
         _clear_runs(root, runs)
     except (OSError, streams.StreamError) as e:
@@ -432,7 +661,7 @@ def prune_entry(
     # lemmas. A fork left alone is the one case a person must act on, so
     # one of them is named with where its versions are.
     if moved:
-        ctx.ui.log(f"Kept {len(moved):,} lemma(s) uncompacted for now: the "
+        ctx.ui.log(f"Kept {len(moved):,} lemma(s) as they are for now: the "
                    f"current version is not where the DAG read it. Prune again.")
     if in_live:
         ctx.ui.log(f"Kept {len(in_live):,} lemma(s) for now: a run on this "
@@ -443,8 +672,10 @@ def prune_entry(
         if left:
             ctx.ui.log(
                 f"{len(left):,} lemma(s) citing what was removed stay, "
-                f"suspended (proofs repair can revive them; --with-dependents "
-                f"removes them).")
+                f"suspended. proofs repair {root.name} --all --dangling "
+                f"re-proves those whose proof cites a removed lemma, and the "
+                f"rest come back with them (or --lemma ID, one at a time); "
+                f"proofs prune --with-dependents removes them instead.")
     if conflicted:
         first = min(conflicted)
         ctx.ui.log(f"Left {len(conflicted):,} lemma(s) alone: their versions "

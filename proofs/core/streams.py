@@ -16,8 +16,9 @@ identity and the run id — and every other line is one record, a JSON object
 with a "type". Nothing in a stream is rewritten, except by
 proofs prune (rewrite()).
 
-A writer opens the file for each append rather than holding it open, so a
-git pull that replaces the file while a run is going loses nothing.
+A writer opens the file for each append rather than holding it open across
+a checkout. Local Proofs writers and prune share a publication lock; Git
+doesn't take it, so avoid replacing a stream during the append itself.
 
 Reading is strict: a line that is not a JSON object stops the read with the
 file and line, and so do git's conflict markers. The only conflict a stream
@@ -27,12 +28,14 @@ can have is a prune on one machine against a live run's appends on another
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import threading
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 
 try:                    # about twice as fast on LaTeX-heavy records; optional
     from orjson import loads as _fast_loads
@@ -41,6 +44,52 @@ except ImportError:
 
 MAX_FILE_BYTES = 40 * 1024 * 1024
 HEADER = "header"
+
+# A file's stamp: (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns).
+Stamp = Tuple[int, int, int, int, int]
+
+
+def stamp_of(s: os.stat_result) -> Stamp:
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+class Journal:
+    """What this thread's publication wrote (refresh.publish sets one), so
+    the refresh after the write can tell its own files from files an
+    outside writer that ignores the lock (git) changed at the same moment.
+
+    written: every file written or deleted. appends: for each stream file
+    appended to, the stamp before the first append, the stamp after the
+    last, and whether each append began where the one before it ended —
+    what lets the refresh read just the new bytes (Reader.records,
+    trusted) instead of hashing the whole prefix again."""
+
+    def __init__(self) -> None:
+        self.written: Set[Path] = set()
+        self.appends: Dict[Path, Tuple[Stamp, Stamp, bool]] = {}
+
+
+_journal: ContextVar[Optional[Journal]] = ContextVar('stream_journal', default=None)
+
+
+def note_write(path: Path) -> None:
+    """Record a write (or deletion) in the current publication, if any."""
+    journal = _journal.get()
+    if journal is not None:
+        journal.written.add(path)
+
+
+def note_append(path: Path, before: Stamp, after: Stamp) -> None:
+    """Record an append, with the file's stamps around it."""
+    journal = _journal.get()
+    if journal is None:
+        return
+    journal.written.add(path)
+    seen = journal.appends.get(path)
+    if seen is None:
+        journal.appends[path] = (before, after, True)
+    else:
+        journal.appends[path] = (seen[0], after, seen[2] and seen[1] == before)
 
 _FILE_RE = re.compile(r"[0-9a-f]{6}\.jsonl\Z")
 _CONFLICT_RE = re.compile(r"(<{7}|={7}|>{7})( |$)")
@@ -74,53 +123,118 @@ def run_dir(base: Path, user_id: str, run_id: str) -> Path:
     return Path(base) / user_id / run_id
 
 
+def entries(directory: Path) -> List[os.DirEntry]:
+    """A directory's entries, sorted by name; [] only when it does not
+    exist. Any other error (an unreadable directory, a file in its place)
+    raises: listed as empty, it would read as every file in it deleted."""
+    try:
+        with os.scandir(directory) as it:
+            return sorted(it, key=lambda e: e.name)
+    except FileNotFoundError:
+        return []
+
+
+def is_stream_name(name: str) -> bool:
+    """Whether a file name is a stream file's (000001.jsonl, ...)."""
+    return bool(_FILE_RE.match(name))
+
+
 def stream_files(directory: Path) -> List[Path]:
     """One run's stream files, in order."""
-    if not directory.is_dir():
-        return []
-    return sorted(p for p in directory.iterdir() if _FILE_RE.match(p.name))
+    return [Path(directory) / e.name for e in entries(directory) if _FILE_RE.match(e.name)]
 
 
 def run_dirs(base: Path) -> List[Tuple[str, str, Path]]:
     """Every (user_id, run_id, directory) under base, sorted."""
     out: List[Tuple[str, str, Path]] = []
-    if not Path(base).is_dir():
-        return out
-    for user in sorted(Path(base).iterdir()):
-        if not user.is_dir():
+    for user in entries(base):
+        if not user.is_dir():       # a DirEntry raises rather than guess
             continue
-        for run in sorted(user.iterdir()):
+        for run in entries(user.path):
             if run.is_dir():
-                out.append((user.name, run.name, run))
+                out.append((user.name, run.name, Path(base) / user.name / run.name))
     return out
 
 
-def _lines(path: Path) -> Iterator[Tuple[int, Dict[str, Any]]]:
+class Reader:
+    """One pass over a file, keeping byte positions, not proof text.
+
+    A longer file need not be an append (even on the same inode). Only
+    skip parsing the prefix if it is byte-for-byte the one we indexed.
+    The digest is per file, not per record; unchanged files aren't opened.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.size = self.lines = 0
+        self.terminated = True
+        self.digest = hashlib.sha256()
+        self.extended = False
+        self.header: Dict[str, Any] = {}
+
+    def records(self, previous: Optional["Reader"] = None, *, trusted: bool = False
+                ) -> Iterator[Tuple[int, int, Dict[str, Any]]]:
+        """Every record past what previous indexed, when the file is an
+        append to it; else every record. trusted: the caller knows the
+        prefix previous read is unchanged (refresh: a local append whose
+        stamps match end to end, Journal), so it is not read again — the
+        running digest carries on from previous's, and stays right for the
+        next untrusted check."""
+        try:
+            with self.path.open('rb') as f:
+                size = os.fstat(f.fileno()).st_size
+                if trusted and previous and previous.terminated and previous.size <= size:
+                    f.seek(previous.size)
+                    self.digest = previous.digest.copy()
+                    self.size, self.lines = previous.size, previous.lines
+                    self.extended = True
+                    self.header = previous.header
+                elif previous and previous.terminated and previous.size < size:
+                    remaining = previous.size
+                    while remaining and (chunk := f.read(min(remaining, 1024 * 1024))):
+                        self.digest.update(chunk)
+                        remaining -= len(chunk)
+                    if not remaining and self.digest.digest() == previous.digest.digest():
+                        self.size, self.lines = previous.size, previous.lines
+                        self.extended = True
+                        self.header = previous.header
+                    else:
+                        self.digest = hashlib.sha256()
+                        f.seek(0)
+                for raw in f:
+                    offset = self.size
+                    self.size += len(raw)
+                    self.lines += 1
+                    self.digest.update(raw)
+                    self.terminated = raw.endswith(b'\n')
+                    obj = parse_line(self.path, self.lines, raw)
+                    if obj is not None:
+                        if obj.get('type') == HEADER and not self.header:
+                            self.header = obj
+                        yield self.lines, offset, obj
+        except OSError as e:
+            raise StreamError(self.path, self.lines, f"cannot be read: {e}") from e
+
+
+def parse_line(path: Path, n: int, raw: bytes) -> Optional[Dict[str, Any]]:
+    if not raw.strip():
+        return None
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as e:
-        raise StreamError(path, 0, f"cannot be read: {e}") from e
-    # Records end in \n and nothing else: splitlines() would also break a
-    # record at U+0085, U+2028 or U+2029, which JSON keeps raw in a string.
-    lines = text.split("\n")
-    for n, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
+        line = raw.decode('utf-8')
         if _CONFLICT_RE.match(line):
             raise StreamError(
                 path, n,
                 "a git conflict marker: resolve the merge by hand (keep "
                 "every record line both sides have), then run again",
             )
-        try:
-            obj = _loads(line)
-        except ValueError as e:
-            if n == len(lines):     # the last line, with no newline after it
-                raise StreamError(path, n, _CUT_OFF) from None
-            raise StreamError(path, n, f"not a JSON record ({e})") from None
-        if not isinstance(obj, dict):
-            raise StreamError(path, n, "not a JSON object")
-        yield n, obj
+        obj = _loads(line)
+    except ValueError as e:
+        if not raw.endswith(b'\n'):
+            raise StreamError(path, n, _CUT_OFF) from None
+        raise StreamError(path, n, f"not a JSON record ({e})") from None
+    if not isinstance(obj, dict):
+        raise StreamError(path, n, "not a JSON object")
+    return obj
 
 
 def _loads(line: str) -> Any:
@@ -159,7 +273,7 @@ def read_file(path: Path) -> Tuple[Optional[Dict[str, Any]], List[Tuple[int, Dic
     """(the header, [(line number, record), ...]) of one stream file."""
     header: Optional[Dict[str, Any]] = None
     records: List[Tuple[int, Dict[str, Any]]] = []
-    for n, obj in _lines(path):
+    for n, _offset, obj in Reader(path).records():
         if obj.get("type") == HEADER:
             if header is None:
                 header = obj
@@ -173,9 +287,9 @@ def records(base: Path) -> Iterator[Tuple[str, str, Path, int, Dict[str, Any]]]:
     line, record), run by run, file by file, line by line."""
     for user_id, run_id, directory in run_dirs(base):
         for path in stream_files(directory):
-            _header, recs = read_file(path)
-            for n, rec in recs:
-                yield user_id, run_id, path, n, rec
+            for n, _offset, rec in Reader(path).records():
+                if rec.get('type') != HEADER:
+                    yield user_id, run_id, path, n, rec
 
 
 def rewrite(path: Path,
@@ -266,6 +380,7 @@ class Writer:
                 path = self.directory / file_name(int(path.stem, 16) + 1)
                 current, newline = 0, False
             with open(path, "a", encoding="utf-8") as f:
+                before = stamp_of(os.fstat(f.fileno()))
                 if current == 0:
                     f.write(_dumps(self.header))
                 if newline:
@@ -273,4 +388,6 @@ class Writer:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+                after = stamp_of(os.fstat(f.fileno()))
+            note_append(path, before, after)
             return path

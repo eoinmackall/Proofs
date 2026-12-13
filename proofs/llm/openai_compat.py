@@ -35,7 +35,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import transport
@@ -649,6 +648,18 @@ class OpenAICompatibleBackend(Backend):
         return acc.reply()
 
 
+def _finished(call: Dict[str, Any]) -> bool:
+    """Whether an accumulated tool call is evidently complete: named, and
+    its arguments so far already a whole JSON value."""
+    if not call["name"] or not call["arguments"]:
+        return False
+    try:
+        json.loads("".join(call["arguments"]))
+    except ValueError:
+        return False
+    return True
+
+
 class _Accumulator:
     """A streamed chat completion, chunk by chunk: the text, the reasoning
     trace under the key the server sends it, the tool calls (each built
@@ -660,7 +671,14 @@ class _Accumulator:
         self.content: List[str] = []
         self.reasoning: List[str] = []
         self.reasoning_key: Optional[str] = None
+        # The tool calls, keyed in the order they started (_new_call): never
+        # by the provider's index, which _call_key maps to a key like the
+        # call's id and its position in a tool_calls array.
         self.calls: Dict[int, Dict[str, Any]] = {}
+        self._key_of_index: Dict[int, int] = {}
+        self._index_of_key: Dict[int, int] = {}
+        self._key_of_id: Dict[str, int] = {}
+        self._key_at: Dict[int, int] = {}
         self.finish_reason: Optional[str] = None
         self.usage: Dict[str, Any] = {}
         self.model: Optional[str] = None
@@ -712,14 +730,12 @@ class _Accumulator:
         for i, tc in enumerate(delta.get("tool_calls") or []):
             if not isinstance(tc, dict):
                 continue
-            index = tc.get("index") if event != "json" else None
-            if not isinstance(index, int):
-                index = i
-            call = self.calls.setdefault(index, {"id": None, "name": "",
-                                                 "arguments": []})
+            fn = tc.get("function") or {}
+            # A whole reply has no fragments: each entry is a call.
+            key = self._new_call() if event == "json" else self._call_key(i, tc, fn)
+            call = self.calls[key]
             if tc.get("id"):
                 call["id"] = str(tc["id"])
-            fn = tc.get("function") or {}
             if fn.get("name"):
                 call["name"] += str(fn["name"])
             args = fn.get("arguments")
@@ -730,11 +746,63 @@ class _Accumulator:
             self.finish_reason = choice["finish_reason"]
         return event == "json"
 
+    def _new_call(self) -> int:
+        key = len(self.calls)
+        self.calls[key] = {"id": None, "name": "", "arguments": []}
+        return key
+
+    def _call_key(self, position: int, tc: Dict[str, Any],
+                  fn: Dict[str, Any]) -> int:
+        """Which call a streamed tool-call fragment belongs to, every
+        fragment registered under its index, its id and its position in
+        the tool_calls array, so a later fragment can name its call by any
+        of them.
+
+        An index decides when there is one: a new index is a new call,
+        unless the fragment's id is that of a call begun without an index.
+        Without one (some servers, e.g. Gemini's OpenAI-compatible
+        endpoint, send each of several parallel calls as its own 1-element
+        array with no index): an id seen before continues its call, a new
+        id starts one, unless the call at its position has no id yet and
+        this fragment names no function (the id came late). With neither,
+        the fragment continues the call at its position — a name fragment
+        too, since a name may come in pieces — unless that call is
+        evidently finished: named, with arguments that already parse as
+        complete JSON. Then this is the next call."""
+        tid = str(tc.get("id") or "")
+        index = tc.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            index = None
+        key: Optional[int] = None
+        if index is not None:
+            key = self._key_of_index.get(index)
+            if (key is None and tid in self._key_of_id
+                    and self._key_of_id[tid] not in self._index_of_key):
+                key = self._key_of_id[tid]
+        elif tid and tid in self._key_of_id:
+            key = self._key_of_id[tid]
+        elif position in self._key_at:
+            here = self.calls[self._key_at[position]]
+            if tid:
+                if here["id"] is None and not fn.get("name"):
+                    key = self._key_at[position]
+            elif not (fn.get("name") and _finished(here)):
+                key = self._key_at[position]
+        if key is None:
+            key = self._new_call()
+        if index is not None and key not in self._index_of_key:
+            self._key_of_index[index] = key
+            self._index_of_key[key] = index
+        if tid:
+            self._key_of_id.setdefault(tid, key)
+        self._key_at[position] = key
+        return key
+
     def reply(self) -> Reply:
         calls = [
             ToolCall(id=c["id"] or f"call_{i}", name=c["name"],
                      arguments="".join(c["arguments"]) or "{}")
-            for i, (_index, c) in enumerate(sorted(self.calls.items()))
+            for i, (_key, c) in enumerate(sorted(self.calls.items()))
             if c["name"]
         ]
         thinking = "".join(self.reasoning)

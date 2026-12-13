@@ -5,7 +5,7 @@
     proofs new NAME                   lay out a blank conjecture, conjectures/NAME/
     proofs run DIR                    run the proof loop on DIR
     proofs verify DIR LEMMA_ID        verify one lemma [--full]
-    proofs repair path_to_refutation  repair the lemma a refutation file names
+    proofs repair DIR --lemma ID      repair one lemma [--all [--dangling]]
     proofs prune DIR                  remove refuted lemmas [--with-dependents]
     proofs migrate [DIR]              convert an older workspace to the current format
     proofs status DIR LEMMA_ID        a lemma's closure: hashes, certificates
@@ -435,31 +435,46 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "repair",
-        help="Repair the lemma a refutation file names, or every refuted lemma.",
+        help="Repair one lemma of DIR (--lemma ID), or every refuted one (--all).",
         description=(
-            "Repair the lemma a refutation file names. The refutation file "
-            "supplies the lemma's id, so no other arguments are needed. "
-            "With --all DIR, repair every lemma a refutation counts against, "
-            "cited lemmas first, each at most once. Either way the lemmas "
-            "above are then re-checked, each once everything it cites is "
-            "settled, and re-verified (re-proved if rejected) when a revised "
-            "statement broke its certificate."
+            "Repair the lemma --lemma names: re-verify it with its "
+            "refutations on the table, and re-prove it if rejected. A lemma "
+            "whose proof cites a lemma or axiom that is not there (a prune "
+            "removed it, say) is re-proved straight away. With --all, "
+            "repair every lemma a refutation counts against, cited lemmas "
+            "first, each at most once; --dangling adds every lemma citing "
+            "what is not there. Either way the lemmas above are then "
+            "re-checked, each once everything it cites is settled, and "
+            "re-verified (re-proved if rejected) when a revised statement "
+            "broke its certificate."
         ),
     )
-    p.add_argument(
-        "path",
-        metavar="path_to_refutation",
-        help="A file in conjectures/NAME/refutations/ (under the "
-             "workspace root); with --all, the conjecture DIR.",
+    p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument(
+        "--lemma",
+        metavar="ID",
+        help="The id of the lemma to repair: refuted, dangling, or one to "
+             "re-verify whatever it cites.",
     )
-    p.add_argument(
+    which.add_argument(
         "--all",
         action="store_true",
         help=(
-            "Repair every refuted lemma of the conjecture DIR, cited lemmas "
-            "first. A lemma is tried once per run: one rejected again keeps "
-            "its refutation for the next run. One citing a lemma that stays "
-            "suspended is skipped."
+            "Repair every refuted lemma of DIR, cited lemmas first. A lemma "
+            "is tried once per run: one rejected again keeps its refutation "
+            "for the next run. One citing a lemma that stays suspended is "
+            "skipped."
+        ),
+    )
+    p.add_argument(
+        "--dangling",
+        action="store_true",
+        help=(
+            "With --all: also re-prove every lemma whose proof cites a lemma "
+            "or axiom that is not there. Pull first: a result that is only "
+            "not pulled yet reads as missing, and the re-proof replaces the "
+            "proof."
         ),
     )
     _add_backend_flags(p, help_for="the re-verification")
@@ -765,68 +780,16 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
 
 
 def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if args.all:
-        _cmd_repair_all(args, parser)
-        return
-    # Resolved first: the path is relative to the current directory or
-    # absolute, and the conjecture root is found by climbing from it — a
-    # bare relative name (run inside refutations/) has no parents to climb
-    # until it is made absolute.
-    p = Path(args.path).resolve()
-    if not p.is_file():
-        parser.error(
-            f"{args.path} is not a file; expected a refutation file in "
-            f"conjectures/NAME/refutations/"
-        )
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        parser.error(f"{args.path} is not a readable refutation file: {e}")
-    if not isinstance(data, dict):
-        parser.error(f"{args.path} is not a refutation file (not a JSON object)")
-    for field in ("lemma_id",):
-        value = data.get(field)
-        if not isinstance(value, str) or not value:
-            parser.error(
-                f"{args.path} has no usable {field!r}; a refutation names "
-                f"the lemma by its id"
-            )
+    if args.dangling and not args.all:
+        parser.error("--dangling goes with --all; --lemma repairs a dangling "
+                     "lemma by itself")
+    root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     # --tools: the re-proving prover and reviser may run code, and the
     # whole repair runs inside the sandbox (tools/run_code/setup.py).
     ui = _command_ui(args)
     code = code_setup.setup_code(args, parser, args.workspace_root,
-                               conjecture=str(p.parent.parent), ui=ui)
-    rc = repair.repair_entry(
-        code=code,
-        parallel=args.parallel_lemmas,
-        verifiers=args.parallel_verifiers,
-        settings_flags=settings_mod.flag_values(args),
-        settings_file=args.settings,
-        lemmas_all=args.lemmas_all,
-        my_lemmas=args.my_lemmas,
-        tool_mode=args.tool_mode,
-        strategy=args.strategy,
-        window_size=args.window_size,
-        path=args.path,
-        user_id=args.user_id,
-        model_flags=flags.model_flags(args),
-        verbose=args.verbose,
-        parser=parser,
-        ui=ui,
-    )
-    # 0 repaired (the lemma re-verified or re-proved, and every dependent
-    # re-verified or re-proved), 1 a re-proof failed (its lemma and its
-    # dependents stay suspended), 3 a verifier gave no verdict (the server
-    # failed; nothing written for that lemma).
-    sys.exit(rc)
-
-
-def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    root = _require_conjecture_dir(args.path, args.workspace_root, parser)
-    ui = _command_ui(args)
-    code = code_setup.setup_code(args, parser, args.workspace_root,
                                  conjecture=str(root), ui=ui)
-    rc = repair.repair_all_entry(
+    common = dict(
         code=code,
         parallel=args.parallel_lemmas,
         verifiers=args.parallel_verifiers,
@@ -844,9 +807,16 @@ def _cmd_repair_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         parser=parser,
         ui=ui,
     )
-    # 0 nothing failed, 1 a lemma could not be re-proved or was refused,
-    # 3 a verifier gave no verdict (the run stopped there), 130 Ctrl-C.
-    sys.exit(rc)
+    if args.all:
+        # 0 nothing failed, 1 a lemma could not be re-proved or was
+        # refused, 3 a verifier gave no verdict (the run stopped there),
+        # 130 Ctrl-C.
+        sys.exit(repair.repair_all_entry(dangling=args.dangling, **common))
+    # 0 repaired (the lemma re-verified or re-proved, and every dependent
+    # re-verified or re-proved), 1 a re-proof failed (its lemma and its
+    # dependents stay suspended), 3 a verifier gave no verdict (the server
+    # failed; nothing written for that lemma).
+    sys.exit(repair.repair_entry(lemma_id=args.lemma.strip(), **common))
 
 
 def _cmd_prune(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

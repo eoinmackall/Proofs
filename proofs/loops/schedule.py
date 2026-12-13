@@ -133,10 +133,15 @@ def _on_sigint_workers(ctx, signum, frame) -> None:
 
 def run_workers(
     ctx, sched: DagScheduler, work: Callable[[Any, str], None],
-    workers: int, verbose: bool,
-) -> None:
+    workers: int, verbose: bool, *, dependents_of_changed: bool = False,
+    known_blocked: frozenset = frozenset(),
+) -> Set[str]:
     """work(wctx, lid) for every lemma sched hands out, on up to `workers`
-    threads; returns once every worker is out of lemmas. work decides what
+    threads; returns once every worker is out of lemmas, with the walk's
+    lemmas an outside change moved while it ran (RunState.walk_changed),
+    after one last refresh: a lemma can change after it was settled, and
+    what was concluded about it, or about what stands on it, may then no
+    longer hold. work decides what
     each outcome means for the walk — sched.stop() ends it early, letting
     the lemmas in flight finish — and lid is settled when it returns.
 
@@ -156,7 +161,24 @@ def run_workers(
     The live block (ui.live), when the command has one, is up for the walk
     alone: started here and taken down on every way out, before the
     caller logs what the walk came to — its counts, an interrupt notice —
-    which the block would cut to a line each."""
+    which the block would cut to a line each.
+
+    dependents_of_changed (verify --uncertified, repair): a lemma standing
+    on one an outside change moved is skipped too (refresh.walk_blocked),
+    and nothing is published resting on a lemma that became unusable
+    meanwhile, other than one in known_blocked, which the walk started out
+    knowing about (refresh.unusable_citation)."""
+    ctx.run.fixed_walk = set(sched.order)
+    ctx.run.walk_changed = set()
+    ctx.run.walk_dependents = dependents_of_changed
+    # Known blocked as well: a citation the walk's lemmas already lacked at
+    # the start (a lemma pruned earlier). It did not go missing meanwhile,
+    # and proofs repair --lemma may repair a lemma resting on one.
+    start = ctx.dag
+    missing = {str(c) for lid in sched.order
+               for c in (start.lemmas.get(lid) or {}).get("cited_lemmas") or ()
+               if str(c) not in start.lemmas}
+    ctx.run.walk_known_blocked = frozenset(known_blocked) | missing
     workers = max(1, min(workers, len(sched)))
     if workers > 1:
         ctx.ui.log(f"Working on up to {workers} lemma(s) at once.", verbose)
@@ -166,8 +188,15 @@ def run_workers(
             _run_serial(ctx, sched, work)
         else:
             _run_parallel(ctx, sched, work, workers)
+        ctx.refresh()
+        return set(ctx.run.walk_changed)
     finally:
         ctx.ui.close()
+        ctx.run.fixed_walk = set()
+        ctx.run.walk_changed = set()
+        ctx.run.walk_dependents = False
+        ctx.run.walk_blocked_cache = None
+        ctx.run.walk_known_blocked = frozenset()
 
 
 def _starting(wctx, lid: str) -> None:
@@ -184,8 +213,8 @@ def _run_serial(ctx, sched: DagScheduler, work: Callable[[Any, str], None]) -> N
         lid = sched.claim()
         if lid is None:
             return
-        _starting(ctx, lid)
         try:
+            _starting(ctx, lid)
             work(ctx, lid)
         except BaseException:
             sched.stop()
@@ -216,8 +245,8 @@ def _run_parallel(
                 lid = sched.claim()
                 if lid is None:
                     return
-                _starting(wctx, lid)
                 try:
+                    _starting(wctx, lid)
                     work(wctx, lid)
                 except Cancelled:
                     sched.stop()

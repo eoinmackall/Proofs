@@ -184,6 +184,7 @@ def record(
                     n += 1
         finally:
             os.remove(tmp)
+    streams.note_write(path)
     return path
 
 
@@ -202,34 +203,57 @@ def load(path: Union[str, os.PathLike]) -> Dict[str, Any]:
     for key in ("lemma_id", "hash"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise ValueError(f"{path} has no {key}")
+    # Keyed as the DAG keys lemmas, whichever reader looks (a hand edit or
+    # a merge can leave whitespace). dismiss compares two loads, so alike.
+    data["lemma_id"] = data["lemma_id"].strip()
     return data
 
 
 def load_all(
-    conjecture_dir: Union[str, os.PathLike],
+    conjecture_dir: Union[str, os.PathLike], *,
+    unchanged: Optional[Mapping[Path, Dict[str, Any]]] = None,
 ) -> List[Tuple[Path, Dict[str, Any]]]:
     """Every refutation on disk, as (path, record) pairs, oldest first (by
     date, then name). A file that cannot be read or parsed stops the load
     (StreamError, naming it), as a stream line does: skipped, a refutation
     left broken by a git conflict or a hand edit would quietly stop
     counting, and the lemma it refutes would be built on."""
-    directory = dir_for(conjecture_dir)
-    if not directory.is_dir():
-        return []
     out: List[Tuple[Path, Dict[str, Any]]] = []
-    for path in sorted(directory.glob("*.json")):
-        try:
-            out.append((path, load(path)))
-        except (OSError, ValueError) as e:
-            line = e.lineno if isinstance(e, json.JSONDecodeError) else 0
-            raise streams.StreamError(
-                path, line,
-                f"not a readable refutation file ({e}); fix it by hand (a "
-                f"git conflict, or an edit), or delete it to dismiss the "
-                f"refutation, then run again",
-            ) from None
-    out.sort(key=lambda pr: (str(pr[1].get("date") or ""), pr[0].name))
-    return out
+    for path in files(conjecture_dir):
+        if unchanged and path in unchanged:
+            out.append((path, unchanged[path]))
+            continue
+        out.append((path, load_checked(path)))
+    return in_order(out)
+
+
+def files(conjecture_dir: Union[str, os.PathLike]) -> List[Path]:
+    """The refutation files on disk. An unreadable directory raises, not
+    lists as empty: that would read as every refutation dismissed, and the
+    lemmas they suspend as usable again. (Path.glob hides such errors.)"""
+    directory = dir_for(conjecture_dir)
+    return [directory / e.name for e in streams.entries(directory)
+            if e.name.endswith('.json')]
+
+
+def load_checked(path: Path) -> Dict[str, Any]:
+    """load, with a file that cannot be read or parsed reported as a
+    StreamError naming it (load_all)."""
+    try:
+        return load(path)
+    except (OSError, ValueError) as e:
+        line = e.lineno if isinstance(e, json.JSONDecodeError) else 0
+        raise streams.StreamError(
+            path, line,
+            f"not a readable refutation file ({e}); fix it by hand (a "
+            f"git conflict, or an edit), or delete it to dismiss the "
+            f"refutation, then run again",
+        ) from None
+
+
+def in_order(refs: List[Tuple[Path, Dict[str, Any]]]) -> List[Tuple[Path, Dict[str, Any]]]:
+    """Refutations oldest first: by date, then name."""
+    return sorted(refs, key=lambda pr: (str(pr[1].get("date") or ""), pr[0].name))
 
 
 def is_counting(ref: Mapping[str, Any], current_hash: str) -> bool:
@@ -247,12 +271,16 @@ def is_counting(ref: Mapping[str, Any], current_hash: str) -> bool:
     return ref.get("hash") == current_hash
 
 
-def delete(path: Union[str, os.PathLike]) -> None:
-    """Delete one refutation file: the way a refutation is dismissed, the
-    lemma having been verified with the objection on the table and
-    accepted. A missing file is not an error: a dismissal that already
-    happened is still a dismissal.
-    """
-    p = Path(path)
-    if p.is_file():
-        p.unlink()
+def dismiss(path: Path, shown: Mapping[str, Any]) -> bool:
+    """A reused filename is not the objection put to the verifier.
+    Caller holds the workspace publication lock."""
+    try:
+        if load(path) != shown:
+            return False
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except ValueError as exc:
+        raise streams.StreamError(path, 0, str(exc)) from exc
+    streams.note_write(path)
+    return True

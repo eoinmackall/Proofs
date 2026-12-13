@@ -115,15 +115,14 @@ def find(
         merkle.normalize(pinned_statement(DISPROVE, conjecture)): "disproved",
     }
     out: List[Resolution] = []
-    for lemma_id in sorted(lemmas):
+    for lemma_id, node in lemmas.items():
         if lemma_id in suspended:
             continue
-        node = lemmas[lemma_id]
         kind = targets.get(merkle.normalize(node.get("statement", "")))
         if kind is None:
             continue
         out.append(Resolution(kind=kind, lemma_id=lemma_id))
-    return out
+    return sorted(out, key=lambda r: r.lemma_id)
 
 
 def describe(res: Resolution) -> str:

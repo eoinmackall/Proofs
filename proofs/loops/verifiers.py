@@ -269,6 +269,7 @@ class fan_out:
                 yield agent, self.run_step(self.ctx, agent)
             return
         todo = list(self.steps)
+        handed = 0
         while True:
             # The calling thread's own scope cancelled (the run stopping, a
             # superseded plan): its verifiers are cancelled with it, and
@@ -280,8 +281,21 @@ class fan_out:
                     and len(self._running) < self.workers:
                 self._start(todo.pop(0))
             with self._lock:
-                if not self._running and self._results.empty():
-                    return
+                finished = not self._running and self._results.empty()
+            if finished:
+                # A cancel landing after the check at the top of this pass
+                # makes every running worker drop its result (_worker), and
+                # nothing is left running or filed: check again before
+                # ending. And never end with a step neither handed back nor
+                # given up by a drain(): an iteration that simply ends
+                # reads as every verifier accepting.
+                cancel_mod.check(self.ctx.loop.cancel)
+                self._cancel.check()
+                if handed < len(self.steps) and not self._draining:
+                    raise Cancelled(
+                        f"{len(self.steps) - handed} verifier step(s) ended "
+                        f"with no result")
+                return
             try:
                 # A timeout, so Ctrl-C reaches the calling thread.
                 agent, ok, result = self._results.get(timeout=0.5)
@@ -290,4 +304,5 @@ class fan_out:
             cancel_mod.check(self.ctx.loop.cancel)
             if not ok:
                 raise result
+            handed += 1
             yield agent, result

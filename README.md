@@ -119,9 +119,9 @@ both conditions:
   cites, all the way down, is certified and unrefuted.
 
 The test is on the statement, so a proof committed under a renamed id
-(`conjecture_2`) counts too. A run checks at the start and on every
-commit, and stops when a DAG it started from — another
-user's pulled file among them — settles the conjecture. Editing `conjecture.md`, or a refutation or repair anywhere
+(`conjecture_2`) counts too. A run checks at the start, on every commit and when it picks up
+external changes. A proof pulled or written by another run can therefore
+stop a run already in progress. Editing `conjecture.md`, or a refutation or repair anywhere
 below the settling lemma, reopens the conjecture on its own. A DAG that
 proves both the conjecture and its negation
 settles nothing: the run warns and carries on.
@@ -554,8 +554,8 @@ One command, twelve subcommands:
 | `proofs library status DIR` | `DIR` | The index's size, and what has changed in `references/` since it was built. |
 | `proofs verify DIR LEMMA_ID [--full]` | a conjecture, a lemma id | Verifies the lemma; with `--full`, what it cites too, cited lemmas first. With `--tools ... --run-code`, re-executes the lemma's [computations](#code-tools-sage-python) first, after asking. |
 | `proofs verify DIR --uncertified` | a conjecture | Verifies every [suspended](#suspension) lemma that lacks only a certificate, cited lemmas first. |
-| `proofs repair path_to_refutation` | a refutation file | Repairs the lemma the refutation names. |
-| `proofs repair --all DIR` | a conjecture | Repairs every refuted lemma, cited lemmas first, each at most once. |
+| `proofs repair DIR --lemma ID` | a conjecture, a lemma id | Repairs the lemma: re-verifies it, and re-proves it if rejected; re-proves it straight away if its proof cites a lemma or axiom that is not there. |
+| `proofs repair DIR --all [--dangling]` | a conjecture | Repairs every refuted lemma, cited lemmas first, each at most once; with `--dangling`, also re-proves every lemma citing what is not there. |
 | `proofs prune DIR [--with-dependents]` | a conjecture directory | Removes every lemma whose refutation still counts, with its certificates and refutation files (and, with `--with-dependents`, everything citing it); compacts repaired lemmas to their current version and drops certificates that match no current hash; and clears scratch no run needs. See [Pruning](#pruning). |
 | `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts a format-2 workspace (`references.md`) to format 3 (axioms). A format-1 workspace needs proofs as of commit `3a912fd` first. See [Migrating an older workspace](#migrating-an-older-workspace). |
 | `proofs status DIR LEMMA_ID` | a conjecture, a lemma id | Lists the lemma's citation closure: each lemma's hash, stream file, valid certificates with how many times each was issued, and suspension; then whether the conjecture is settled. |
@@ -1058,14 +1058,40 @@ in the same file and a merge is only ever additions.
 | `certificates/<user_id>/<run_id>/*.jsonl` | that run (`run`, `verify`, `repair`): its acceptances | yes |
 | `computations/<user_id>/<run_id>/*.jsonl`, `code/<user_id>/<run_id>/` | that run: its code executions, and the scripts its lemmas rest on | yes |
 | `refutations/<user_id>--<run_id>--<hex>--<verifier>--<time>.json` | a stored-proof check (`verify`, `repair`, or a citation recheck); deleted when answered or pruned | yes |
-| `checkpoints/<user_id>/<run_id>/` | that user's runs: the checkpoint and the run's lock | no (gitignored) |
+| `checkpoints/<user_id>/<run_id>/`, `checkpoints/workspace.lock` | local checkpoints, run locks and the conjecture's publication lock | no (gitignored) |
 | `references/`, `library/`, `comments.md` | each user, locally (`proofs library update` writes `library/`) | no (gitignored) |
 
-Each command reads every run's streams as one complete DAG, once, when it
-starts — computing every hash, and reading every certificate and refutation
-— and works from that in-memory DAG plus its own commits: a run does not see
-what another process writes while it runs (pull, or run again, to pick that
-up). A lemma's id, `<user_id>/<run_id>/<6 hex digits>`, is drawn by the code
+Each command reads every run's streams as one DAG. **`proofs run` also
+refreshes that DAG while it runs**, lazily: between tasks and proof rounds,
+before publishing results, and before the final resolution check, never on
+a timer. A change made while every worker is in a model call is picked up
+when the first call returns. A second run in the same checkout, a pull, or
+`proofs prune` can add, change or remove lemmas and evidence. The workers
+see a complete new snapshot together; a call already in progress keeps the
+snapshot it was shown. Only the DAG and its evidence are shared, not
+plans, candidate buffers, budgets or checkpoints. Proofs never fetches
+changes from a remote itself.
+
+A refresh checks file metadata, not every lemma. For a growing stream it
+checks the old bytes before parsing only the tail. Replaced or deleted
+files, forks and external repairs can require recomputing the graph, using
+cached records from unchanged files without keeping the proofs in memory.
+`verify` and `repair` keep their scheduled work set: they refresh before
+re-proving and before writing evidence. A lemma that an outside change
+removes, re-proves, re-hashes or forks while the walk runs is skipped with
+nothing written for it (in `verify --uncertified` and `repair`, so is what
+stands on it), and the walk goes on; the command then exits 3, so run it
+again for those. So does a lemma that changes only after the walk settled
+it. A change to `conjecture.md` or the axiom inputs stops the
+command, since those prompts are fixed.
+
+On systems with `flock`, a local lock under `checkpoints/` coordinates
+publication with other writers and prune, never held over a model call.
+Git doesn't take this lock. Avoid changing active streams or pulling during
+prune; a checkout isn't an atomic edit of the whole conjecture. A malformed
+stream stops the command rather than silently dropping evidence.
+
+A lemma's id, `<user_id>/<run_id>/<6 hex digits>`, is drawn by the code
 when the candidate is proposed — by the planner, the lemma generator, the
 reviser or you at the menu — and drawn again if the run has used it before.
 It is unique everywhere without any coordination, since no other run shares
@@ -1130,13 +1156,15 @@ only the lemma's own hash. Whether everything beneath a lemma is sound is
 closure. A citation cycle leaves the lemmas in it, and those citing their way
 up to it, with no hash at all.
 The computations are each script's hash and the output recorded for it
-(see [Code tools](#code-tools-sage-python)). Hashes are never stored:
-everyone who has the same files computes the same hashes.
+(see [Code tools](#code-tools-sage-python)). The current Merkle hash is
+computed, not read from a lemma record: everyone who has the same files
+computes the same hashes.
 
 A **certificate** (`proofs/core/certificates.py`) records an acceptance: one
 record in the accepting run's certificate stream holding the lemma's id,
-its hash at the time, the verifier's `user_id`, the model and the date. A
-run writes one whenever all three verifiers accept a proof (all four, for a
+its Merkle hash at the time, the verifier's `user_id`, the model and the date.
+`proofs status` shows the current proof's writer and location. A run
+writes a certificate whenever all three verifiers accept a proof (all four, for a
 proof with computations), the prover's or the operator's. `proofs verify`
 writes one for each lemma it accepts. Every acceptance is a record of its
 own; `proofs prune` merges duplicates (same lemma, hash, verifier and
@@ -1176,7 +1204,9 @@ a settling proof's dependencies remains an explicit `proofs verify DIR LEMMA_ID 
 A **refutation** (`proofs/core/refutations.py`) records a rejection by `proofs
 verify`, `proofs repair`, or a citation recheck: one file per rejection, holding the lemma's
 id and hash, the verifier, the model, the date, the verifier's
-justification, and the stream file holding the version it rejects. A rejection of a *proposed* proof inside `proofs run` is feedback to the reviser, not a refutation. A refutation *counts* while its hash
+justification, and the stream file holding the version it rejects at the time. That path
+is historical: use `proofs status` to find the current record after a move.
+A rejection of a *proposed* proof inside `proofs run` is feedback to the reviser, not a refutation. A refutation *counts* while its hash
 matches the lemma's current hash. When the lemma changes, the refutation
 goes stale but is kept, and its justification is shown to the verifiers
 the next time the lemma is verified, so a known objection is not
@@ -1235,9 +1265,9 @@ first three kinds hold, as far as the proofs allow.
   stops it. The log has a line per lemma verified and counts otherwise,
   and the exit code is 0 when nothing was rejected, 1 when something was,
   and 3 on a missing verdict.
-- **`proofs repair path_to_refutation`** first re-verifies the lemma the
-  refutation names, with the objection in front of the verifiers. If the
-  proof is accepted, the refutation is dismissed and the repair stops.
+- **`proofs repair DIR --lemma ID`** first re-verifies the lemma, with its
+  refutations in front of the verifiers. If the proof is accepted, the
+  refutations are dismissed and the repair stops.
   Otherwise the lemma is re-proved through the same prover, verifier and
   reviser loop as `proofs run`, the prover first shown the stored proof and
   the rejection, and the new proof is committed as a reproof under the same
@@ -1257,7 +1287,13 @@ first three kinds hold, as far as the proofs allow.
   reproof would supersede only one of its versions: if one of them is
   certified, `proofs prune` resolves the fork; otherwise delete all but one
   version by hand (the message names where they are), then repair.
-- **`proofs repair --all DIR`** repairs every lemma a refutation counts
+  A *dangling* lemma — its proof cites a lemma or axiom that is not there,
+  as after `proofs prune` removes something it cites — is not
+  re-verified (no verifier can check a step against a statement it is not
+  shown): it goes straight to the re-proof, the prover told which results
+  are missing. If what it cites is only not pulled yet, pull instead: the
+  re-proof replaces its proof.
+- **`proofs repair DIR --all`** repairs every lemma a refutation counts
   against, each as above, cited lemmas first, and re-checks the lemmas
   above them in the same walk: a lemma citing two refuted lemmas is
   re-checked once, after both, against their final statements. The refuted
@@ -1270,7 +1306,9 @@ first three kinds hold, as far as the proofs allow.
   verdict stops the run. The log ends with counts (repaired, failed,
   skipped, not reached) and the suspension line; the exit code is 0 when
   nothing failed, 1 when a lemma could not be re-proved, 3 on a missing
-  verdict.
+  verdict. With **`--dangling`** it also re-proves every dangling lemma, as
+  `--lemma` would, in the same walk. Opt-in, since a result that is only
+  not pulled yet reads as missing too.
 - **Parallelism.** `proofs verify` and `proofs repair` take the same two
   flags as `proofs run`. `--parallel N` works on up to N lemmas of a walk
   at once (`verify --full`, `verify --uncertified`, and the refuted lemmas
@@ -1297,8 +1335,10 @@ The streams only grow; **`proofs prune DIR [--with-dependents]`** is their
 garbage collector. A lemma whose refutation still counts — the proof in the
 files is the one a verification rejected, and no repair has replaced it — is
 removed: every record of it (original and reproofs), every certificate of
-it, and its refutation files. The lemmas citing it stay, suspended, so
-`proofs repair` can still revive them; `--with-dependents` removes them too,
+it, and its refutation files. The lemmas citing it stay, suspended: those
+citing it directly are dangling, and `proofs repair DIR --all --dangling`
+(or `--lemma ID`, one at a time) re-proves them without it, the lemmas
+above coming back with them; `--with-dependents` removes them too,
 transitively (including the citers of a lemma an earlier prune removed).
 Prune also shrinks the streams. A repaired lemma's current version is
 rewritten in place, in the same file, as a plain lemma record — the file's
@@ -1498,6 +1538,7 @@ proofs/
     startup.py         # proofs run: flags, the backend, the run, then the workers
     streams.py         # the append-only JSONL streams: writing, reading, rewriting (prune)
     dag.py             # building the DAG from every run's streams, committing lemmas to yours
+    refresh.py         # file index, incremental refresh and publication of shared snapshots
     checkpoint.py      # runs (ids, locks) and their checkpoints
     interrupts.py      # Ctrl-C: commit sections, the checkpoint on the way out
     cancel.py          # cancellation scopes: how a stop reaches the calls, waits and scripts in flight
@@ -1510,7 +1551,7 @@ proofs/
     prune.py, status.py  # proofs prune, proofs status
     migrate.py         # proofs migrate: the command (format 2 to 3)
     migrate_axioms.py  # proofs migrate: format 2's references.md to axioms (format 3)
-    locking.py         # the run lock
+    locking.py         # run and conjecture publication locks
   workspace/
     config.py          # the user's global config (~/.config/proofs/config): user.id, user.name, user.email
     settings.py        # the run's settings: defaults, the --settings file, flags (run.*, tools.*, llm.*)
@@ -1714,8 +1755,12 @@ A lemma record stores exactly:
 
 Who wrote a version is the header of the stream it is in; which model, its `model`. The DAG built at
 startup keeps every lemma's statement, its hashes, citations and where its
-current version is — not the proofs, which are read from the stream when a
-prompt needs one. Only the statement, the proof, the cited statements and
+current version is — not the proofs. A prompt reads a proof directly at
+its byte offset and checks the id and proof hash. If the record has
+moved (a prune, a pull), the streams are scanned again under the publication
+lock, so a prune in progress is waited for; a proof no longer on disk stops
+the read.
+Only the statement, the proof, the cited statements and
 the computations go into the [Merkle hash](#certificates-and-the-merkle-hash).
 
 Prompt files are read only from the package (`proofs/agents/`); a

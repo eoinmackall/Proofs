@@ -588,18 +588,27 @@ def lemmas_relied_on(summary: str) -> Optional[List[str]]:
 
 def _split_inline_thinking(content: str, thinking: str) -> Tuple[str, str]:
     """Recover (content, thinking) when the model inlined its reasoning
-    instead of separating it: in <think>...</think>, or — when the chat
-    template opened <think> in the prompt and the server ran without a
-    reasoning parser — as everything before a closing </think> that has
-    no opening tag."""
+    instead of separating it. The thinking is everything strip_thinking
+    takes out of the content, in order: what comes before a closing
+    </think> that has no opening tag (the chat template opened <think> in
+    the prompt and the server ran without a reasoning parser), every
+    <think>...</think> block, and an unclosed <think> and all after it —
+    a reply cut off mid-thought, whose trace is what a compaction rescue
+    resumes from."""
     if thinking or ("\u003cthink\u003e" not in content
                     and "\u003c/think\u003e" not in content):
         return content, thinking
-    m = re.search(r"\u003cthink\u003e(.*?)\u003c/think\u003e", content, re.DOTALL)
-    if m:
-        thinking = m.group(1).strip()
-    elif "\u003c/think\u003e" in content and "\u003cthink\u003e" not in content:
-        thinking = content.rsplit("\u003c/think\u003e", 1)[0].strip()
+    parts: List[str] = []
+    rest = content
+    first_open, first_close = rest.find("\u003cthink\u003e"), rest.find("\u003c/think\u003e")
+    if first_close != -1 and (first_open == -1 or first_close < first_open):
+        parts.append(rest[:first_close])
+        rest = rest[first_close + len("\u003c/think\u003e"):]
+    parts += re.findall(r"\u003cthink\u003e(.*?)\u003c/think\u003e", rest, re.DOTALL)
+    tail = re.sub(r"\u003cthink\u003e.*?\u003c/think\u003e", "", rest, flags=re.DOTALL)
+    if "\u003cthink\u003e" in tail:
+        parts.append(tail.split("\u003cthink\u003e", 1)[1])
+    thinking = "\n\n".join(p.strip() for p in parts if p.strip())
     return strip_thinking(content).strip(), thinking
 
 

@@ -7,7 +7,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..core import audits, certificates
 from ..core.audits import Check
-from ..core.dag import Dag, writer
+from ..core.dag import Dag, RecordMissing, writer
+from ..core.refresh import publish
 from ..core.interrupts import _commit_section
 from ..validity.steps import verifier_steps
 from .reasoning import (
@@ -49,9 +50,13 @@ def _review_one(ctx, dag: Dag, check: Check, checkpoint: Callable[[], None],
                     and _same_model(ctx, VERIFIER_ROLE, v["model"], v["requested"])]
             check["verdicts"] = kept
 
+            # Each verdict is recorded in a commit section of its own (no
+            # Ctrl-C half-way through), and the check's verdicts saved
+            # together, in one checkpoint write, when review_stored ends
+            # (flush, in a section of its own as well).
             def progress(agent: str, decision: str, why: str,
                          kept: list = kept) -> None:
-                with _commit_section(ctx):  # the received verdict and its checkpoint belong together
+                with _commit_section(ctx):
                     model = _recorded_model(ctx, VERIFIER_ROLE)
                     kept.append({"agent": agent, "model": model,
                                  "requested": _requested_model(ctx, VERIFIER_ROLE),
@@ -60,13 +65,16 @@ def _review_one(ctx, dag: Dag, check: Check, checkpoint: Callable[[], None],
                         check.update(outcome="rejected", justification=why, model=model)
                     elif steps <= {v["agent"] for v in kept}:
                         check.update(outcome="accepted", model=model)
+
+            def flush() -> None:
+                with _commit_section(ctx):
                     checkpoint()
 
             try:
                 return review_stored(
                     ctx, dag, dag.axioms, lid, conjecture, verifier_sys, verbose, on_file,
                     accepted=[v["agent"] for v in kept], on_verdict=progress,
-                    should_stop=interrupted,
+                    on_flush=flush, should_stop=interrupted,
                 )
             except VerifierFailover as e:
                 ctx.ui.log(
@@ -84,7 +92,9 @@ def run_checks(ctx, state: dict[str, Any], save: Callable[[dict[str, Any]], None
                should_stop: Optional[Callable[[], bool]]) -> bool:
     """Return True to commit, False to pause without losing this stage.
     Sample against one snapshot, check the latest suspension before each
-    review. No DAG lock is held across a model call."""
+    review (a refresh: another process may have refuted or pruned a
+    citation while the parent was verified). No DAG lock is held across a
+    model call."""
     lids = list(dict.fromkeys(node["cited_lemmas"]))
     last_suspension, blocked = None, False
 
@@ -92,14 +102,14 @@ def run_checks(ctx, state: dict[str, Any], save: Callable[[dict[str, Any]], None
         nonlocal last_suspension, blocked
         current = dag.suspension()
         if current is not last_suspension:
-            blocked = any(lid in current for lid in lids)
+            blocked = any(lid not in dag.lemmas or lid in current for lid in lids)
             last_suspension = current
         return blocked
 
     def interrupted() -> bool:
         return bool(should_stop and should_stop()) or suspended(ctx.dag)
 
-    dag = ctx.dag
+    dag = ctx.refresh()
     if state.get("stage") != "citations" or state.get("audit_hash") != parent_hash:
         base = ctx.settings.citation_recheck_base
         checks = [] if suspended(dag) else [
@@ -108,23 +118,34 @@ def run_checks(ctx, state: dict[str, Any], save: Callable[[dict[str, Any]], None
         state.update(stage="citations", audit_hash=parent_hash, checks=checks)
         save(state)  # even an empty selection is a decision, not a reroll
     checks = state["checks"]
-    for i, check in enumerate(checks):
-        dag = ctx.dag
+    i = 0
+    while i < len(checks):
+        check = checks[i]
+        dag = ctx.refresh()
         if check.get("outcome") == "rejected" or suspended(dag):
             break
         lid = check["lemma_id"]
-        if dag.hash(lid) != check["hash"]:
+        if dag.hashes.get(lid) != check["hash"]:
             # The selection stands, but a review of a previous version
             # cannot be used to certify this one.
             checks[i] = check = _pending(dag, lid)
             save(state)
         if check.get("outcome") == "accepted":
+            i += 1
             continue
         if should_stop and should_stop():
             return False
         ctx.ui.log(f"Rechecking citation {lid} of {state['lemma_id']}.", verbose)
-        outcome, why = _review_one(ctx, dag, check, lambda: save(state), conjecture,
-                                   verifier_sys, verbose, interrupted)
+        try:
+            outcome, why = _review_one(ctx, dag, check, lambda: save(state), conjecture,
+                                       verifier_sys, verbose, interrupted)
+        except RecordMissing:
+            # A prune or a pull took the citation's version away mid-check.
+            # Look again against the new snapshot; a record missing with
+            # nothing changed is a real error.
+            if ctx.refresh() is dag:
+                raise
+            continue
         if outcome == "rejected":
             break  # including a rejection received while the run was stopping
         if outcome == "no_verdict":
@@ -132,6 +153,7 @@ def run_checks(ctx, state: dict[str, Any], save: Callable[[dict[str, Any]], None
                 break
             ctx.ui.log(f"Citation {lid} is still pending ({why}); resume this run to retry.")
             return False
+        i += 1
     return True
 
 
@@ -155,8 +177,7 @@ def recover_checks(ctx, flights: Iterable[Optional[Mapping[str, Any]]], *,
     abandoned = [c for f in pending for c in f.get("abandoned_checks", ()) if _unwritten(c)]
     if not staged and not abandoned:
         return
-    with _commit_section(ctx), ctx.run.dag_lock:
-        dag = ctx.dag
+    with _commit_section(ctx), publish(ctx) as dag:
         abandoned = [c for c in abandoned if c["lemma_id"] in dag.lemmas]
         keys = {c["check_id"] for c in (*staged, *abandoned)}
         existing = {c["check_id"] for c in dag.certificates if c.get("check_id") in keys}
@@ -168,9 +189,8 @@ def recover_checks(ctx, flights: Iterable[Optional[Mapping[str, Any]]], *,
         if not checks:
             return
         try:
-            evidence = audits.write_checks(ctx, dag, checks, writer(ctx, certificates.DIR_NAME),
-                                           existing=existing)
-            ctx.run.dag = dag.with_evidence(evidence)
+            audits.write_checks(ctx, dag, checks, writer(ctx, certificates.DIR_NAME),
+                                existing=existing)
         except OSError as exc:
             raise audits.CitationCommitError(str(exc)) from exc
         for c in checks:

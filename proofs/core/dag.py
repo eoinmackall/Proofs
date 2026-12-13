@@ -52,9 +52,9 @@ same way (_resolve):
     reported on every load until a person deletes all but one version.
     proofs prune leaves it alone.
 
-Every command builds the DAG once, when it starts (Dag.load), and works from
-it and its own commits: what another process writes in the meantime is not
-seen. The in-memory DAG keeps every lemma's current version without its
+A command reads a snapshot of all runs. Long-lived commands also refresh
+it from the streams (refresh.py), publishing a new snapshot under the same
+lock as their own commits. The DAG keeps every lemma's current version without its
 proof — the statement and its hash, the proof's hash, the citations, the
 computations, who wrote it, where — and every lemma's Merkle hash, computed
 at load; a proof is read back from its stream file when one is needed. Who
@@ -69,13 +69,12 @@ import json
 import os
 import secrets
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..loops.reasoning import VERIFIER_ROLE, _recorded_model
 from ..tools.run_code import computations
 from ..workspace import config
-from .. import axioms as axioms_mod
-from . import audits, certificates, citations, merkle, refutations, resolution, streams, suspension
+from . import audits, certificates, citations, locking, merkle, refutations, resolution, streams, suspension
 
 DIR_NAME = "dags"
 LEMMA = "lemma"
@@ -84,10 +83,20 @@ REPROOF = "reproof"
 # What a lemma version keeps in memory besides its statement and citations.
 _KEPT = ("statement", "cited_lemmas", "cited_axioms", "code", "proved_at")
 
+class RecordMissing(streams.StreamError):
+    """Dag.read: a version of this snapshot is no longer in the streams (a
+    prune or a pull moved it away). Not a malformed stream: the caller may
+    refresh and treat the lemma as changed from outside."""
+
+    def __init__(self, path: Path, line: int, message: str, lemma_id: str) -> None:
+        super().__init__(path, line, message)
+        self.lemma_id = lemma_id
+
+
 # Dag.proofs, when a proof is no longer where the DAG read it.
 _CHANGED = (
-    "the proof of {} is not in this file as it was when this command "
-    "started: the file has changed since (a proofs prune, or a git pull). "
+    "the version of {} in this snapshot cannot be found "
+    "after a file change (a proofs prune, or a git pull). "
     "Nothing was checked against it; run the command again"
 )
 
@@ -136,8 +145,14 @@ def _relative(path: Path, root: Path) -> str:
         return str(path)
 
 
+def _record_id(record: Dict[str, Any]) -> str:
+    """A record's lemma id as the DAG keys it: whitespace stripped."""
+    return str(record.get("id") or "").strip()
+
+
 def _version(record: Dict[str, Any], path: Path, line: int, prover: str,
-             run_id: str, root: Path, file: Optional[str] = None) -> Dict[str, Any]:
+             run_id: str, root: Path, file: Optional[str] = None,
+             offset: Optional[int] = None) -> Dict[str, Any]:
     """One lemma version as memory keeps it: the record without its proof,
     with the hashes of its texts and where it is (file, path relative to
     root, when the caller already has it). Its version hash is computed
@@ -149,7 +164,10 @@ def _version(record: Dict[str, Any], path: Path, line: int, prover: str,
     node["statement"] = str(record.get("statement") or "")
     node["statement_hash"] = merkle.normalized_hash(node["statement"])
     node["proof_hash"] = merkle.normalized_hash(str(record.get("proof") or ""))
-    node["id"] = str(record.get("id") or "")
+    node["id"] = _record_id(record)
+    if not node["id"]:
+        raise streams.StreamError(path, line, "a lemma record with no id")
+    node["offset"] = offset
     node["type"] = record.get("type")
     node["supersedes"] = record.get("supersedes")
     node["prover"] = prover
@@ -157,6 +175,20 @@ def _version(record: Dict[str, Any], path: Path, line: int, prover: str,
     node["file"] = file if file is not None else _relative(path, root)
     node["line"] = line
     return node
+
+
+def read_versions(root: Path, reader: streams.Reader, previous: Optional[streams.Reader] = None,
+                  edit: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+                  *, trusted: bool = False):
+    """Proof-free versions with the writer from the header, not the
+    lemma id (a repair may have a different author) or a moved path."""
+    path = reader.path
+    rel = _relative(path, root)
+    for line, offset, rec in reader.records(previous, trusted=trusted):
+        if rec.get('type') in (LEMMA, REPROOF):
+            user = reader.header.get(config.USER_ID_KEY) or path.parent.parent.name
+            run = reader.header.get('run_id') or path.parent.name
+            yield _version(edit(rec) if edit else rec, path, line, user, run, root, rel, offset)
 
 
 def version_of(node: Dict[str, Any]) -> str:
@@ -263,9 +295,7 @@ def _settle(lemmas: Dict[str, Dict[str, Any]],
 
 
 class Dag:
-    """The in-memory DAG a command works from: built once, from the streams
-    as they stand when it starts (Dag.load), and changed only by the
-    command's own commits.
+    """One in-memory snapshot of every run's streams.
 
     lemmas maps each lemma id to its current version (see _version);
     hashes each id to its Merkle hash (None for a lemma of a citation
@@ -304,10 +334,14 @@ class Dag:
         # versions state different things.
         self.forked: Dict[str, List[str]] = dict(forked or {})
         self.conflicts: Dict[str, List[str]] = dict(conflicts or {})
+        # A future append can fill a gap in a losing fork candidate too,
+        # whose citations are not in the current version's reverse index.
+        self.fork_missing: Set[str] = set()
         # Only populated for a certificate written just before a crash that
         # prevented its new lemma being appended. Not a second index of the DAG.
         self._orphan_certs: Dict[str, List[Dict[str, Any]]] = {}
         self._suspension: Optional[suspension.Suspension] = None
+        self._axiom_ids: Optional[FrozenSet[str]] = None
         self._tree: Optional[merkle.Merkle] = None
         self._cited_by: Optional[Dict[str, List[str]]] = None
         self._depth: Optional[Dict[str, int]] = None
@@ -318,7 +352,14 @@ class Dag:
         """Read every run's dags/ and certificates/ streams, the
         refutations and axioms.toml, resolve each lemma's current
         version, and hash every lemma."""
-        return cls.from_files(Path(ctx.paths.conjecture_root), load_axioms(ctx))
+        # One-shot readers also need a consistent inventory if a file is
+        # replaced during their load. They don't retain the stream index
+        # or create a lock file (status and export are read-only), but they
+        # wait on an existing one: never half of a prune.
+        from .refresh import StreamIndex
+        root = Path(ctx.paths.conjecture_root)
+        with locking.workspace(root, write=False, create=False):
+            return StreamIndex(root).update(None, local=False, fixed_walk=set())
 
     @classmethod
     def from_files(cls, root: Path, axioms: List[Dict[str, Any]],
@@ -328,22 +369,21 @@ class Dag:
         reads them from axioms.toml). edit, when given, is applied to every
         lemma record as it is read: proofs migrate builds the DAG a format-2
         workspace had, to check its own result against it."""
+        def nodes():
+            for _, _, directory in streams.run_dirs(root / DIR_NAME):
+                for path in streams.stream_files(directory):
+                    yield from read_versions(root, streams.Reader(path), edit=edit)
+        return cls.from_records(root, axioms, nodes(), certificates.load_all(root),
+                                refutations.load_all(root))
+
+    @classmethod
+    def from_records(cls, root, axioms, nodes, certs, refs, *, shared=False) -> "Dag":
+        """Cold load and reconciliation use exactly the same fork, cycle
+        and evidence rules. On a rebuild, nodes from unchanged files may
+        still belong to a reader's old snapshot."""
         versions: Dict[str, List[Dict[str, Any]]] = {}
-        files: Dict[Path, str] = {}
-        for user_id, run_id, path, line, rec in streams.records(root / DIR_NAME):
-            if rec.get("type") not in (LEMMA, REPROOF):
-                continue
-            if edit is not None:
-                rec = edit(rec)
-            lid = str(rec.get("id") or "").strip()
-            if not lid:
-                raise streams.StreamError(path, line, "a lemma record with no id")
-            if path not in files:
-                files[path] = _relative(path, root)
-            versions.setdefault(lid, []).append(
-                _version(rec, path, line, user_id, run_id, root, files[path]))
-        certs = certificates.load_all(root)
-        refs = refutations.load_all(root)
+        for node in nodes:
+            versions.setdefault(node['id'], []).append(node)
 
         lemmas, forked, conflicts, ranked = _resolve(versions, axioms, certs)
         hashes = _settle(lemmas, ranked, axioms)
@@ -360,6 +400,9 @@ class Dag:
             )
         dag = cls(lemmas, hashes, axioms, certs, refs, root, warnings,
                   forked, conflicts)
+        dag.fork_missing = {c for candidates in ranked.values() for node in candidates
+                            for c in node['cited_lemmas'] if c not in lemmas}
+        counts: Dict[str, int] = {}
         for cert in certs:
             lid = cert.get("lemma_id")
             if not isinstance(lid, str):
@@ -367,8 +410,14 @@ class Dag:
             if lid not in lemmas:
                 dag._orphan_certs.setdefault(lid, []).append(cert)
             elif certificates.is_valid(cert, hashes[lid]):
-                node = lemmas[lid]
-                node['verified_count'] = node.get('verified_count', 0) + certificates.count(cert)
+                counts[lid] = counts.get(lid, 0) + certificates.count(cert)
+        for lid, node in lemmas.items():
+            count = counts.get(lid, 0)
+            if count != node.get('verified_count', 0):
+                if shared:
+                    lemmas[lid] = dict(node, verified_count=count)
+                else:
+                    node['verified_count'] = count
         return dag
 
     def _replace(self, susp: Optional["suspension.Suspension"] = None,
@@ -391,7 +440,10 @@ class Dag:
         fields.update(changes)
         dag = Dag(**fields)
         dag._orphan_certs = self._orphan_certs
+        dag.fork_missing = self.fork_missing
         dag._suspension = susp
+        if "axioms" not in changes:
+            dag._axiom_ids = self._axiom_ids
         if "lemmas" in changes:
             dag._cited_by, dag._depth, dag._ancestry = cited_by, depth, ancestry
         else:
@@ -407,9 +459,22 @@ class Dag:
             self._suspension = suspension.compute(
                 self.lemmas, self.hashes, self.certificates,
                 [ref for _path, ref in self.refutations], self.conflicts,
-                citers=self.cited_by_map(),
+                citers=self.cited_by_map(), axiom_ids=self.axiom_ids(),
             )
         return self._suspension
+
+    def axiom_ids(self) -> FrozenSet[str]:
+        """The ids axioms.toml defines (suspension.axiom_ids), built once
+        for this snapshot and carried to the Dags its commits make."""
+        if self._axiom_ids is None:
+            self._axiom_ids = suspension.axiom_ids(self.axioms)
+        return self._axiom_ids
+
+    def missing_citations(self, node: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+        """The lemma ids and axiom ids node cites that this DAG does not
+        hold (suspension.missing_citations): a dangling citation, which
+        suspends the lemma whatever its certificates."""
+        return suspension.missing_citations(node, self.lemmas, self.axiom_ids())
 
     def cited_by_map(self) -> Dict[str, List[str]]:
         """Every cited id, with the lemmas citing it (citations.py), built
@@ -485,41 +550,62 @@ class Dag:
     def read(self, lemma_ids: Iterable[str],
              fields: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """The given fields of the stream records of the lemmas' current
-        versions — what memory does not keep, such as "proof" or "model" —
-        read back from their stream files, each file read once: each lemma
-        id maps to its fields, a field the record does not have as None.
-
-        A lemma's current version is found by its id and its proof hash,
-        so its proof is read and hashed whatever fields are asked for.
-
-        Each proof is checked against the hash the DAG holds for it: the
-        files may have changed since the DAG was read (a proofs prune, a git
-        pull), and a proof that is not the one hashed must never be shown
-        to a verifier, whose verdict is recorded against that hash. A record
-        moved within its file (a prune compacted the file) is found by its
-        id and proof hash; one no longer in the file at all stops the
-        command (StreamError)."""
-        lemma_ids = list(lemma_ids)
+        versions. Seek straight to each record. A path and offset are only
+        hints: a record is taken only when its id and proof hash match. On
+        a move (a prune, a pull) the streams are scanned again under the
+        workspace lock, so a prune in progress is waited for, not raced."""
         by_file: Dict[str, List[str]] = {}
         for lid in lemma_ids:
-            by_file.setdefault(self.lemmas[lid]["file"], []).append(lid)
+            by_file.setdefault(self.lemmas[lid]['file'], []).append(lid)
         out: Dict[str, Dict[str, Any]] = {}
+        missing: Set[str] = set()
+
+        def take(lid, rec):
+            if not rec or rec.get('type') not in (LEMMA, REPROOF) or _record_id(rec) != lid:
+                return False
+            proof = str(rec.get('proof') or '')
+            if merkle.normalized_hash(proof) != self.lemmas[lid]['proof_hash']:
+                return False
+            out[lid] = {k: proof if k == 'proof' else rec.get(k) for k in fields}
+            return True
+
         for rel, lids in by_file.items():
             path = self.root / rel
-            if not path.is_file():
-                raise streams.StreamError(path, 0, _CHANGED.format(lids[0]))
-            _header, recs = streams.read_file(path)
-            want = {lid: self.lemmas[lid]["proof_hash"] for lid in lids}
-            for _n, rec in recs:
-                lid = str(rec.get("id") or "")
-                if lid in want and lid not in out:
-                    text = str(rec.get("proof") or "")
-                    if merkle.normalized_hash(text) == want[lid]:
-                        out[lid] = {f: text if f == "proof" else rec.get(f) for f in fields}
-            for lid in lids:
-                if lid not in out:
-                    raise streams.StreamError(
-                        path, self.lemmas[lid]["line"], _CHANGED.format(lid))
+            try:
+                with path.open('rb') as f:
+                    for lid in lids:
+                        node = self.lemmas[lid]
+                        offset = node.get('offset')
+                        if offset is not None:
+                            f.seek(offset)
+                            try:
+                                rec = streams.parse_line(path, node['line'], f.readline())
+                            except streams.StreamError:
+                                # An old offset can point inside a line. A
+                                # real parse error is reported by the rescan.
+                                rec = None
+                            if take(lid, rec):
+                                continue
+                        missing.add(lid)
+            except FileNotFoundError:
+                missing.update(lids)
+            except OSError as exc:
+                raise streams.StreamError(path, 0, f'cannot be read: {exc}') from exc
+        if missing:
+            try:
+                with locking.workspace(self.root, write=False):
+                    for _, _, _path, _line, rec in streams.records(self.root / DIR_NAME):
+                        rid = _record_id(rec)
+                        if rid in missing and take(rid, rec):
+                            missing.remove(rid)
+                            if not missing:
+                                break
+            except OSError as exc:
+                raise streams.StreamError(self.root / DIR_NAME, 0, f'cannot be read: {exc}') from exc
+        if missing:
+            lid = min(missing)
+            node = self.lemmas[lid]
+            raise RecordMissing(self.root / node['file'], node['line'], _CHANGED.format(lid), lid)
         return out
 
     def proof(self, lemma_id: str) -> str:
@@ -527,36 +613,51 @@ class Dag:
 
     # -- the command's own changes ------------------------------------------
 
-    def with_version(self, record: Dict[str, Any], path: Path, line: int,
-                     prover: str, run_id: str, evidence: Optional[audits.Evidence] = None) -> "Dag":
-        """This DAG with a version just committed — a new lemma, or a
-        reproof — as the current version of its id. The hashes that can
-        move are recomputed, each on its own (merkle.py): the lemma's own,
-        and those of the lemmas citing it if it changed its statement.
-
-        There is no cycle check. A reproof cannot make a cycle: the prover
-        cannot cite a suspended lemma, and the lemma it re-proves and
-        everything citing it are suspended. One that breaks a cycle takes
-        effect at the next load, whose cycle pass hashes the lemmas above
-        it again; until then they keep no hash.
-
-        A new lemma changes no other lemma's suspension — nothing cites it
-        yet — so the suspension is carried over with the lemma's own status
-        added (suspension.with_lemma), not recomputed. After a reproof it is
-        recomputed when next asked for.
-
-        Who cites whom, once built, is carried over: the lists of the
-        lemmas the version stopped or started citing are replaced, every
-        other list is shared."""
-        node = _version(record, path, line, prover, run_id, self.root)
-        lid = node['id']
+    def with_node(self, node: Dict[str, Any], evidence: audits.Evidence) -> "Dag":
         # Apply counts into the same private map that receives the version.
         lemmas = dict(self.lemmas)
-        evidence = evidence or audits.Evidence()
         updated = self.with_evidence(evidence, lemmas)
-        own = [*self._orphan_certs.get(lid, ()),
-               *(c for c in evidence.certificates if c['lemma_id'] == lid)]
+        own = updated._orphan_certs.get(node['id'], [])
         return updated._install_version(lemmas, node, own)
+
+    def with_additions(self, nodes: List[Dict[str, Any]], evidence: audits.Evidence) -> "Dag":
+        """Many new ids, none cited by the old DAG. Only this batch can
+        contain a new cycle. Process it in dependency order so a cycle in
+        either graph also blocks new citers, regardless of file order."""
+        added = {node['id']: node for node in nodes}
+        citers = citations.build_cited_by(added)
+        order = citations.dependency_order(added, citers)
+        lemmas = dict(self.lemmas)
+        updated = self.with_evidence(evidence, lemmas)
+        lemmas.update(added)
+        tree = merkle.Merkle(lemmas, self.axioms, clean=True)
+        hashes = dict(self.hashes)
+        hashes.update(dict.fromkeys(added))  # cycles and everything above them
+        for lid in order:
+            node = added[lid]
+            if not any(c in lemmas and hashes[c] is None for c in node['cited_lemmas']):
+                hashes[lid] = tree.node_hash(node, clean=True)
+        susp = updated._suspension
+        axiom_ids = self.axiom_ids()
+        for lid, node in added.items():
+            node['verified_count'] = sum(certificates.count(c)
+                for c in updated._orphan_certs.get(lid, ()) if certificates.is_valid(c, hashes[lid]))
+            # The old suspension stands only while every new lemma is
+            # usable: certified, citing nothing suspended, and citing
+            # nothing that is not there (in the old DAG or this batch).
+            if susp is not None and (
+                    not node['verified_count']
+                    or any(c in susp for c in node['cited_lemmas'])
+                    or any(suspension.missing_citations(node, lemmas, axiom_ids))):
+                susp = None
+        if susp is not None and any(ref['lemma_id'] in added for _, ref in updated.refutations):
+            susp = None
+        combined = dict(self.cited_by_map())
+        for lid, new in citers.items():
+            combined[lid] = [*combined.get(lid, ()), *new]
+        result = updated._replace(susp, combined, lemmas=lemmas, hashes=hashes)
+        result._orphan_certs = {k: v for k, v in updated._orphan_certs.items() if k not in added}
+        return result
 
     def _install_version(self, lemmas: Dict[str, Dict[str, Any]], node: Dict[str, Any],
                          own: List[Dict[str, Any]]) -> "Dag":
@@ -583,16 +684,19 @@ class Dag:
                     own,
                     [r for _p, r in self.refutations
                      if str(r.get("lemma_id") or "").strip() == lid],
-                    self.conflicts,
+                    self.conflicts, lemmas=lemmas, axiom_ids=self.axiom_ids(),
                 )
             # Nothing cites a new lemma: its depth and ancestry are its
-            # own, and no other lemma's moves.
-            depth = ancestry = None
-            if self._depth is not None:
-                depth = dict(self._depth)
-                depth[lid] = citations.depth_of(lemmas, depth, node)
-            if self._ancestry is not None:
-                ancestry = self._ancestry.with_lemma(lemmas, node)
+            # own, and no other lemma's moves. One citing a cycle (no hash,
+            # possible for a pulled lemma) has neither, as on a cold load,
+            # where dependency_order leaves it out.
+            depth, ancestry = self._depth, self._ancestry
+            if hashes[lid] is not None:
+                if depth is not None:
+                    depth = dict(depth)
+                    depth[lid] = citations.depth_of(lemmas, depth, node)
+                if ancestry is not None:
+                    ancestry = ancestry.with_lemma(lemmas, node)
             installed = self._replace(susp, self._carried_cited_by(lid, old, node),
                                       depth, ancestry, lemmas=lemmas, hashes=hashes)
             if lid in self._orphan_certs:
@@ -646,10 +750,6 @@ class Dag:
             out[c] = [*out.get(c, ()), lid]
         return out
 
-    def with_certificate(self, line: Dict[str, Any]) -> "Dag":
-        """Add the certificate from a manual verification of a stored lemma."""
-        return self.with_evidence(audits.Evidence(certificates=[line]))
-
     def with_evidence(self, evidence: audits.Evidence,
                       private_lemmas: Optional[Dict[str, Dict[str, Any]]] = None) -> "Dag":
         """Apply a batch without copying the lemma map per certificate. Only
@@ -658,50 +758,71 @@ class Dag:
         nodes = private_lemmas
         susp = self._suspension
         orphans = self._orphan_certs
+        # Lemmas given their first valid certificate: the suspension is
+        # brought up to date for them (suspension.with_own_changes), not
+        # recomputed over the whole DAG.
+        first: Dict[str, List[Dict[str, Any]]] = {}
         for c in lines:
-            lid = c['lemma_id']
-            if lid not in self.lemmas and private_lemmas is None:
+            lid = c.get('lemma_id')
+            if not isinstance(lid, str):
+                continue
+            if lid not in self.lemmas:
                 if orphans is self._orphan_certs:
                     orphans = dict(orphans)
-                orphans[lid] = [*orphans.get(lid, ()), c]
+                if orphans.get(lid) is self._orphan_certs.get(lid):
+                    orphans[lid] = list(orphans.get(lid, ()))
+                orphans[lid].append(c)
             elif lid in self.lemmas and certificates.is_valid(c, self.hashes[lid]):
                 if nodes is None:
                     nodes = dict(self.lemmas)
                 count = nodes[lid].get('verified_count', 0)
-                if not count:
-                    susp = None
+                if not count or lid in first:
+                    first.setdefault(lid, []).append(c)
                 nodes[lid] = dict(nodes[lid], verified_count=count + certificates.count(c))
         changes: Dict[str, Any] = {}
         if nodes is not None:
             changes['lemmas'] = nodes
         if lines:
             changes['certificate_lines'] = [*self.certificates, *lines]
+        # Lemmas whose own status may have changed: a first certificate, or
+        # a counting refutation added or dismissed. The suspension is
+        # brought up to date for them (suspension.with_own_changes), never
+        # recomputed over the whole DAG for it.
+        affected: Set[str] = set(first)
         if added or gone:
             refs: List[Tuple[Path, Dict[str, Any]]] = []
             for path, ref in self.refutations:
                 if path not in gone:
                     refs.append((path, ref))
                 elif refutations.is_counting(ref, self.hashes.get(ref['lemma_id'])):
-                    susp = None
-            if any(refutations.is_counting(r, self.hashes.get(r['lemma_id'])) for _, r in added):
-                susp = None
+                    affected.add(ref['lemma_id'])
+            affected.update(r['lemma_id'] for _, r in added
+                            if refutations.is_counting(r, self.hashes.get(r['lemma_id'])))
             changes['refutation_files'] = refs + added
+        affected &= self.lemmas.keys()
+        if susp is not None and affected:
+            current = nodes if nodes is not None else self.lemmas
+            refs_of: Dict[str, List[Dict[str, Any]]] = {}
+            for _path, ref in changes.get('refutation_files', self.refutations):
+                if ref.get('lemma_id') in affected:
+                    refs_of.setdefault(ref['lemma_id'], []).append(ref)
+            # Every own reason is taken again, a dangling citation among
+            # them: a certificate arriving, or a refutation dismissed, never
+            # lifts a lemma that cites what is not there.
+            axiom_ids = self.axiom_ids()
+            susp = suspension.with_own_changes(
+                susp,
+                {lid: suspension.own_reasons(
+                    lid, self.hashes.get(lid), bool(current[lid].get('verified_count')),
+                    refs_of.get(lid, ()), self.conflicts,
+                    node=current[lid], lemmas=current, axiom_ids=axiom_ids)
+                 for lid in affected},
+                current, self.cited_by_map())
         if not changes:
             return self
         updated = self._replace(susp, self._cited_by, self._depth, self._ancestry, **changes)
         updated._orphan_certs = orphans
         return updated
-
-    def with_refutation(self, path: Path, record: Dict[str, Any]) -> "Dag":
-        return self._replace(refutation_files=[*self.refutations, (path, record)])
-
-    def without_refutations(self, paths: List[Path]) -> "Dag":
-        if not paths:
-            return self
-        gone = {str(p) for p in paths}
-        return self._replace(refutation_files=[
-            (p, r) for p, r in self.refutations if str(p) not in gone
-        ])
 
 
 # ----------------------------------------------------------------------------
@@ -730,17 +851,6 @@ def writer(ctx, kind: str) -> "streams.Writer":
                                ctx.run_id, _user_header(ctx))
             ctx.run.writers[kind] = w
         return w
-
-
-def swap_dag(ctx, change: Callable[["Dag"], "Dag"]) -> "Dag":
-    """Replace the in-memory DAG with change(the DAG as it is now), under
-    the DAG lock: the read and the replace in one step, so two threads
-    recording evidence at once (the workers of proofs verify or repair
-    --parallel) cannot lose one another's. Never call it holding the
-    lock."""
-    with ctx.run.dag_lock:
-        ctx.run.dag = change(ctx.dag)
-        return ctx.run.dag
 
 
 def new_lemma_id(ctx) -> str:
@@ -794,24 +904,6 @@ def _store_computations(ctx, node: Dict[str, Any]) -> None:
                            node, sources, writer(ctx, computations.DIR_NAME))
 
 
-def _append_version(ctx, record: Dict[str, Any], evidence: audits.Evidence) -> None:
-    path = writer(ctx, DIR_NAME).append(record)
-    with open(path, "rb") as f:
-        line = f.read().count(b"\n")       # the record is the file's last line
-    lid = str(record.get("id") or "")
-    statement = str(record.get("statement") or "")
-    old = ctx.dag.lemmas.get(lid)
-    updated = ctx.dag.with_version(record, path, line, ctx.user, ctx.run_id, evidence)
-    if evidence.refutations:
-        # One rebuild, not a race between the readers of this new snapshot.
-        updated.suspension()
-    ctx.run.dag = updated
-    # Under the DAG lock, like the swap: the index sees the commits in the
-    # order the DAG does. A reproof that keeps its statement changes no word.
-    if ctx.run.search_index is not None and (old is None or old["statement"] != statement):
-        ctx.run.search_index.put(lid, statement)
-
-
 def commit_lemma_to_dag(
     ctx, lemma_id: str, node: Dict[str, Any], verified_hash: Optional[str],
     verbose: bool = True, checks: Sequence[Dict[str, Any]] = (),
@@ -823,42 +915,140 @@ def commit_lemma_to_dag(
     between the two sees a certificate for a lemma not in the DAG yet,
     which counts for nothing, never a lemma without its certificate. Under
     the DAG lock, so the threads of a parallel run commit one at a time."""
-    with ctx.run.dag_lock:
-        if lemma_id in ctx.dag.lemmas:
+    from .refresh import publish
+    with publish(ctx) as dag:
+        if lemma_id in dag.lemmas:
             # new_lemma_id never hands out an id the DAG holds, and a lemma
             # is committed once: this is a bug, not a state to recover from.
             raise ValueError(f"{lemma_id} is already in the DAG")
         _store_computations(ctx, node)
-        evidence = audits.write_checks(ctx, ctx.dag, checks, writer(ctx, certificates.DIR_NAME))
-        _certify_before_write(ctx, lemma_id, node, verified_hash, verbose, evidence)
-        _append_version(ctx, _record(ctx, LEMMA, lemma_id, node), evidence)
+        audits.write_checks(ctx, dag, checks, writer(ctx, certificates.DIR_NAME))
+        record = _record(ctx, LEMMA, lemma_id, node)
+        _certify_before_write(ctx, dag, lemma_id, node, record, verified_hash, verbose)
+        writer(ctx, DIR_NAME).append(record)
         return lemma_id
+
+
+class ReproofRefused(Exception):
+    """A re-proof the streams cannot make the lemma's current version (it
+    repeats an earlier version word for word): nothing was written, and the
+    refutations stay."""
+
+
+class LemmaChanged(Exception):
+    """The lemma a verification or repair started from was changed from
+    outside (a pull, another run, a prune) before its result could be
+    written: nothing was written, and the walk skips it."""
 
 
 def commit_reproof(
     ctx, lemma_id: str, node: Dict[str, Any], verified_hash: Optional[str],
-    verbose: bool = True,
+    verbose: bool = True, *, original: Optional[Dag] = None,
+    objections: Sequence[Tuple[Path, Dict[str, Any]]] = (),
 ) -> None:
     """Commit a re-proof of a lemma already in the DAG (proofs repair): a
     reproof record in the run's own stream, superseding the current
     version, certified first the way a new lemma is."""
-    with ctx.run.dag_lock:
-        current = ctx.dag.lemmas[lemma_id]
-        _store_computations(ctx, node)
-        evidence = audits.Evidence()
-        _certify_before_write(ctx, lemma_id, node, verified_hash, verbose, evidence)
+    from .refresh import publish, unusable_citation, walk_blocked
+    original = original or ctx.dag
+    before = original.lemmas[lemma_id]
+    with publish(ctx) as dag:
+        current = dag.lemmas.get(lemma_id)
+        # walk_blocked as well: a change the walk saw stays a change, even
+        # if the version it moved away from has come back since.
+        if (current is None or lemma_id in dag.forked
+                or walk_blocked(ctx, dag, lemma_id)
+                or original.hashes[lemma_id] != dag.hashes[lemma_id]
+                or version_of(current) != version_of(before)):
+            raise LemmaChanged(f'{lemma_id} changed during its repair; nothing was written')
+        # The last word on cycles: a lemma that started citing lemma_id
+        # since the prover's round (another run's commit) may be among the
+        # new proof's citations. hash_of cannot see this cycle yet, since
+        # what it would pass through still hashes against the old version.
+        above = dependents(dag, [lemma_id]) | {lemma_id}
+        loop = sorted(above.intersection(str(c) for c in node.get('cited_lemmas') or []))
+        if loop:
+            raise LemmaChanged(f'{lemma_id} changed during its repair: its new proof cites '
+                               f'{loop[0]}, which now stands on it; nothing was written')
         record = _record(ctx, REPROOF, lemma_id, node)
         record["supersedes"] = version_of(current)
-        _append_version(ctx, record, evidence)
+        bad = unusable_citation(ctx, dag, record, replacement=True)
+        if bad is not None:
+            raise LemmaChanged(f'{lemma_id}: {bad}, which its new proof cites, became '
+                               f'suspended during the repair; nothing was written')
+        fresh = _repeats_current(ctx, dag, lemma_id, current, record)
+        # Something the new proof stands on changed while it was verified:
+        # the version that would be committed is not the one checked. A
+        # repair writes nothing then, rather than replace the refuted
+        # version with one no certificate can cover. (A certificate that
+        # merely fails to be written still commits, as for any lemma.)
+        try:
+            h = dag.hash_of(lemma_id, record)
+        except merkle.MerkleCycleError:
+            h = None
+        if h is None or h != verified_hash:
+            raise LemmaChanged(f'{lemma_id}: a lemma its new proof cites changed during '
+                               f'the verification; nothing was written')
+        if fresh:
+            # The current version word for word: accepted again, as a
+            # re-verification accepts. A second record of it would be
+            # redundant, and could take the place of its first record at
+            # the load (_leaves keeps the first in path order), losing what
+            # that one supersedes.
+            certified = _certify_before_write(ctx, dag, lemma_id, node, record,
+                                              verified_hash, verbose)
+            ctx.ui.log(f'{lemma_id}: the new proof is the current one word for word; '
+                       f'it is certified again, with no new version.', verbose)
+        else:
+            _store_computations(ctx, node)
+            certified = _certify_before_write(ctx, dag, lemma_id, node, record,
+                                              verified_hash, verbose)
+            writer(ctx, DIR_NAME).append(record)
+        if certified:
+            for path, ref in objections:
+                try:
+                    if refutations.dismiss(path, ref):
+                        ctx.ui.log(f'Refutation dismissed: {path}', verbose)
+                except OSError as e:
+                    ctx.ui.log(f'Could not delete the refutation {path}: {e}', verbose)
+
+
+def _repeats_current(ctx, dag: "Dag", lemma_id: str, current: Dict[str, Any],
+                     record: Dict[str, Any]) -> bool:
+    """Whether the reproof is the current version word for word (True:
+    accept it again, writing no record). A reproof naming any other
+    version the lemma's records know of is refused, whether as a record or
+    as what one supersedes (its own record may be gone: a prune stopped
+    part-way deletes older versions first). As a record: _leaves keeps one
+    record per version, the first in load (path) order, so the copy would
+    merge with it and what each supersedes would depend on file names. As
+    a target: the record superseding it and the reproof would supersede
+    each other, a circle the load settles as a fork, where an old
+    certificate of the repeated version can win. Otherwise nothing
+    supersedes the reproof and it supersedes the lemma's one candidate (a
+    fork is refused before this): it becomes the one candidate, with no
+    circle, whatever the file order."""
+    new = version_of(_version(record, dag.root / DIR_NAME, 0, ctx.user, ctx.run_id,
+                              dag.root, 'pending'))
+    if new == version_of(current):
+        return True
+    if any(row.get('type') in (LEMMA, REPROOF) and row.get('id') == lemma_id
+           and new in (version_of(row), row.get('supersedes'))
+           for f in ctx.run.stream_index.files.values() for row in f.rows):
+        raise ReproofRefused(
+            f'{lemma_id}: the new proof repeats an earlier version of the lemma '
+            f'word for word, which cannot be made current again; nothing was '
+            f'written, and its refutations stay')
+    return False
 
 
 def _certify_before_write(
-    ctx, lemma_id: str, node: Dict[str, Any],
-    verified_hash: Optional[str], verbose: bool, evidence: audits.Evidence,
+    ctx, dag: "Dag", lemma_id: str, node: Dict[str, Any],
+    record: Dict[str, Any], verified_hash: Optional[str], verbose: bool,
 ) -> Optional[str]:
     """Record a certificate for a lemma this run just accepted, before the
-    lemma is written: the first half of a commit. Returns the hash the
-    lemma will have (None for a citation cycle).
+    lemma is written: the first half of a commit. Returns the certified
+    hash, or None if no certificate could be issued.
 
     The hash is the one the lemma will have once it is written: the
     in-memory DAG with node in place under its id. verified_hash is the
@@ -873,11 +1063,11 @@ def _certify_before_write(
     verifiers'."""
     model = str(node.get("_verifier_model") or _recorded_model(ctx, VERIFIER_ROLE))
     try:
-        h = ctx.dag.hash_of(lemma_id, node)
+        h = dag.hash_of(lemma_id, record)
     except merkle.MerkleCycleError as e:
         ctx.ui.log(f"No certificate for {lemma_id}: {e}", verbose)
         return None
-    if verified_hash is not None and h != verified_hash:
+    if h != verified_hash:
         ctx.ui.log(
             f"No certificate for {lemma_id}: something it stands on changed "
             f"between the verification and the commit, so the version "
@@ -886,19 +1076,17 @@ def _certify_before_write(
             f"{Path(ctx.paths.conjecture_root).name} {lemma_id}.",
             verbose,
         )
-        return h
-    if lemma_id not in ctx.dag.lemmas and any(
+        return None
+    if lemma_id not in dag.lemmas and any(
         certificates.is_valid(c, h) and c.get('verifier') == ctx.user and c.get('model') == model
-        for c in ctx.dag._orphan_certs.get(lemma_id, ())
+        for c in dag._orphan_certs.get(lemma_id, ())
     ):
         return h  # interrupted between this certificate and the lemma
     try:
-        line = certificates.record(writer(ctx, certificates.DIR_NAME),
-                                   lemma_id, h, ctx.user, model)
+        certificates.record(writer(ctx, certificates.DIR_NAME), lemma_id, h, ctx.user, model)
     except OSError as e:
         ctx.ui.log(f"Could not write the certificate for {lemma_id}: {e}", verbose)
-        return h
-    evidence.certificates.append(line)
+        return None
     how = f"model {model}" if model else "human acceptance"
     ctx.ui.log(f"Certificate for {lemma_id}: accepted by {ctx.user} ({how}).", verbose)
     return h
@@ -943,24 +1131,17 @@ def suspension_kinds(dag: "Dag") -> Dict[str, Set[str]]:
     }
     if not susp.suspended:
         return kinds
-    certified = {
-        str(c.get("lemma_id") or "") for c in dag.certificates
-        if certificates.is_valid(c, dag.hashes.get(str(c.get("lemma_id") or "")))
-    }
-    axiom_ids = {str(a.get("id")) for a in dag.axioms}
     for lid in susp.suspended:
         node = dag.lemmas[lid]
         if lid in dag.conflicts:
             kinds["conflict"].add(lid)
         elif dag.hashes.get(lid) is None:
             kinds["cycle"].add(lid)
-        elif any(c not in dag.lemmas for c in node.get("cited_lemmas") or []) \
-                or any(str(a) not in axiom_ids
-                       for a in node.get("cited_axioms") or []):
+        elif any(dag.missing_citations(node)):
             kinds["dangling"].add(lid)
         elif lid in susp.refuted:
             kinds["refuted"].add(lid)
-        elif lid not in certified:
+        elif not node.get('verified_count'):
             kinds["uncertified"].add(lid)
         else:
             kinds["cites"].add(lid)
@@ -1116,10 +1297,3 @@ def _post_order(lemmas: Dict[str, Dict[str, Any]], roots: Iterable[str],
                 done.add(lid)
                 out.append(lid)
     return out
-
-
-def load_axioms(ctx) -> List[Dict[str, Any]]:
-    """The conjecture's axioms (axioms.toml), checked against axioms.lock
-    (proofs/axioms): an axiom edited without proofs axioms lock or update
-    raises AxiomsError, which stops the command. No file is no axioms."""
-    return axioms_mod.load(Path(ctx.paths.conjecture_root))
