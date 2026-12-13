@@ -221,6 +221,28 @@ def _more(hidden: List[Tuple[str, Any]]) -> str:
     )
 
 
+def _rstrip(line: List[Any]) -> List[Any]:
+    """One rendered line without its trailing blank padding: the spaces at
+    its end that draw nothing (no background, reverse, underline or
+    strike to show)."""
+    from rich.segment import Segment
+
+    out = list(line)
+    while out:
+        seg = out[-1]
+        style = seg.style
+        if seg.control or (style is not None and (
+                style.bgcolor or style.reverse or style.underline
+                or style.strike)):
+            break
+        text = seg.text.rstrip(" ")
+        if text:
+            out[-1] = Segment(text, seg.style, seg.control)
+            break
+        out.pop()
+    return out
+
+
 def _reflowing(live: Any, console: Any) -> None:
     """Make live find the top of its block after the terminal is resized.
 
@@ -230,7 +252,16 @@ def _reflowing(live: Any, console: Any) -> None:
     the new width — the table's lines are as wide as the old terminal, so
     every one of them — and moving up by the old count stops partway up
     the block, leaving its top behind on every redraw. This counts the
-    rows at the width the terminal has now instead."""
+    rows at the width the terminal has now instead.
+
+    It also drops each line's trailing padding (_rstrip). The terminal
+    keeps written spaces as text and rewraps them with the rest, so a
+    padded line drawn full screen turns into two or three rows once the
+    window is back to its usual size. Enough of those make the block
+    taller than the screen, and the rows pushed into the scrollback can no
+    longer be reached to erase. They stay above the block as a copy of its
+    top. Every line is erased before it is redrawn, so the padding is not
+    needed."""
     from rich.live_render import LiveRender
 
     class _Render(LiveRender):
@@ -239,13 +270,20 @@ def _reflowing(live: Any, console: Any) -> None:
             self._widths: List[int] = []
 
         def __rich_console__(self, console: Any, options: Any) -> Any:
-            widths = [0]
+            widths = []
+            line: List[Any] = []
             for segment in super().__rich_console__(console, options):
                 if segment.text == "\n" and not segment.control:
-                    widths.append(0)
+                    line = _rstrip(line)
+                    widths.append(sum(s.cell_length for s in line))
+                    yield from line
+                    yield segment
+                    line = []
                 else:
-                    widths[-1] += segment.cell_length
-                yield segment
+                    line.append(segment)
+            line = _rstrip(line)
+            widths.append(sum(s.cell_length for s in line))
+            yield from line
             self._widths = widths
 
         def _rewrapped(self) -> None:
