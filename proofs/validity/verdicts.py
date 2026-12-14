@@ -50,8 +50,9 @@ def unread_verdict(role: str, status: str, review: str) -> Optional[Verdict]:
     if status == "ceiling" and not review:
         return (
             EXHAUSTED,
-            f"{role} exhausted its token budget without reaching a verdict; "
-            "the proof is likely too long to review in one pass.",
+            f"{role} exhausted its token budget without reaching a verdict "
+            "(its partial review is discarded); the proof is likely too "
+            "long to review in one pass.",
         )
     if status == "too_large":
         return (

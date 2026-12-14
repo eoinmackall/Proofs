@@ -756,13 +756,6 @@ def _compact_trace(ctx, role: str, thinking: str, tail: str, verbose: bool,
     return summary
 
 
-def compaction_passes(ctx, noun: str = "compaction passes") -> str:
-    """The passes an overflowed call was given, as a message names them:
-    "2 compaction passes", or "its compaction passes" with no limit."""
-    n = ctx.settings.max_compaction_passes
-    return f"its {noun}" if n < 0 else f"{n} {noun}"
-
-
 def _resume_compacted(
     ctx,
     role: str,
@@ -903,7 +896,7 @@ def _resume_compacted(
     # All `max_passes` passes spent and the answer is still unfinished.
     ctx.ui.log(
         f"  {role} still unfinished after {max_passes} compaction passes; "
-        f"handing the partial work on.",
+        f"the call stops here with its partial work.",
         verbose,
     )
     return "", _partial()

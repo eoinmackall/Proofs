@@ -108,11 +108,10 @@ def _repair_escapes(text: str) -> str:
     return "".join(out)
 
 
-def _extract_json_object(text: str) -> str:
-    """First balanced {...} span, ignoring braces inside strings."""
-    start = text.find("{")
-    if start == -1:
-        return text
+def _balanced_end(text: str, start: int) -> Optional[int]:
+    """Where the {...} opened at text[start] closes (the index after its
+    closing brace), ignoring braces inside strings; None when the text ends
+    first."""
     depth, in_str, esc = 0, False, False
     for i in range(start, len(text)):
         ch = text[i]
@@ -131,8 +130,59 @@ def _extract_json_object(text: str) -> str:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return text[start : i + 1]
-    return text[start:]  # unbalanced => truncated
+                return i + 1
+    return None
+
+
+def _extract_json_object(text: str) -> str:
+    """First balanced {...} span, ignoring braces inside strings."""
+    start = text.find("{")
+    if start == -1:
+        return text
+    end = _balanced_end(text, start)
+    return text[start:end] if end is not None else text[start:]  # None => truncated
+
+
+def complete_items(raw: str, key: str) -> List[Dict[str, Any]]:
+    """The objects in every `"key": [...]` array of a reply that may have
+    been cut off, keeping only those written out in full. An object the cut
+    left open is dropped, never closed the way _salvage_truncated closes
+    it: for a list of statements, a half-written one is worse than none.
+    A complete entry that is not an object (a null, a stray string) is
+    skipped, as the caller would skip it in a whole reply; an unfinished
+    one ends the array. Each array the reply (re)started is read, so an
+    answer that restarted its object after a context-wall continuation may
+    give an item twice; the caller drops repeats."""
+    text = _FENCE_RE.sub("", strip_thinking(raw))
+    items: List[Dict[str, Any]] = []
+    decoder = json.JSONDecoder(strict=False)
+    for m in re.finditer(r'"%s"\s*:\s*\[' % re.escape(key), text):
+        pos = m.end()
+        while True:
+            while pos < len(text) and text[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(text) or text[pos] == "]":
+                break  # the text ended, or the array closed
+            if text[pos] != "{":
+                try:
+                    _, pos = decoder.raw_decode(text, pos)
+                except json.JSONDecodeError:
+                    break  # cut off inside this entry, or not JSON at all
+                continue
+            end = _balanced_end(text, pos)
+            if end is None:
+                break  # cut off inside this item
+            span = text[pos:end]
+            for candidate in (span, _repair_escapes(span)):
+                try:
+                    obj = _loads(candidate)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    items.append(obj)
+                break
+            pos = end
+    return items
 
 
 def _salvage_truncated(text: str) -> str:

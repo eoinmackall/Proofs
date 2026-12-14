@@ -126,8 +126,10 @@ def contextualize(ctx: Context, system: str, source: str, chunks: List[Chunk],
                               for k, i in enumerate(batch, 1)))
         content, status, _ = reasoning.reason(ctx, system, user, ROLE, verbose)
         if status or not content:
+            why = {"ceiling": "ran out of its context window; its partial "
+                              "work is discarded"}.get(status, status or "empty reply")
             ctx.ui.log(f"  {source}: no context for passages {batch[0] + 1}-"
-                       f"{batch[-1] + 1} ({status or 'empty reply'}).", verbose)
+                       f"{batch[-1] + 1} ({why}).", verbose)
             continue
         res = parse_json_or_none(content, expect=("passages",))
         if res is None:

@@ -65,8 +65,8 @@ _SETTINGS_HELP = {
     "llm.max_retries":
         "Attempts at one model call",
     "llm.max_compaction_passes":
-        "Compaction-and-resume passes one truncated call may get before its "
-        "partial work is handed on",
+        "Compaction-and-resume passes one truncated call may get before it "
+        "stops with its partial work",
     "llm.read_timeout":
         "Seconds a model call's reply may stay silent before the call "
         "counts as failed and is retried",

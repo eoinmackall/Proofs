@@ -28,7 +28,7 @@ from .prompts import (
 from .reasoning import (
     VERIFIER_ROLE, _incomplete_report, _reason_until_answered, lemmas_relied_on,
     _recorded_model, _requested_model, _same_model, _served_model,
-    Cancelled, _wait_for_server, compaction_passes, extract, pinned,
+    Cancelled, _wait_for_server, extract, pinned,
 )
 from .schemas import REVISER_SCHEMA
 from .verifiers import (
@@ -939,8 +939,8 @@ def _proof_loop(
             on_round(in_flight_state)
             if last_round():
                 ctx.ui.log(
-                    f"Lemma {lemma_id} overflowed the context window after "
-                    f"{compaction_passes(ctx)}.",
+                    f"Lemma {lemma_id} overflowed the context window, and "
+                    f"compaction could not finish it.",
                     verbose,
                 )
                 give_up_without_reviser(
@@ -955,15 +955,15 @@ def _proof_loop(
             # The reviser is shown the lemmas the partial work relied on.
             strategies.for_reviser(ctx, lemmas_relied_on(report) or [])
             ctx.ui.log(
-                f"Lemma {lemma_id} overflowed the context window after "
-                f"{compaction_passes(ctx)}; asking the reviser how to go on "
-                f"from the partial work.",
+                f"Lemma {lemma_id} overflowed the context window, and "
+                f"compaction could not finish it; asking the reviser how to "
+                f"go on from the partial work.",
                 verbose,
             )
             overflow_block = (
                 f"The prover ran out of its context window before it "
-                f"finished, after "
-                f"{compaction_passes(ctx, 'compaction-and-resume passes')}. "
+                f"finished, and summarising its reasoning to resume from "
+                f"the cut did not let it finish. "
                 f"Its partial work (not verified):\n\n{report}"
             )
 
@@ -1004,6 +1004,12 @@ def _proof_loop(
                     "The reviser's prompt for the overflow does not fit the "
                     "context window even with no lemmas shown in full (its "
                     "largest parts are logged above).",
+                    verbose,
+                )
+            elif _revision_status == "ceiling":
+                ctx.ui.log(
+                    "The reviser ran out of its context window without "
+                    "deciding; its partial work is discarded.",
                     verbose,
                 )
             revision_res = _parse_reviser_decision(
@@ -1414,6 +1420,13 @@ def _proof_loop(
                 "The reviser's prompt does not fit the context window even "
                 "with no lemmas shown in full (its largest parts are logged "
                 "above); the statement is kept, with no feedback.",
+                verbose,
+            )
+        elif _revision_status == "ceiling":
+            ctx.ui.log(
+                "The reviser ran out of its context window without "
+                "deciding; its partial work is discarded, and the statement "
+                "is kept, with no feedback.",
                 verbose,
             )
         else:

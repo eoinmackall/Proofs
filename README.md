@@ -180,6 +180,13 @@ again from its prompt, so this is one more rescue, not a repeat of the
 overflow. A new lemma starts the prover on the new statement. An overflow
 that captured no work at all is a model error, for the prover to correct.
 
+The lemma generator hands its partial work on too: every candidate its
+partial answer wrote out in full goes to the buffer, as from any batch,
+and one cut off mid-way is dropped, never completed. For every other agent
+(the planner, the verifiers, the reviser, the librarian) the partial work
+is discarded, and the log says so: the call counts as one with no usable
+reply.
+
 All of that assumes the server *answers* the call and merely cuts it off.
 Each call asks for `max_tokens` = the context budget (`--ctx-budget`, default
 65536) less its prompt, and on a self-hosted server the prompt is

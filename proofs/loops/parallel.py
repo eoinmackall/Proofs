@@ -53,7 +53,7 @@ from ..core.dag import (
 from ..core.interrupts import _commit_section, wait_for_workers
 from ..validity.steps import VERIFIER_AGENTS
 from .manual import _operator_citation_check, _verify_operator_proof, choose
-from .json_repair import parse_json_or_none
+from .json_repair import complete_items, parse_json_or_none
 from .mode import check_mode_toggle
 from . import strategies
 from .prompts import (
@@ -194,10 +194,15 @@ class LemmaBuffer:
         self, candidates: List[Dict[str, Any]],
         taken: Collection[str] = (),
         owner: Optional[str] = None,
+        limit: Optional[int] = None,
     ) -> Tuple[int, int]:
         """Put fresh candidates into the empty slots, first come first
         served, in place of owner's reservation (released here, so the
-        slots it held are the ones the candidates take). A candidate whose
+        slots it held are the ones the candidates take), stopping once
+        limit have landed: the slots owner reserved, so a long batch never
+        takes slots another generator holds. The limit counts candidates
+        placed, not offered, so a duplicate early in the batch never
+        crowds out a new one after it. A candidate whose
         statement (up to merkle.normalize's whitespace) is already in the
         buffer, or in taken, the normalized statements the loops hold in
         flight, is dropped: every candidate has a new id, so only the
@@ -210,6 +215,8 @@ class LemmaBuffer:
             if owner is not None:
                 self.reservations.pop(owner, None)
             for cand in candidates:
+                if limit is not None and added >= limit:
+                    break
                 statement = merkle.normalize(cand["statement"])
                 if statement in taken or statement in self._statements_locked():
                     duplicates += 1
@@ -1151,7 +1158,15 @@ def _plan_round(
         )
         state.hold_until_changed("planner", inputs, epoch)
         return False
-    plan_res = (parse_json_or_none(text, expect=("plan_summary", "priorities"))
+    if _status == "ceiling":
+        # A plan is one object, not a list: half of one would steer the
+        # run on gaps never weighed against the rest, so it is not salvaged.
+        ctx.ui.log(
+            "The parallel planner ran out of its context window; its "
+            "partial plan is discarded.",
+            verbose,
+        )
+    plan_res =(parse_json_or_none(text, expect=("plan_summary", "priorities"))
                 if text else None)
     if plan_res is None and text:
         plan_res = extract(
@@ -1286,8 +1301,11 @@ def _generate_round(
         )
         state.hold_until_changed("generator", inputs)
         return
-    batch = (parse_json_or_none(text, expect=("candidate_lemmas",))
-             if text else None)
+    if _status == "ceiling":
+        batch = {"candidate_lemmas": _salvaged_candidates(ctx, _partial, verbose)}
+    else:
+        batch = (parse_json_or_none(text, expect=("candidate_lemmas",))
+                 if text else None)
     if batch is None and text:
         batch = extract(
             ctx,
@@ -1304,9 +1322,9 @@ def _generate_round(
         cand = _clean_candidate(ctx, raw, conjecture)
         if cand is not None:
             fresh.append(cand)
-    fresh = fresh[:needed]
     added, duplicates = state.buffer.fill(
-        fresh, taken=state.in_flight_statements(), owner=ctx.loop.agent)
+        fresh, taken=state.in_flight_statements(), owner=ctx.loop.agent,
+        limit=needed)
     state.note_progress(ctx.loop.agent)
     ctx.ui.log(
         f"Lemma generator offered {len(fresh)} new candidate(s); "
@@ -1321,6 +1339,34 @@ def _generate_round(
         # lemma past the cap): hold the task back, so a generator that keeps failing does not take
         # worker after worker.
         state.retry_later("generator")
+
+
+def _salvaged_candidates(
+    ctx, partial: Optional[Dict[str, str]], verbose: bool,
+) -> List[Dict[str, Any]]:
+    """The candidate lemmas a generator call that ran out of its context
+    window wrote out in full before the cut (json_repair.complete_items):
+    its partial answer is handed on to the buffer, like any batch, instead
+    of being thrown away. A candidate cut off mid-way is dropped, never
+    completed. Only the answer is read: the summary and the trace are
+    reasoning, not candidates."""
+    answer = str((partial or {}).get("answer") or "")
+    found = complete_items(answer, "candidate_lemmas") if answer.strip() else []
+    if found:
+        ctx.ui.log(
+            f"The lemma generator ran out of its context window; handing "
+            f"on the {len(found)} "
+            f"candidate(s) its partial answer wrote out in full (any cut "
+            f"off mid-way is dropped).",
+            verbose,
+        )
+    else:
+        ctx.ui.log(
+            "The lemma generator ran out of its context window with no "
+            "candidate written out in full; its partial work is discarded.",
+            verbose,
+        )
+    return found
 
 
 def _computation_note(ctx, state: ParallelState) -> str:
