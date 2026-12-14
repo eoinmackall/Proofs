@@ -552,17 +552,17 @@ One command, twelve subcommands:
 | `proofs library search DIR QUERY` | `DIR`, the query, `-n N`, `--source NAME` | Prints the passages `search_library` would return for `QUERY`. |
 | `proofs library remove DIR NAME...` | `DIR`, source names | Takes sources whose file has been deleted out of the library (a deleted file's source otherwise stays). |
 | `proofs library status DIR` | `DIR` | The index's size, and what has changed in `references/` since it was built. |
-| `proofs verify DIR LEMMA_ID [--full]` | a conjecture, a lemma id | Verifies the lemma; with `--full`, what it cites too, cited lemmas first. With `--tools ... --run-code`, re-executes the lemma's [computations](#code-tools-sage-python) first, after asking. |
+| `proofs verify DIR --lemma ID [--full]` | a conjecture, a lemma id | Verifies the lemma; with `--full`, what it cites too, cited lemmas first. With `--tools ... --run-code`, re-executes the lemma's [computations](#code-tools-sage-python) first, after asking. |
 | `proofs verify DIR --uncertified` | a conjecture | Verifies every [suspended](#suspension) lemma that lacks only a certificate, cited lemmas first. |
 | `proofs repair DIR --lemma ID` | a conjecture, a lemma id | Repairs the lemma: re-verifies it, and re-proves it if rejected; re-proves it straight away if its proof cites a lemma or axiom that is not there. |
 | `proofs repair DIR --all [--dangling]` | a conjecture | Repairs every refuted lemma, cited lemmas first, each at most once; with `--dangling`, also re-proves every lemma citing what is not there. |
 | `proofs prune DIR [--with-dependents]` | a conjecture directory | Removes every lemma whose refutation still counts, with its certificates and refutation files (and, with `--with-dependents`, everything citing it); compacts repaired lemmas to their current version and drops certificates that match no current hash; and clears scratch no run needs. See [Pruning](#pruning). |
 | `proofs migrate [DIR]` | a workspace root (default: the one you are in) | Converts a format-2 workspace (`references.md`) to format 3 (axioms). A format-1 workspace needs proofs as of commit `3a912fd` first. See [Migrating an older workspace](#migrating-an-older-workspace). |
-| `proofs status DIR LEMMA_ID` | a conjecture, a lemma id | Lists the lemma's citation closure: each lemma's hash, stream file, valid certificates with how many times each was issued, and suspension; then whether the conjecture is settled. |
+| `proofs status DIR --lemma ID` | a conjecture, a lemma id | Lists the lemma's citation closure: each lemma's hash, stream file, valid certificates with how many times each was issued, and suspension; then whether the conjecture is settled. |
 | `proofs limits [--settings FILE]` | an optional settings file | Prints the [code limits](#limits) a run given the same `--settings` would use, and where each comes from. |
 | `proofs settings --template` | — | Prints a [settings file](#settings) holding every key: the code limits and run settings at their defaults, and the [model routes](#model-routing) as blank fields to fill in. Save it and pass it with `--settings`: `proofs settings --template > exp.json`. |
 | `proofs tools lock\|check DIR` | a conjecture directory | `lock`: the maintainer's tool — writes `tools.lock` from the conjecture's `flake.nix`. `check`: whether each declared tool is on PATH at its version, and whether the sandbox starts. See [Code tools](#code-tools-sage-python). |
-| `proofs export DIR [LEMMA_ID] [--user USER_ID] -o OUT_DIR [-n NAME] --format latex\|html\|png [--theme THEME] [--suspended]` | a conjecture, an optional lemma id or user, the output directory, an optional file name, the format | Writes the DAG into OUT_DIR as a LaTeX document in dependency order, an interactive citation graph, or a static image of it. Suspended lemmas are left out unless `--suspended` is given. |
+| `proofs export DIR [--lemma ID \| --user USER_ID] -o OUT_DIR [-n NAME] --format latex\|html\|png [--theme THEME] [--suspended]` | a conjecture, an optional lemma id or user, the output directory, an optional file name, the format | Writes the DAG into OUT_DIR as a LaTeX document in dependency order, an interactive citation graph, or a static image of it. Suspended lemmas are left out unless `--suspended` is given. |
 
 Every command works inside a **workspace**, the directory `proofs init`
 marks with a `.proofs` file. A bare `NAME` always means `conjectures/NAME`
@@ -571,7 +571,7 @@ path is taken relative to the current directory, as usual. See
 [Workspaces](#workspaces).
 
 `DIR` is a conjecture directory: a bare `NAME`, looked up in the
-workspace's `conjectures/`, or a path to one. `LEMMA_ID` is a lemma's id,
+workspace's `conjectures/`, or a path to one. A lemma `ID` (`--lemma ID`) is a lemma's id,
 `<user_id>/<run_id>/<6 hex digits>` — the user and the run that proposed it,
 and a random part — as the run's log and `proofs status` show it. `export` writes the
 complete DAG, the lemmas one user's runs proved (`--user`), or a lemma and
@@ -616,7 +616,7 @@ that was left out. `--suspended` includes them: the graph fills each one
 with a vibrant red and rings it in red, whoever proved it, and its side
 panel lists why it is suspended. The LaTeX document tags its heading
 "(suspended)" in red and gives the reasons under it. A suspended
-`LEMMA_ID` without `--suspended` is an error.
+`--lemma` without `--suspended` is an error.
 
 Every run acts as a **user**, named by a `user.id` that names its streams,
 begins the ids of the lemmas it commits, and is recorded in its certificates
@@ -674,7 +674,7 @@ proofs axioms lock algebra_example
 # into the directory -o names (created if it is not there yet)
 proofs export algebra_example --format latex -o ~/tex
 proofs export algebra_example --user alice --format latex -o ~/tex
-proofs export algebra_example alice/3f9a2c1b4d5e6f70/a41c07 --format latex -o ~/tex
+proofs export algebra_example --lemma alice/3f9a2c1b4d5e6f70/a41c07 --format latex -o ~/tex
 
 # the citation graph: interactive in a browser, or as an image
 proofs export algebra_example --format html -o ~/graphs
@@ -861,7 +861,7 @@ verifiers; a script whose bytes on disk no longer match its hash is shown
 to them as missing. `proofs verify` works the same way on a stored lemma,
 with or without `--tools`.
 
-**Running the scripts again.** `proofs verify DIR LEMMA_ID --tools sage
+**Running the scripts again.** `proofs verify DIR --lemma ID --tools sage
 --run-code` re-executes the scripts a lemma rests on before its verifiers
 read it. It prints every script in full and asks before running anything
 — the scripts are other people's code, and the sandbox is a second line of
@@ -1106,7 +1106,7 @@ line of the conflict marker rather than guess. The typical cycle:
 ```sh
 git pull
 proofs run NAME                                        # prove; writes this run's streams only
-proofs verify NAME alice/3f9a2c1b4d5e6f70/7d1e90 --full     # check someone else's work
+proofs verify NAME --lemma alice/3f9a2c1b4d5e6f70/7d1e90 --full     # check someone else's work
 git add conjectures/NAME && git commit -m "..." && git push
 ```
 
@@ -1197,7 +1197,7 @@ retry the missing step, without rerolling the selection. The checkpoint keeps
 check IDs and finished steps; matching IDs on certificates and refutations
 prevent counting a check twice after an interruption. Counts are derived in
 memory from certificate records, including compacted counts. A full check of
-a settling proof's dependencies remains an explicit `proofs verify DIR LEMMA_ID --full`.
+a settling proof's dependencies remains an explicit `proofs verify DIR --lemma ID --full`.
 
 ### Refutations
 
@@ -1246,7 +1246,7 @@ first three kinds hold, as far as the proofs allow.
 
 ### Verify, repair, prune and status
 
-- **`proofs verify DIR LEMMA_ID [--full]`** runs the three verifier checks
+- **`proofs verify DIR --lemma ID [--full]`** runs the three verifier checks
   on a lemma's stored proof. With `--full`, everything the lemma cites is
   verified first, in dependency order, and the first rejection stops the
   run. An acceptance writes a certificate and deletes the lemma's
@@ -1323,7 +1323,17 @@ first three kinds hold, as far as the proofs allow.
   [status board](#the-status-board) (`--ui plain`: its log lines are
   prefixed with its name, `[worker-2]`), and `--run-code` still asks about
   one lemma's scripts at a time, with the board off while they are shown.
-- **`proofs status DIR LEMMA_ID`** lists, for the lemma and everything it
+- **Comments.** `proofs verify` and `proofs repair` take
+  **`--comments TEXT`**, a note for the agents, e.g.
+  `proofs verify DIR --lemma 102000 --comments "Check line 4 of the proof closely"`.
+  It goes to the verifiers of the lemma named on the command line, and in a
+  repair to the prover, reviser and verifiers of its re-proof too; not to
+  the lemmas `--full` adds or a repair re-checks above it. With
+  `--uncertified` or `--all` it goes to every lemma. The agents are told it
+  points them at what to check and is not evidence; certificates and
+  refutations do not record it. It is separate from `comments.md`, which
+  only the planner sees.
+- **`proofs status DIR --lemma ID`** lists, for the lemma and everything it
   cites, each lemma's current hash, the stream file of its current version,
   its valid certificates with how many times each was issued, and whether
   it is suspended; then whether the conjecture is settled. It writes

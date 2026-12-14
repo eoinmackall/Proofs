@@ -68,7 +68,7 @@ def export_entry(
     name: Optional[str] = None,
     include_suspended: bool = False,
 ) -> int:
-    """proofs export NAME [LEMMA_ID] [--user USER_ID] --format FORMAT:
+    """proofs export NAME [--lemma ID | --user USER_ID] --format FORMAT:
     write the chosen lemmas into out_dir (-o/--out, created if it is not
     there: the export is the user's artifact, not the project's data) as
     fmt — "latex", the document in dependency order (latex.py); "html",
@@ -90,7 +90,7 @@ def export_entry(
     include_suspended (--suspended) asks for them; then they are ringed
     in red in the graph and marked, with the reasons, in the document.
     Suspension spreads up the citations, so leaving them out never leaves
-    an exported lemma citing one; a suspended LEMMA_ID without
+    an exported lemma citing one; a suspended --lemma without
     --suspended is an error, since nothing of it would be exported.
     """
     try:

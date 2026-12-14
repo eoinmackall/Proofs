@@ -445,6 +445,23 @@ def _build_axiom_blocks(
     return axioms, axiom_block, planner_axiom_block, reviser_axiom_block
 
 
+def check_comments_block(ctx, lemma_id: str) -> str:
+    """The --comments of proofs verify and proofs repair, as a prompt
+    section for an agent working on lemma_id: "" when none were given, or
+    they were given for another lemma (settings.comments_lemma). Framed as
+    pointers to what deserves scrutiny, never as evidence: a comment must
+    not be what gets a proof accepted. Not the conjecture's comments.md,
+    which only the planner sees (_build_comments_block)."""
+    settings = getattr(ctx, "settings", None)
+    text = (getattr(settings, "comments", "") or "").strip()
+    if not text:
+        return ""
+    target = getattr(settings, "comments_lemma", None)
+    if target is not None and str(target) != str(lemma_id):
+        return ""
+    return f"Comments from the caller:\n{text}\n\n"
+
+
 def _build_comments_block(ctx) -> str:
     """comments.md, if the operator left one: free-form notes on possible
     approaches to a proof or counterexample, handed to the planner verbatim

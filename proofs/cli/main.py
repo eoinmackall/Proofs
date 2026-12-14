@@ -4,12 +4,12 @@
     proofs init [DIR]                 make DIR (default: .) a proofs workspace
     proofs new NAME                   lay out a blank conjecture, conjectures/NAME/
     proofs run DIR                    run the proof loop on DIR
-    proofs verify DIR LEMMA_ID        verify one lemma [--full]
+    proofs verify DIR --lemma ID      verify one lemma [--full] [--uncertified]
     proofs repair DIR --lemma ID      repair one lemma [--all [--dangling]]
     proofs prune DIR                  remove refuted lemmas [--with-dependents]
     proofs migrate [DIR]              convert an older workspace to the current format
-    proofs status DIR LEMMA_ID        a lemma's closure: hashes, certificates
-    proofs export DIR [LEMMA_ID] [--user USER_ID] -o OUT_DIR [-n NAME] --format latex|html|png [--theme THEME] [--suspended]
+    proofs status DIR --lemma ID      a lemma's closure: hashes, certificates
+    proofs export DIR [--lemma ID | --user USER_ID] -o OUT_DIR [-n NAME] --format latex|html|png [--theme THEME] [--suspended]
                                     write the DAG as LaTeX, an interactive graph or an image
     proofs limits [--settings FILE]   show the code limits in effect, and their sources
     proofs settings --template        print a settings file holding every key, for --settings
@@ -30,7 +30,7 @@ args.workspace_root. conjectures/NAME below is relative to that root.
 
 DIR is a conjecture directory: a directory holding a conjecture.md, given
 as a bare NAME (looked up in the workspace's conjectures/) or as a path,
-relative to the current directory or absolute. LEMMA_ID is a lemma's id,
+relative to the current directory or absolute. A lemma ID (--lemma) is
 <user_id>/<run_id>/<hex>, as the logs and proofs status show it. A path works
 outside a workspace; a bare NAME, and proofs new, need one.
 
@@ -170,6 +170,20 @@ def _positive(text: str) -> int:
     return n
 
 
+def _add_comments_flag(parser: argparse.ArgumentParser, scope: str) -> None:
+    """--comments TEXT for proofs verify and proofs repair: notes the
+    checking agents read beside the proof (prompts.check_comments_block)."""
+    parser.add_argument(
+        "--comments", default="", metavar="TEXT",
+        help=(
+            "Comments for the agents, e.g. \"Check line 4 of the proof "
+            f"closely\". They go to {scope}. They point the agents at "
+            "what to check; they are not evidence, and the certificate or "
+            "refutation does not record them."
+        ),
+    )
+
+
 def _add_parallel_flags(sp: argparse.ArgumentParser, walk: str) -> None:
     """--parallel N and --parallel-verifiers V, as proofs run has them: how
     many lemmas of a walk (loops/schedule.py) verify and repair work on at
@@ -206,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Distributed proof construction, coordinated through git. "
             "DIR is a conjecture directory: a NAME under the workspace "
-            "root's conjectures/, or a path to it. LEMMA_ID is a lemma's id, "
+            "root's conjectures/, or a path to it. A lemma ID (--lemma) is "
             "<user_id>/<run_id>/<hex>. Run proofs init to make a workspace."
         ),
     )
@@ -390,23 +404,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "verify",
-        help="Verify one lemma, or every uncertified one.",
+        help="Verify one lemma of DIR (--lemma ID), or every uncertified one "
+             "(--uncertified).",
         description=(
-            "Verify the named lemma. With --full, also verify everything it "
-            "cites, cited lemmas first. With --uncertified instead of a "
-            "lemma, verify every suspended lemma that lacks only a "
+            "Verify the lemma --lemma names. With --full, also verify "
+            "everything it cites, cited lemmas first. With --uncertified "
+            "instead, verify every suspended lemma that lacks only a "
             "certificate, from the roots up."
         ),
     )
     p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
-    p.add_argument("lemma_id", metavar="LEMMA_ID", nargs="?",
-                   help="The lemma to verify.")
-    p.add_argument(
-        "--full",
-        action="store_true",
-        help="Also verify everything the lemma cites, cited lemmas first.",
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument(
+        "--lemma",
+        metavar="ID",
+        help="The id of the lemma to verify.",
     )
-    p.add_argument(
+    which.add_argument(
         "--uncertified",
         action="store_true",
         help=(
@@ -416,8 +430,17 @@ def build_parser() -> argparse.ArgumentParser:
             "for proofs repair and the run goes on."
         ),
     )
+    p.add_argument(
+        "--full",
+        action="store_true",
+        help="With --lemma: also verify everything the lemma cites, cited "
+             "lemmas first.",
+    )
     _add_backend_flags(p, help_for="the verification")
     _add_parallel_flags(p, "with --full or --uncertified")
+    _add_comments_flag(
+        p, "the verifiers of the --lemma lemma only (not the lemmas --full adds), "
+           "or of every lemma with --uncertified")
     p.add_argument(
         "--run-code",
         action="store_true",
@@ -480,6 +503,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_backend_flags(p, help_for="the re-verification")
     _add_parallel_flags(p, "the refuted lemmas with --all, and the "
                            "lemmas above them that need re-checking")
+    _add_comments_flag(
+        p, "the agents repairing the --lemma lemma: the verifiers that "
+           "re-verify it, and the prover, reviser and verifiers of a "
+           "re-proof; not the lemmas above it the repair re-checks. With "
+           "--all, to those of every lemma")
     flags.add_lemma_window_flags(p)
     flags.add_tool_flags(p)
     flags.add_settings_file_flag(p)
@@ -530,13 +558,17 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="A lemma's closure: hashes, certificates, suspension.",
         description=(
-            "For each lemma in the named lemma's citation closure, its hash, "
+            "For each lemma in the citation closure of the lemma --lemma "
+            "names, its hash, "
             "every valid certificate with how many times it was issued, and "
             "whether it is suspended."
         ),
     )
     p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
-    p.add_argument("lemma_id", metavar="LEMMA_ID", help="The lemma whose closure to list.")
+    p.add_argument(
+        "--lemma", metavar="ID", required=True,
+        help="The id of the lemma whose closure to list.",
+    )
     p.set_defaults(func=_cmd_status, parser=p)
 
     p = sub.add_parser(
@@ -544,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write the DAG as a LaTeX document, an interactive graph or an image.",
         description=(
             "Write the DAG — the complete DAG; with --user, the lemmas "
-            "that user's runs proved; with a lemma id, that lemma and "
+            "that user's runs proved; with --lemma, that lemma and "
             "everything it cites — as a LaTeX document in dependency order "
             "(--format latex), an interactive citation graph "
             "in one self-contained HTML file (--format html), or a static "
@@ -556,11 +588,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
-    p.add_argument(
-        "lemma_id", metavar="LEMMA_ID", nargs="?", default=None,
-        help="Optional: write this lemma and everything it cites.",
+    which = p.add_mutually_exclusive_group()
+    which.add_argument(
+        "--lemma", metavar="ID", default=None,
+        help="Write only this lemma and everything it cites.",
     )
-    p.add_argument(
+    which.add_argument(
         "--user", default=None, metavar="USER_ID",
         help="Write only the lemmas this user's runs proved.",
     )
@@ -740,11 +773,9 @@ def _cmd_run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if args.uncertified and (args.lemma_id or args.full):
-        parser.error("--uncertified verifies every uncertified lemma: give "
-                     "it no LEMMA_ID and no --full")
-    if not args.uncertified and not args.lemma_id:
-        parser.error("name the LEMMA_ID to verify, or give --uncertified")
+    if args.full and args.uncertified:
+        parser.error("--full goes with --lemma; --uncertified already walks "
+                     "from the roots up")
     root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     if args.run_code and args.tools is None:
         parser.error("--run-code runs the lemma's scripts, so it needs --tools")
@@ -769,11 +800,13 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         settings_flags=settings_mod.flag_values(args),
         settings_file=args.settings,
         ui=ui,
+        comments=args.comments,
     )
     if args.uncertified:
         rc = verify.verify_uncertified_entry(**common)
     else:
-        rc = verify.verify_entry(lemma_id=args.lemma_id, full=args.full, **common)
+        rc = verify.verify_entry(lemma_id=args.lemma.strip(), full=args.full,
+                                 **common)
     # Both return the exit code: 0 accepted, 1 rejected (its refutation
     # written), 3 no verdict (the server failed; nothing written).
     sys.exit(rc)
@@ -806,6 +839,7 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         verbose=args.verbose,
         parser=parser,
         ui=ui,
+        comments=args.comments,
     )
     if args.all:
         # 0 nothing failed, 1 a lemma could not be re-proved or was
@@ -907,7 +941,7 @@ def _cmd_tools(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
 def _cmd_status(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     rc = status.status_entry(
-        lemma_id=args.lemma_id,
+        lemma_id=args.lemma.strip(),
         root=str(root),
         user_id=args.user_id,
         parser=parser,
@@ -922,8 +956,6 @@ def _cmd_export(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
             f"{args.out} exists and is not a directory; -o/--out names the "
             f"directory the document is written to"
         )
-    if args.lemma_id is not None and args.user is not None:
-        parser.error("give a LEMMA_ID or --user, not both")
     if args.theme is not None and args.fmt == "latex":
         parser.error("--theme is for --format html or png")
     if args.theme is not None and args.theme not in export_command.THEMES[args.fmt]:
@@ -933,7 +965,7 @@ def _cmd_export(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
             f"dark on its own")
     root = _require_conjecture_dir(args.dir, args.workspace_root, parser)
     rc = export_command.export_entry(
-        lemma_id=args.lemma_id,
+        lemma_id=args.lemma.strip() if args.lemma is not None else None,
         owner=args.user,
         out_dir=str(out),
         root=str(root),

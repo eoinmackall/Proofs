@@ -19,7 +19,7 @@ def status_entry(
     user_id: str,
     parser: argparse.ArgumentParser,
 ) -> int:
-    """proofs status NAME LEMMA_ID: for each lemma in the named lemma's
+    """proofs status NAME --lemma ID: for each lemma in the named lemma's
     dependency closure — dependencies first, the target last, the order
     proofs verify --full verifies in — its hash, the stream file its current
     version is in, every valid certificate with how many times it was issued

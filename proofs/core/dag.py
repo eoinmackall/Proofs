@@ -1073,7 +1073,7 @@ def _certify_before_write(
             f"between the verification and the commit, so the version "
             f"committed is not the one the verifiers checked. It stays "
             f"suspended until verified again: run proofs verify "
-            f"{Path(ctx.paths.conjecture_root).name} {lemma_id}.",
+            f"{Path(ctx.paths.conjecture_root).name} --lemma {lemma_id}.",
             verbose,
         )
         return None
@@ -1234,7 +1234,7 @@ def _uncertified_message(ctx, lemma_id: str) -> str:
         f"The lemma in flight was committed as {lemma_id} but never certified "
         f"(the last run stopped between the two). It is suspended until "
         f"certified: run proofs verify {Path(ctx.paths.conjecture_root).name} "
-        f"{lemma_id}. Not re-proving it."
+        f"--lemma {lemma_id}. Not re-proving it."
     )
 
 

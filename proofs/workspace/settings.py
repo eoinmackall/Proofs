@@ -225,6 +225,12 @@ class Settings:
     # on proofs run, proofs verify and proofs repair); 1 runs
     # them one after another.
     parallel_verifiers: int = 1
+    # proofs verify and proofs repair --comments: the operator's comments,
+    # put to every agent that checks or re-proves comments_lemma (None:
+    # every lemma the command works on). "" when not given
+    # (prompts.check_comments_block).
+    comments: str = ""
+    comments_lemma: Optional[str] = None
 
     def unlimited_iterations(self) -> bool:
         return self.max_iterations < 0

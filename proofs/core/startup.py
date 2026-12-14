@@ -154,11 +154,11 @@ Usage
 -----
     proofs run conjectures/algebra_example --host http://localhost:8081 --model qwen3.8-27b
     proofs run conjectures/algebra_example --host http://localhost:8081 --model qwen3.8-27b --mode manual
-    proofs verify algebra_example alice/3f9a2c1b4d5e6f70/42 --full
+    proofs verify algebra_example --lemma alice/3f9a2c1b4d5e6f70/42 --full
     proofs repair algebra_example --lemma alice/3f9a2c1b4d5e6f70/42
-    proofs status algebra_example alice/3f9a2c1b4d5e6f70/42
+    proofs status algebra_example --lemma alice/3f9a2c1b4d5e6f70/42
     proofs export algebra_example --format latex -o ~/tex
-    proofs export algebra_example alice/3f9a2c1b4d5e6f70/42 --format html -o ~/graphs
+    proofs export algebra_example --lemma alice/3f9a2c1b4d5e6f70/42 --format html -o ~/graphs
 
 proofs run calls main() with DIR as --conjecture; verify, repair, prune,
 status and export call the *_entry functions below.

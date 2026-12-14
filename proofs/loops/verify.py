@@ -25,7 +25,7 @@ from ..validity import verdicts
 from ..validity.steps import VERIFIER_AGENTS, role_of, verifier_steps
 from ..workspace import layout as workspace
 from ..workspace import settings as settings_mod
-from .prompts import computations_block, verifier_context
+from .prompts import check_comments_block, computations_block, verifier_context
 from . import models as models_mod
 from .reasoning import (
     VERIFIER_ROLE, VERIFIER_ROLES, _recorded_model, _wait_for_server, pinned,
@@ -498,6 +498,7 @@ def review_stored(
         "the proof declares it used):\n"
         f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axioms, axioms), indent=2)}\n\n"
         f"{refutation_block}"
+        f"{check_comments_block(ctx, lemma_id)}"
         "Target lemma:\n"
         f"{json.dumps({'id': lemma_id, 'statement': statement}, indent=2)}\n\n"
         f"Proposed proof:\n{proof}"
@@ -650,6 +651,8 @@ def _verify_session(
     settings_file: Optional[Path] = None,
     roles: Sequence[str] = VERIFIER_ROLES,
     ui: Any = None,
+    comments: str = "",
+    comments_lemma: Optional[str] = None,
 ) -> None:
     """The shared setup of proofs verify and proofs repair: the backend
     and the conjecture's paths, the run's, minus the run's — no
@@ -674,6 +677,8 @@ def _verify_session(
     setup_code, which reports through it too), None for ctx's own: a
     live block is drawn for the walk alone (schedule.run_workers); the
     setup before it and the counts after it print as plain lines.
+    comments is --comments, put to the agents working on comments_lemma
+    (None: every lemma; prompts.check_comments_block).
     """
     if ui is not None:
         ctx.ui = ui
@@ -684,6 +689,8 @@ def _verify_session(
             llm.ProbeError) as e:
         parser.error(str(e))
     ctx.settings.parallel_verifiers = verifiers
+    ctx.settings.comments = (comments or "").strip()
+    ctx.settings.comments_lemma = comments_lemma
     ctx.user = user_id
     try:
         paths = workspace.resolve(conjecture_dir)
@@ -696,6 +703,13 @@ def _verify_session(
     ctx.ui.log(workspace.describe(paths), verbose)
     ctx.ui.header(conjecture=paths.root.name, model=ctx.models.summary(),
                   run=run.id)
+    if ctx.settings.comments:
+        ctx.ui.log(
+            f"Your comments go to the agents working on "
+            f"{comments_lemma if comments_lemma is not None else 'every lemma'}: "
+            f"{ctx.settings.comments}",
+            verbose,
+        )
 
 
 def verify_entry(
@@ -714,8 +728,9 @@ def verify_entry(
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
     ui: Any = None,
+    comments: str = "",
 ) -> int:
-    """proofs verify NAME LEMMA_ID [--full]: the three verifier checks on
+    """proofs verify NAME --lemma ID [--full]: the three verifier checks on
     the stored proof of a lemma that is already in the DAG, with the
     refutation and certificate bookkeeping that verify carries — a
     rejection writes a refutation file, an acceptance issues a certificate
@@ -745,6 +760,7 @@ def verify_entry(
         verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file, ui=ui,
+        comments=comments, comments_lemma=lemma_id,
     )
     dag = ctx.dag
     if lemma_id not in dag.lemmas:
@@ -857,6 +873,7 @@ def verify_uncertified_entry(
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
     ui: Any = None,
+    comments: str = "",
 ) -> int:
     """proofs verify NAME --uncertified: bring back, from the roots up,
     every suspended lemma that only a verification stands between and the
@@ -889,6 +906,7 @@ def verify_uncertified_entry(
         verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file, ui=ui,
+        comments=comments,
     )
     name = Path(ctx.paths.conjecture_root).name
     kinds = suspension_kinds(ctx.dag)

@@ -95,7 +95,7 @@
         <ul>
           <li><strong>Stable names:</strong> Each ID includes a contributor, a run, and six hex digits, for example <code>alice/3f9a2c1b4d5e6f70/7d1e90</code>. It means the same lemma in every clone; Bob doesn’t renumber Alice’s results when he adds his own.</li>
           <li><strong>Separate writers, one graph:</strong> Each run appends to its own files. <code>proofs run</code> combines all runs for this conjecture at startup and refreshes lazily: between tasks and proof rounds and before committing, never on a timer. This picks up local writes, pulls and prune results. A check in flight keeps its original snapshot; a changed proof cannot inherit its verdict. Plans and checkpoints stay separate.</li>
-          <li><strong>Checkable evidence:</strong> Certificates name the reviewer and model. Every clone with the same files computes the same <a href="verification.html#suspension">suspension state</a>; nobody has to merge a “solved” flag. For another opinion, Bob can run <code>proofs verify parity LEMMA_ID --full</code> with his own model.</li>
+          <li><strong>Checkable evidence:</strong> Certificates name the reviewer and model. Every clone with the same files computes the same <a href="verification.html#suspension">suspension state</a>; nobody has to merge a “solved” flag. For another opinion, Bob can run <code>proofs verify parity --lemma ID --full</code> with his own model.</li>
         </ul>
 
         <h2 id="streams">Git-Coordinated Append-Only Streams</h2>

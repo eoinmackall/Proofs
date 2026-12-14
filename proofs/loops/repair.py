@@ -710,6 +710,8 @@ def _session(
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
     ui: Any = None,
+    comments: str = "",
+    comments_lemma: Optional[str] = None,
 ) -> None:
     """The verify session, with the re-proof's lemma window and tool mode."""
     _verify_session(
@@ -721,6 +723,7 @@ def _session(
         verbose=verbose, parser=parser, verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file, ui=ui,
+        comments=comments, comments_lemma=comments_lemma,
     )
     ctx.settings.lemmas_all, ctx.settings.my_lemmas = lemmas_all, my_lemmas
     ctx.settings.strategy, ctx.settings.strategy_dial = strategy
@@ -747,6 +750,7 @@ def repair_entry(
     settings_flags: Optional[Dict[str, Any]] = None,
     settings_file: Optional[Path] = None,
     ui: Any = None,
+    comments: str = "",
 ) -> int:
     """proofs repair DIR --lemma ID: repair the lemma lemma_id of the
     conjecture root.
@@ -812,6 +816,7 @@ def repair_entry(
         verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file, ui=ui,
+        comments=comments, comments_lemma=lemma_id,
     )
     dag = ctx.dag
     if lemma_id not in dag.lemmas:
@@ -927,6 +932,7 @@ def repair_all_entry(
     settings_file: Optional[Path] = None,
     ui: Any = None,
     dangling: bool = False,
+    comments: str = "",
 ) -> int:
     """proofs repair DIR --all: repair every lemma a refutation counts
     against, each the way proofs repair --lemma repairs one, cited lemmas
@@ -970,6 +976,7 @@ def repair_all_entry(
         verifiers=verifiers,
         settings_flags=settings_flags,
         settings_file=settings_file, ui=ui,
+        comments=comments,
     )
     name = Path(ctx.paths.conjecture_root).name
     dag = ctx.dag

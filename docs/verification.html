@@ -112,7 +112,7 @@
         <ul>
           <li>Set <code>run.citation_recheck_base</code> in local settings, or pass <code>--citation-recheck-base 1</code> to select every direct lemma citation. Use <code>-1</code> to turn sampling off. References from the literature are not sampled.</li>
           <li>If a recheck rejects a proof, the refutation is against the <em>cited</em> lemma. Proofs still saves the new proof, but suspends it and every other lemma that depends on the refuted result. If the verifier gives no verdict, the run pauses instead; resuming retries the missing check.</li>
-          <li>Rechecks do not cascade transitively and do not automatically re-execute scripts; for a complete dependency audit, run <code>proofs verify DIR LEMMA_ID --full</code>.</li>
+          <li>Rechecks do not cascade transitively and do not automatically re-execute scripts; for a complete dependency audit, run <code>proofs verify DIR --lemma LEMMA_ID --full</code>.</li>
         </ul>
 
         <h2 id="suspension">Refutations &amp; Suspension</h2>
@@ -134,15 +134,15 @@
         <p>
           Start with <code>status</code>. Replace <code>LEMMA_ID</code> below with an ID from your run log or exported graph, such as <code>alice/3f9a2c1b4d5e6f70/7d1e90</code>. Status makes no model calls and changes no files. It shows dependencies first, so if a lemma is suspended only because of a citation, look earlier in the output for the underlying objection. Repairing that dependency can make the citing lemma usable again without another check of its own proof.
         </p>
-<pre><code>proofs status parity LEMMA_ID</code></pre>
+<pre><code>proofs status parity --lemma LEMMA_ID</code></pre>
         <p>
           Use <code>verify</code> for a new opinion on the stored proof. Use <code>repair</code> when there is already an objection: it presents the objection to the verifiers and, if they uphold it, attempts a new proof under the same ID. Both commands need a <a href="getting-started.html#backends">model route or backend flags</a>. Choose the action that matches what you found:
         </p>
         <ul>
-          <li><code>proofs verify parity LEMMA_ID</code> checks just that argument. Add <code>--full</code> to check everything it relies on, dependencies first, stopping at the first rejection. <code>--parallel-verifiers 3</code> runs up to three verifier checks on each lemma at once, and <code>--parallel N</code> checks up to N lemmas at once, each after everything it cites.</li>
+          <li><code>proofs verify parity --lemma LEMMA_ID</code> checks just that argument. Add <code>--full</code> to check everything it relies on, dependencies first, stopping at the first rejection. <code>--parallel-verifiers 3</code> runs up to three verifier checks on each lemma at once, and <code>--parallel N</code> checks up to N lemmas at once, each after everything it cites.</li>
           <li><code>proofs verify parity --uncertified</code> works from the roots up on lemmas missing a valid certificate. It skips those blocked by a still-suspended dependency.</li>
           <li><code>proofs repair parity --lemma LEMMA_ID</code> repairs one lemma. Alternatively, <code>proofs repair parity --all</code> tries the current refutations in dependency order, and <code>--all --dangling</code> also re-proves lemmas whose proof cites a result that is no longer there (pull first: a result you have not pulled yet looks missing too). The reviser may keep the statement, revise it, or replace it with a new lemma under the same ID; a repair that changes the statement also revisits affected proofs above it.</li>
-          <li>Reviewing a computation normally means reading the saved script and result. To reproduce a cited Python script on a conjecture with Python declared, use <code>proofs verify parity LEMMA_ID --tools python --run-code</code>. You see the script and must confirm before execution; see <a href="miscellaneous.html#computation-contract">the computation contract</a>.</li>
+          <li>Reviewing a computation normally means reading the saved script and result. To reproduce a cited Python script on a conjecture with Python declared, use <code>proofs verify parity --lemma LEMMA_ID --tools python --run-code</code>. You see the script and must confirm before execution; see <a href="miscellaneous.html#computation-contract">the computation contract</a>.</li>
         </ul>
         <p>
           <code>proofs prune parity</code> is cleanup, not a way to fix a proof. It removes still-refuted lemmas, compacts repaired versions and duplicate certificates, and clears stale scratch files. Normally, lemmas that cited a removed one stay in the graph, suspended; <code>proofs repair parity --all --dangling</code> re-proves them without it. <code>--with-dependents</code> deletes those lemmas too. Commit or back up the workspace first if you want to retain that history.

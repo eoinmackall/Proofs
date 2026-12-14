@@ -3,9 +3,9 @@
 One command, fourteen subcommands (see cli/main.py):
 
     proofs config KEY [VALUE] | init [DIR] | new NAME
-    proofs run DIR | verify DIR LEMMA_ID [--full]
+    proofs run DIR | verify DIR --lemma ID [--full]
     proofs repair DIR --lemma ID | prune DIR | migrate [DIR]
-    proofs status DIR LEMMA_ID | export DIR [LEMMA_ID] -o OUT_DIR
+    proofs status DIR --lemma ID | export DIR [--lemma ID] -o OUT_DIR
     proofs limits DIR | tools lock DIR | tools check DIR
     proofs axioms lock DIR | axioms update DIR [--yes]
     proofs library update|build DIR [--no-context] | remove DIR NAME...

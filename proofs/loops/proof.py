@@ -21,7 +21,8 @@ from ..workspace import settings as settings_mod
 from . import citation_checks, model_errors, strategies
 from .json_repair import parse_failure, parse_json_or_none
 from .prompts import (
-    REVISER_ACTIONS, _fit_prompt, agent_tools, computations_block,
+    REVISER_ACTIONS, _fit_prompt, agent_tools, check_comments_block,
+    computations_block,
     planner_dag_view, prover_context, reviser_system, verifier_context,
 )
 from .reasoning import (
@@ -839,6 +840,9 @@ def _proof_loop(
                              f"{prev_statement}\n\nThe attempt")
                 previous = f"\n{head}:\n{prev_attempt}\n"
 
+            # proofs repair --comments, on the lemma it repairs.
+            comments = check_comments_block(ctx, lemma_id)
+
             def build_prover() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
                 return (
                     f"Available proved lemmas:\n"
@@ -853,6 +857,7 @@ def _proof_loop(
                         else ""
                     )
                     + (f"\nThe reviser's feedback:\n{feedback}\n" if feedback else "")
+                    + (f"\n{comments}" if comments else "")
                     + (f"\n\n{carry}" if carry else "")
                     + (f"\n\n{ctx.code.answer_note}" if ctx.code.answer_note else ""),
                     agent_tools(ctx, "prover", dag, suspended),
@@ -868,6 +873,7 @@ def _proof_loop(
                     "the previous attempt": previous,
                     "the review": review,
                     "the feedback": feedback,
+                    "the comments": comments,
                     "the carried computations": carry,
                 },
                 should_stop=should_stop, verbose=verbose,
@@ -967,6 +973,7 @@ def _proof_loop(
                     f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
                     f"{reviser_axiom_block}\n\n"
                     f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
+                    f"{check_comments_block(ctx, lemma_id)}"
                     f"{overflow_block}",
                     agent_tools(ctx, "reviser", dag, suspended),
                 )
@@ -1085,6 +1092,7 @@ def _proof_loop(
             f"Cited results (statements of exactly the lemmas and "
             f"axioms the proof declares it used):\n"
             f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
+            f"{check_comments_block(ctx, lemma_id)}"
             f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
             f"Proposed proof:\n{result}"
             + computations_block(ctx, {"code": code}, code_sources)
@@ -1369,6 +1377,7 @@ def _proof_loop(
                 f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
                 f"{reviser_axiom_block}\n\n"
                 f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
+                f"{check_comments_block(ctx, lemma_id)}"
                 f"{failure_block}",
                 agent_tools(ctx, "reviser", dag, suspended),
             )
