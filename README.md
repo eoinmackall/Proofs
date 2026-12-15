@@ -206,8 +206,9 @@ is discarded, and the log says so: the call counts as one with no usable
 reply.
 
 All of that assumes the server *answers* the call and merely cuts it off.
-Each call asks for `max_tokens` = the context budget (`--ctx-budget`, default
-65536) less its prompt, and on a self-hosted server the prompt is
+Each reasoning call asks for `max_tokens` = 99% of the effective context
+budget (`--ctx-budget`, default 65536) less its prompt. The other 1% is a
+safety margin. On a self-hosted server the prompt is
 *counted*, not estimated: vLLM's `/tokenize`, or llama.cpp's
 `/apply-template` and `/tokenize`, apply the server's own chat template
 and tokenizer (no model runs; tens of milliseconds for a short prompt,
@@ -840,9 +841,35 @@ reasoning field, followed by a successful retry without it, teaches Proofs
 to omit it for that model for the rest of the run. Required thinking blocks
 are never stripped.
 
+Proofs aims to leave **a quarter of the reasoning model's effective context
+window** for thinking and answering after lookups (30,000 tokens in a
+120,000-token window). This is a target, not an output cap or a guarantee:
+the model can use all the remaining room, including before requesting a tool.
+The initial prompt fitter also sets aside up to 16,384 tokens for lookups,
+separately from the reply reserve.
+
+If the closed prompt cuts into the reserve, Proofs checks whether shortening
+the latest, unsent results can recover space. It counts the whole prompt
+where possible, keeps whole lemma statements and passages, and never runs
+a tool again to resize its output. If a recount fails, Proofs keeps the
+original prompt or a useful result it already measured. It does not replace
+all the results with “no room” just to meet the reserve. A fresh prompt
+for a fold or continuation can restore more of the original results once
+it knows how much space the summary and any partial answer need.
+
+If at least a quarter of the reserve is still missing but there is room
+to answer, Proofs tries once to summarise the tool-turn reasoning. It
+keeps the original conversation unless the
+summary is complete and frees at least 5% of the reserve (1,500 tokens in
+the example above). Within the call, a later fold reuses completed work
+from that attempt and keeps any unsummarised remainder separate. The log
+distinguishes counted from estimated prompts and reports the available
+reply tokens, target and any shortfall.
+
 When lookups close, Proofs ends the last tool result with a request to
-answer now. It keeps earlier messages and tool definitions unchanged and
-sets `tool_choice` to `none`. If an OpenAI-compatible server rejects this
+answer now. Resizing a batch of unsent results also removes their outdated
+room estimates. Proofs keeps previously sent messages and tool definitions
+unchanged and sets `tool_choice` to `none`. If an OpenAI-compatible server rejects this
 or returns an empty reply or another call, Proofs can retry without the
 declarations. A successful retry after an explicit refusal, or two such
 recoveries after empty replies or late calls, teaches Proofs to withdraw
@@ -1869,10 +1896,14 @@ conjecture cannot replace one. To steer a single conjecture, use
 On a terminal, `proofs run` keeps one compact block on the terminal's
 alternate screen (as `less` or `htop` do), redrawn in place; resizing the
 window, full screen and back, leaves nothing behind in the scrollback.
-Above it stay the lines the run printed before it came up (the workspace,
-the run id, the models, the mode, the DAG's warnings), as many as fit; on a
-short window the rest are counted on a last line. At the top of the block
-are the last three log lines, each with
+The screen's first line is its title: the command and what it was asked to
+do (`proofs run  conjecture demo, 8 loops in parallel, strategy recent,
+4 parallel verifiers, mode auto`). Under it, above the block, stay the
+lines the run printed before the block came up (the workspace,
+the run id, the models, the mode, the DAG's warnings). When they do not all
+fit, the last ones show, and the arrow keys, Page Up/Down, Home and End
+scroll them (as does the mouse wheel in kitty, which sends it as arrows
+there). At the top of the block are the last three log lines, each with
 the agent that logged it and, in a column of its own, what kind of line it
 is: `tool call`, `accept`, `reject`, `commit`, `compaction`, `warning` or
 `error`, each in its own colour. A message of several lines (a plan, a

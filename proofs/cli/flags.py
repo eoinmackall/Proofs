@@ -331,3 +331,54 @@ def add_settings_flags(parser: argparse.ArgumentParser,
                  + f" (default: {key} in the --settings file, "
                  f"{settings_mod.DEFAULTS[key]} built in)",
         )
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def command_line(command: str, args: argparse.Namespace, conjecture: str) -> list:
+    """What a command was asked to do, from its flags, as the live block's
+    first line shows it after "proofs COMMAND" (ui.command): the
+    conjecture, the lemmas, how much runs at once, and the choices that
+    change how it goes. Flags a command does not take are left out."""
+    parts = [f"conjecture {conjecture}"]
+    get = lambda name, default=None: getattr(args, name, default)  # noqa: E731
+    if command == "verify":
+        if get("uncertified"):
+            parts.append("every uncertified lemma")
+        else:
+            parts.append(f"lemma {get('lemma', '').strip()}"
+                         + (" and everything it cites" if get("full") else ""))
+    elif command == "repair":
+        if get("all"):
+            parts.append("every refuted lemma"
+                         + (" and every dangling one" if get("dangling") else ""))
+        else:
+            parts.append(f"lemma {get('lemma', '').strip()}")
+    if command == "run":
+        parts.append(_count(get("parallel", 1), "loop", "loops") + " in parallel")
+    elif get("parallel_lemmas", 1) > 1:
+        parts.append(_count(get("parallel_lemmas"), "lemma", "lemmas")
+                     + " at a time")
+    strategy = get("strategy")
+    if strategy:
+        name, dial = strategy
+        parts.append(f"strategy {name}" + (f",{dial:g}" if dial else ""))
+    verifiers = get("parallel_verifiers", 1)
+    parts.append(_count(verifiers, "parallel verifier", "parallel verifiers")
+                 if verifiers > 1 else "verifiers one at a time")
+    if command == "run":
+        parts.append(f"mode {get('mode')}")
+        if get("fresh"):
+            parts.append("fresh run")
+        elif get("resume"):
+            parts.append(f"resuming {get('resume')}")
+    if get("tools"):
+        parts.append(f"tools {get('tools')}"
+                     + (" (unsandboxed)" if get("unsandboxed_code") else ""))
+    if get("run_code"):
+        parts.append("re-running recorded code")
+    if get("comments"):
+        parts.append("with comments")
+    return parts

@@ -9,7 +9,8 @@ import json
 import random
 import re
 import time
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from .. import llm
 from ..core import cancel as cancel_mod
@@ -58,11 +59,14 @@ def _chat(ctx, m: "llm.Model", messages: List[Dict[str, Any]],
             if budget is None:
                 raise
             retried = True
+            reserve = _reserve(m.ctx_budget)
+            short = (f" (reserve {reserve:,}, shortfall {reserve - budget:,})"
+                     if kwargs.get("think") and budget < reserve else "")
             ctx.ui.log(
                 f"  {m.label()} refused the call as too long for its "
                 f"{e.server_limit:,}-token window (the prompt is "
                 f"{e.prompt_tokens:,} tokens); sending it again with "
-                f"{budget:,} tokens for the reply.")
+                f"{budget:,} tokens for the reply{short}.")
             options = kwargs["options"] = {**options, "num_predict": budget}
             continue
         except BaseException:
@@ -251,19 +255,9 @@ COMPACT_TAIL_CHARS = 2000
 COMPACT_MIN_ROOM = 2048
 
 
-# Room kept for the reply. ctx_budget is enforced only through the max_tokens
-# reason() asks for — the server never sees it — so nothing but this keeps a
-# prompt that grows with tool results from leaving a thinking model too
-# little room to think and then answer. RESERVE_TOKENS (Pi's default
-# reserveTokens) is the room no lookup may use: once the prompt reaches it,
-# reason() closes the tools and the model answers, and a result that would
-# cut into it is trimmed to fit (tools.ToolSet.run). LOOKUP_ROOM is room for
-# a round or two of lookups on top of that: _fit_prompt shrinks the lemma
-# window until a prompt leaves both. Each is clamped to a quarter of a small
-# window, so the prompt keeps at least half of it (_reserve, _lookup_room).
-RESERVE_TOKENS = 16384
-
-
+# _fit_prompt leaves a quarter of the reasoning model's window for thinking
+# and answering, plus up to LOOKUP_ROOM for lookups. Only the latter is
+# capped: a larger model window should also buy a longer final reply.
 LOOKUP_ROOM = 16384
 
 
@@ -279,7 +273,8 @@ _MIN_RESULT_TOKENS = 256
 
 
 def _reserve(ctx_budget: int) -> int:
-    return min(RESERVE_TOKENS, ctx_budget // 4)
+    """Target headroom at tool closure, not a cap on generation."""
+    return ctx_budget // 4
 
 
 def _lookup_room(ctx_budget: int) -> int:
@@ -512,7 +507,8 @@ def _prompt_tokens(m: "llm.Model", messages: List[Dict[str, Any]],
 
 def _estimate_tokens(m: llm.Model, messages: list[dict[str, Any]],
                      tools: list[dict[str, Any]] | None = None, *,
-                     ignore_reasoning: bool = False) -> int:
+                     ignore_reasoning: bool = False,
+                     ratio: Optional[float] = None) -> int:
     """The size in tokens of a list of messages, estimated from their
     characters and m's running chars/token ratio — the fallback where the
     server counts nothing (_prompt_tokens), and the quick measure of a
@@ -524,7 +520,8 @@ def _estimate_tokens(m: llm.Model, messages: list[dict[str, Any]],
     chars = llm.prompt_chars(messages, ignore_reasoning=ignore_reasoning)
     if tools:
         chars += len(json.dumps(tools))
-    ratio = m.backend.chars_per_token()
+    if ratio is None:
+        ratio = m.backend.chars_per_token()
     return int(chars / max(ratio, 1.0)) + 1
 
 
@@ -567,11 +564,12 @@ def lemmas_relied_on(summary: str) -> Optional[List[str]]:
     (a short id is resolved where the lemmas are shown,
     strategies.Window.shown); [] for 'none', None when there is no block or
     no text."""
-    m = _RELIED_ON.search(summary or "")
-    if m is None:
+    # A folded task may reuse several independently completed checkpoints.
+    blocks = _RELIED_ON.findall(summary or "")
+    if not blocks:
         return None
-    tokens = (t.strip(" .`'\"[]()") for t in re.split(r"[\s,;]+", m.group(1)))
-    return [t for t in tokens if t and t.lower() != "none"]
+    tokens = (t.strip(" .`'\"[]()") for t in re.split(r"[\s,;]+", " ".join(blocks)))
+    return list(dict.fromkeys(t for t in tokens if t and t.lower() != "none"))
 
 
 def _split_inline_thinking(content: str, thinking: str) -> Tuple[str, str]:
@@ -601,8 +599,7 @@ def _split_inline_thinking(content: str, thinking: str) -> Tuple[str, str]:
 
 
 def _summary_room(ctx_budget: int) -> int:
-    """The room a compaction call keeps for its summary, clamped like
-    _reserve so a small window still leaves most of itself for the trace."""
+    """Keep at most a quarter of the compactor's window for its summary."""
     return min(COMPACT_SUMMARY_TOKENS, ctx_budget // 4)
 
 
@@ -756,6 +753,8 @@ def _resume_compacted(
     verbose: bool,
     max_passes: Optional[int] = None,
     summary: str = "",
+    results: Optional[list[_ToolResult]] = None,
+    tool_tail: str = "",
 ) -> Tuple[str, Optional[Dict[str, str]]]:
     """Pi-style overflow recovery after a truncated call.
 
@@ -783,8 +782,8 @@ def _resume_compacted(
     answer = content
     # The prompt again with only the lemmas the summary relies on in full
     # (prompts._fit_prompt registers it for the prover): user_prompt is the
-    # registered prompt plus what the call added after it (its tool
-    # results), which every rebuilt prompt keeps.
+    # registered prompt plus any fixed additions. The tool results are
+    # fitted separately after each rebuild, alongside the answer so far.
     rebuild, added = None, ""
     registered = ctx.loop.rebuild_with_lemmas.get(role)
     if registered is not None and user_prompt.startswith(registered[0]):
@@ -813,7 +812,6 @@ def _resume_compacted(
                        f"{len(relied_on)} lemma(s) its summary relies on.",
                        verbose)
         parts = [
-            task,
             "---",
             "Your previous attempt at this task was cut off by the context "
             "limit.",
@@ -836,22 +834,24 @@ def _resume_compacted(
                 "during reasoning. Using the summary as your notes, write "
                 "the complete answer now.",
             ]
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": "\n\n".join(parts)},
-        ]
+        # Refit after the lemma window, summary and answer tail are known.
+        # A later pass may have different room for the very same lookups.
+        followup = "\n\n" + "\n\n".join(parts)
+        messages, used, _ = _plain_prompt(
+            ctx, m, system_prompt, task, results or [], tool_tail + followup)
         # Show where the continuation prompt's tokens go: the original task is
         # re-sent in full, then the compaction (trace summary + verbatim
         # answer-so-far) rides on top. The two are different fixes, so keep
         # them separate in the log.
         _ratio = m.backend.chars_per_token()
+        task_chars = len(messages[-1]["content"]) - len(followup)
         ctx.ui.log(
-            f"  {role} continuation prompt: task~{int(len(task)/_ratio)}"
+            f"  {role} continuation prompt: task~{int(task_chars/_ratio)}"
             f" + summary~{int(len(summary)/_ratio)}"
             f" + answer~{int(len(answer)/_ratio)} tokens",
             verbose,
         )
-        room = _headroom(m, messages, cancel=ctx.loop.cancel)
+        room = _room(used, m.ctx_budget)
         if room < COMPACT_MIN_ROOM:
             ctx.ui.log(f"  {role} compaction left only ~{room} tokens of room; "
                 f"not enough to continue.", verbose)
@@ -962,8 +962,9 @@ def _incomplete_report(
     )
     # Keep the answer separate from established results so neither a long
     # answer nor an unsummarised trace can crowd them out of an excerpt.
-    m = _ESTABLISHED.search(summary)
-    work = (m.group(1) if m else _RELIED_ON.sub("", summary)).strip()
+    established = _ESTABLISHED.findall(summary)
+    work = ("\n\n".join(part.strip() for part in established) if established
+            else _RELIED_ON.sub("", summary)).strip()
     if not work and not outstanding and not answer.strip():
         return ""
     lines = ["<recovery-summary>", "## Work established so far", work or "none"]
@@ -971,9 +972,12 @@ def _incomplete_report(
         lines.extend([_PENDING_WORK, outstanding])
     if answer.strip() and answer.strip() != work:
         lines.extend([_PARTIAL_ANSWER, answer])
-    relied = _RELIED_ON.search(summary)
-    if relied is not None:
-        lines.append(relied.group(0))
+    blocks = list(_RELIED_ON.finditer(summary))
+    if len(blocks) == 1:
+        lines.append(blocks[0].group(0))
+    elif blocks:
+        ids = ", ".join(lemmas_relied_on(summary) or []) or "none"
+        lines.append(f"<lemmas-relied-on>\n{ids}\n</lemmas-relied-on>")
     lines.append("</recovery-summary>")
     return "\n".join(lines)
 
@@ -1053,6 +1057,136 @@ def reason(
                 toolset.close()
 
 
+@dataclass(frozen=True)
+class _ToolResult:
+    name: str
+    arguments: str
+    text: str  # view with its original source, never sent as an object
+
+    def body(self, native: bool) -> str:
+        return str(self.text) if native else f"Result of {self.name}:\n{self.text}"
+
+    def note(self) -> str:
+        return f"{self.name}({self.arguments}) returned:\n{self.text}"
+
+
+def _fit_results(
+    results: list[_ToolResult], used: int, limit: int,
+    count: Callable[[list[_ToolResult]], Optional[int]], *,
+    hard_limit: Optional[int] = None,
+    floor: Optional[tuple[list[_ToolResult], int]] = None,
+) -> Optional[tuple[list[_ToolResult], int]]:
+    """Size a page by its incremental cost in the complete prompt. The
+    minimum page is a measuring device, not the fallback for a missed
+    target. When restoring results, never go below the existing views."""
+    if used <= limit:
+        return None
+    if floor is None:
+        # Keep short diagnostics: "invalid argument" isn't "no room".
+        smallest = []
+        for r in results:
+            minimum = 512 if r.text.startswith("error:") else len(tools_mod.NO_ROOM)
+            text = tools_mod.cut_to_budget(r.text, minimum)
+            smallest.append(_ToolResult(r.name, r.arguments, text))
+        if smallest == results:
+            return None
+        fixed = count(smallest)
+    else:
+        smallest, fixed = floor
+    if fixed is None or fixed >= used:
+        return None
+    hard = used if hard_limit is None else hard_limit
+    must_shrink = used > hard >= fixed
+    if fixed >= limit:
+        # Shrinking results cannot recover the reserve. Keep them for
+        # compaction unless even a minimum generation would not fit.
+        if not must_shrink:
+            return None
+        limit = hard
+
+    def extra(page: list[_ToolResult]) -> int:
+        return sum(len(r.text) - len(base.text) for r, base in zip(page, smallest))
+
+    best = None
+    chars, cost = extra(results), used - fixed
+    for _ in range(3):
+        chars = int(chars * (limit - fixed) / cost * 0.99)
+        trial = []
+        for r, base in zip(results, smallest):
+            text = tools_mod.cut_to_budget(r.text, len(base.text) + chars)
+            if len(text) <= len(base.text):
+                trial.append(base)
+            else:
+                trial.append(_ToolResult(r.name, r.arguments, text))
+                chars -= len(text) - len(base.text)
+        if trial == smallest:
+            # An indivisible entry may still fit with a shorter reply.
+            # Try that before using placeholders to meet the hard limit.
+            if must_shrink and limit < hard and (best is None or best[1] > hard):
+                limit = hard
+                chars, cost = extra(results), used - fixed
+                continue
+            break
+        size = count(trial)
+        if size is None:
+            return best
+        if size <= limit:
+            return trial, size
+        if floor is None and size < used and (best is None or size < best[1]):
+            best = trial, size
+        chars, cost = extra(trial), size - fixed
+    if must_shrink and (best is None or best[1] > hard):
+        return smallest, fixed
+    return best
+
+
+def _plain_prompt(ctx, m: llm.Model, system: str, task: str,
+                  results: list[_ToolResult], tail: str) -> tuple[list[dict], int, bool]:
+    """Fit a fold or continuation independently. The existing views are
+    a safe starting point; expand from their sources only where the new
+    prompt has room. Never change the conversation we're recovering from."""
+    def build(page: list[_ToolResult]) -> list[dict]:
+        notes = ("\n\n---\nResults of the tool calls you made:\n\n"
+                 + "\n\n".join(r.note() for r in page)) if page else ""
+        return [{"role": "system", "content": system},
+                {"role": "user", "content": task + notes + tail}]
+
+    options = _call_options(m)
+    messages = build(results)
+    size = m.backend.count_tokens(messages, cancel=ctx.loop.cancel, options=options)
+    ratio = m.backend.chars_per_token()
+    used = size if size is not None else _estimate_tokens(m, messages, ratio=ratio)
+
+    def count(page: list[_ToolResult]) -> Optional[int]:
+        trial = build(page)
+        if size is None:
+            return _estimate_tokens(m, trial, ratio=ratio)
+        return m.backend.count_tokens(trial, cancel=ctx.loop.cancel, options=options)
+
+    hard = _room(0, m.ctx_budget) - COMPACT_MIN_ROOM
+    limit = min(hard, _room(0, m.ctx_budget) - _reserve(m.ctx_budget))
+    fitted = None
+    if results and used > hard:
+        fitted = _fit_results(results, used, limit, count, hard_limit=hard)
+    elif results and used < limit:
+        # Limit the size of a speculative request even for unbounded tools.
+        extra = int(m.ctx_budget * ratio)
+        expanded = []
+        for r in results:
+            text = tools_mod.restore_result(r.text, len(r.text) + extra)
+            expanded.append(_ToolResult(r.name, r.arguments, text))
+            extra -= len(text) - len(r.text)
+        if expanded != results:
+            total = count(expanded)
+            if total is not None:
+                fitted = ((expanded, total) if total <= limit else
+                          _fit_results(expanded, total, limit, count, floor=(results, used)))
+    if fitted is not None:
+        page, used = fitted
+        messages = build(page)
+    return messages, used, size is not None
+
+
 def _reason(
     ctx,
     system_prompt: str,
@@ -1105,6 +1239,9 @@ def _reason(
     the history cannot be continued or leaves too little room to answer,
     fold it into a plain task with the results written in and the work on
     those turns summarised. A context-wall rescue needs that work too.
+    Before folding, try smaller results from the latest turn, not smaller
+    reasoning traces. If a usable prompt is far below the reserve, only
+    adopt a complete fold that demonstrably frees space.
     """
     ctx.status(role=role_label(role))
     # Every reasoning request in the conversation uses this role's model
@@ -1126,7 +1263,7 @@ def _reason(
     closed = not tools
     folded = False
     finish = "The tools are closed now: give your answer, in the format asked for."
-    last_result = ""
+    checkpoint = ""  # suffix of this turn's last result; never trimmed
     plain_task = user_prompt  # before any lookup, or replaced on a fold
 
     def _no_lookup_room(room: int) -> bool:
@@ -1136,9 +1273,12 @@ def _reason(
 
     max_rounds = tools.max_rounds() if tools else ctx.settings.max_tool_rounds
     base_options = _call_options(m)
-    # The tool calls made and their results, as text: what a compaction
-    # rescue folds into the task it re-sends.
-    tool_notes: List[str] = []
+    # Each view retains its original source for folds and continuations;
+    # the messages themselves contain only the text shown to the agent.
+    tool_notes: list[_ToolResult] = []
+    unsent = 0  # only these trailing results may still change
+    turn_work = 0  # readable characters in the latest assistant tool turn
+    recovery_tried = False
     rounds = 0
     # Keep the wire fields separate from the readable work. The former go
     # back verbatim on their assistant turns. Only readable work belongs in
@@ -1151,22 +1291,23 @@ def _reason(
     probing_choice: Optional[bool] = None  # True: explicit, False: empty or late
     checkpointed = 0  # work already carried in a tool result
     checkpoint_cost = 0  # reserved once across all calls in the current turn
-    uncompacted_at = -1  # don't exhaust retries twice on the same work
+    # work is append-only until a fold is accepted. Cache its covered
+    # prefix and the exact unprocessed remainder even for a rejected fold.
+    compacted_until = 0
+    cached_summary = cached_rest = ""
     withdrawal_notes = ""  # work in an empty reply or late tool request
     ignore_reasoning = False  # known absent from the prompt, not necessarily the wire
     fold_failed = False
-    # The server's count of the last prompt it was sent, and how many
-    # messages that prompt held: the next prompt in this call is that count
-    # plus an estimate of only what was appended since (_used). None before
-    # any count came back, and again whenever the conversation is reshaped
-    # rather than appended to (closing tools, a fold, changing the wire
-    # fields or protocol), since the count no longer describes a prefix.
+    # An exact full count, or a counted prefix plus an estimated suffix
+    # (_used). Keep it across edits to the suffix, but never across a
+    # change to the prefix, template options, or protocol.
     measured: Optional[Tuple[int, int]] = None
+    replay_controls: dict = {}
 
     def _replay() -> Tuple[str, str, Optional[dict]]:
         """Decide before budgeting the result as well as the next call.
         A template may ignore traces in only one of the closure modes."""
-        nonlocal ignore_reasoning, measured
+        nonlocal ignore_reasoning, measured, replay_controls
         field = ""
         mode = "native" if native else "json"
         options: Optional[dict] = {}
@@ -1182,18 +1323,21 @@ def _reason(
             options = (m.backend.replay_options(field, mode, m.spec.effort, ctx.loop.cancel)
                        if echo else None)
         ignored = echo and options is None
-        if ignored != ignore_reasoning:
+        if ignored != ignore_reasoning or (options or {}) != replay_controls:
             ignore_reasoning, measured = ignored, None
+            replay_controls = options or {}
         return field, mode, options
 
-    def _used(outgoing: List[Dict[str, Any]]) -> int:
-        if ignore_reasoning:
-            outgoing = messages  # budget the checkpoint, not also the ignored wire fields
+    def _used(outgoing: List[Dict[str, Any]], ratio: Optional[float] = None) -> int:
+        """Use the same measured prefix and calibration for every trial."""
         if measured is None:
-            return _estimate_tokens(m, outgoing, specs)
+            return _estimate_tokens(m, outgoing, specs, ratio=ratio,
+                                    ignore_reasoning=ignore_reasoning)
         tokens, sent = measured
-        return tokens + (_estimate_tokens(m, outgoing[sent:])
-                         if len(outgoing) > sent else 0)
+        if len(outgoing) > sent:
+            tokens += _estimate_tokens(m, outgoing[sent:], ratio=ratio,
+                                       ignore_reasoning=ignore_reasoning)
+        return tokens
 
     def _spare() -> int:
         """Tokens the prompt as it now stands has left before the reserve."""
@@ -1225,15 +1369,22 @@ def _reason(
         return [{**m, **traces[i]} if i in traces else m
                 for i, m in enumerate(messages)]
 
+    def _last_result() -> str:
+        return tool_notes[-1].body(native) + checkpoint
+
     def _close(why: str) -> None:
         """Keep the prefix of every assistant turn intact: change only the
         last tool result, which the model hasn't seen yet."""
         nonlocal closed, specs, measured, probing
-        closed, measured, probing = True, None, False
+        closed, probing = True, False
+        # Native closure can change the template even with tools retained.
+        # JSON closure changes only the unsent result, not its prefix.
+        if native or not tool_notes or (measured and measured[1] > len(messages) - unsent):
+            measured = None
         if not tool_notes or (m.tool_choice_refused and not m.backend.requires_tool_prefix):
             specs = None
         if tool_notes:
-            messages[-1] = {**messages[-1], "content": last_result + "\n\n" + finish}
+            messages[-1] = {**messages[-1], "content": _last_result() + "\n\n" + finish}
             ctx.ui.log(f"  {role} {why}; closing lookups.", verbose)
         else:
             # No room for even one lookup: omit the hints and JSON protocol.
@@ -1251,103 +1402,185 @@ def _reason(
         ctx.ui.log(f"  {role} {why}; retrying with tool declarations removed.", verbose)
         return True
 
+    def _compact_work() -> tuple[str, str]:
+        """One attempt per version of this conversation's readable work.
+        Never pass a partial summary off as covering the missing suffix."""
+        nonlocal compacted_until, cached_summary, cached_rest
+        if compacted_until != len(work):
+            pending = "\n\n".join(filter(None, [cached_rest, *work[compacted_until:]]))
+            try:
+                cached_summary, cached_rest = _compact_trace(
+                    ctx, role, pending, "", verbose, cached_summary)
+            except llm.TerminalError:
+                cached_rest, compacted_until = pending, len(work)
+                raise
+            compacted_until = len(work)
+        return cached_summary, cached_rest
+
     def _checkpoint_text() -> str:
         """Prepare the work the server can't replay before allocating
         room to tool results. A later refusal can also require one."""
-        nonlocal uncompacted_at
+        nonlocal compacted_until, cached_summary, cached_rest
         if checkpointed == len(work):
             return ""
         ctx.ui.log(f"  {role}: carrying prior reasoning in the tool result "
                    "because the server cannot replay it.", verbose)
-        text, outstanding = _compact_trace(ctx, role, "\n\n".join(work[checkpointed:]),
-                                           "", verbose)
+        if not checkpointed:
+            text, outstanding = _compact_work()
+        else:
+            # The server needs only the delta since its last checkpoint.
+            delta = "\n\n".join(work[checkpointed:])
+            text, outstanding = _compact_trace(ctx, role, delta, "", verbose)
+            # A rejected optional fold may already cover part or all of
+            # this delta. Only append to the cache at its exact boundary.
+            if compacted_until == checkpointed:
+                if cached_rest:
+                    cached_rest += "\n\n" + delta  # keep the gap in order
+                else:
+                    cached_summary = "\n\n".join(filter(None, (cached_summary, text)))
+                    cached_rest = outstanding
+                compacted_until = len(work)
         note = f"\n\n<compaction-summary>\n{text}\n</compaction-summary>" if text else ""
         if outstanding:
             # A refusal probe can still succeed without losing the work.
             # Carry only readable text; the normal count below checks fit.
-            uncompacted_at = len(work)
             ctx.ui.log(f"  {role}: carrying unsummarised work verbatim.", verbose)
             note += f"\n\n<prior-work>\n{outstanding}\n</prior-work>"
         return note
 
     def _attach_checkpoint(note: str) -> None:
         """Only the final, unsent result changes, even for parallel calls."""
-        nonlocal checkpointed, last_result, measured
+        nonlocal checkpointed, checkpoint, measured
         if not note:
             return
-        last_result += note
-        messages[-1] = {**messages[-1], "content": last_result}
-        checkpointed, measured = len(work), None
+        checkpoint += note
+        messages[-1] = {**messages[-1], "content": _last_result()}
+        checkpointed = len(work)
+        if measured and measured[1] > len(messages) - max(1, unsent):
+            measured = None
         messages[-1]["content"] += "\n\n" + (finish if closed else _room_line())
 
-    def _task_without_tools() -> str:
-        """The task for a fold or a continuation: no hints, with the tool
-        results and what they led to (ToolSet.fold_notes: the agent's files)."""
-        task = user_prompt
-        if tool_notes:
-            task += ("\n\n---\nResults of the tool calls you made:\n\n"
-                     + "\n\n".join(tool_notes))
-            notes = tools.fold_notes()
-            if notes:
-                task += "\n\n---\n" + notes
-        return task
+    def _tool_tail() -> str:
+        """State left by the calls (e.g. scripts), independent of result size."""
+        notes = tools.fold_notes() if tool_notes else ""
+        return "\n\n---\n" + notes if notes else ""
 
     def _tool_partial() -> Tuple[str, str, Dict[str, str]]:
         """A failed or overfull fold still has work for the reviser."""
         return "", "ceiling", {"summary": summary, "thinking": "\n\n".join(work),
                                "answer": ""}
 
-    def _fold(why: str) -> None:
+    def _fold(why: str, *, improve_on: Optional[int] = None) -> bool:
+        """Build a new plain task before changing the live conversation.
+        For a reserve shortfall we still have a usable prompt: keep it if
+        compaction fails or the replacement doesn't buy meaningful room."""
         nonlocal closed, specs, folded, probing, probing_choice, measured
-        nonlocal summary, plain_task, fold_failed
-        if COMPACT_ENABLED and len(work) == uncompacted_at:
-            # Already tried compaction and the verbatim checkpoint could
-            # not be used. Return the full original work instead of losing it.
+        nonlocal summary, plain_task, fold_failed, unsent
+        nonlocal ignore_reasoning, replay_controls
+        optional = improve_on is not None
+        try:
+            condensed, outstanding = _compact_work()
+        except llm.TerminalError as e:
+            if not optional:
+                raise
+            ctx.ui.log(f"  {role}: reserve compaction failed: {e}", verbose)
+            return False
+        if optional and outstanding:
+            return False
+        tail = _tool_tail()
+        if condensed:
+            tail += f"\n\n<compaction-summary>\n{condensed}\n</compaction-summary>"
+        if outstanding:
+            # A required fold can still carry failed chunks verbatim.
+            tail += f"\n\n<prior-work>\n{outstanding}\n</prior-work>"
+        candidate, used, counted = _plain_prompt(
+            ctx, m, base_system, user_prompt, tool_notes, tail + "\n\n---\n" + finish)
+        if improve_on is not None:
+            if not counted:
+                if measured is not None and measured[1] == len(messages):
+                    return False  # don't trade a counted prompt for a guess
+                # Recalibration during compaction isn't itself a gain.
+                improve_on = max(improve_on, _room(_used(_outgoing()), ctx_budget))
+            # A few tokens of framing aren't worth summarising a long
+            # proof. Require a gain of at least 5% of the reply reserve.
+            if _room(used, ctx_budget) < improve_on + reserve // 20:
+                return False
+        plain_task, summary = candidate[-1]["content"], condensed
+        work[:] = [outstanding] if outstanding else []
+        if outstanding and _room(used, ctx_budget) < COMPACT_MIN_ROOM:
             fold_failed = True
-            return
-        task = _task_without_tools()
-        if work and not COMPACT_ENABLED:
-            # The plain task may fit even if the tool conversation didn't.
-            # Keep work for the partial if the ordinary room check fails.
-            task += "\n\n<prior-work>\n" + "\n\n".join(work) + "\n</prior-work>"
-        elif work:
-            summary, outstanding = _compact_trace(ctx, role, "\n\n".join(work), "", verbose)
-            if outstanding:
-                # Hand off the covered prefix and the untouched suffix.
-                work[:] = [outstanding]
-                fold_failed = True
-                return
-            work.clear()
-            task += f"\n\n<compaction-summary>\n{summary}\n</compaction-summary>"
-        plain_task = task + "\n\n---\n" + finish
-        messages[:] = [
-            {"role": "system", "content": base_system},
-            {"role": "user", "content": plain_task},
-        ]
+            return False
+        messages[:] = candidate
         traces.clear()
-        closed, specs, measured = True, None, None
+        ignore_reasoning, replay_controls = False, {}
+        closed, specs, unsent = True, None, 0
+        measured = (used, len(candidate)) if counted else None
         folded = True
         probing, probing_choice = False, None
         ctx.ui.log(f"  {role} {why}; asking in one plain message with its "
             f"{len(tool_notes)} tool result(s) written in.", verbose)
+        return True
 
     def _run(name: str, arguments: Any, call_id: str | None = None,
              *, remaining: int = 1) -> None:
         """Run once, budgeting for the assistant turn and earlier results
-        in the round. Keep the last result without its temporary room line."""
-        nonlocal last_result
+        in the round. Keep the result separate from instructions and work."""
+        nonlocal unsent
         cancel_mod.check(ctx.loop.cancel)
-        result = tools.run(name, arguments, budget=_result_budget(remaining))
+        budget = _result_budget(remaining)
+        result = tools.run(name, arguments, budget=budget)
         shown = arguments if isinstance(arguments, str) else json.dumps(arguments)
-        ctx.ui.log(f"  {role} called {name}({shown[:200]})", verbose)
-        tool_notes.append(f"{name}({shown}) returned:\n{result}")
-        if call_id is not None:
-            messages.append({"role": "tool", "tool_call_id": call_id,
-                             "content": result})
-        else:
-            messages.append({"role": "user", "content": f"Result of {name}:\n{result}"})
-        last_result = messages[-1]["content"]
+        skipped = "; no room to run it" if budget <= 0 else ""
+        ctx.ui.log(f"  {role} called {name}({shown[:200]}){skipped}", verbose)
+        entry = _ToolResult(name, shown, result)
+        tool_notes.append(entry)
+        unsent += 1
+        message = ({"role": "tool", "tool_call_id": call_id}
+                   if call_id is not None else {"role": "user"})
+        messages.append({**message, "content": entry.body(native)})
         messages[-1]["content"] += "\n\n" + _room_line()
+
+    def _refit(outgoing: list[dict], used: int, counted: bool, ratio: float,
+               options: dict, choice: Optional[str]) -> int:
+        """Recount with the same template controls as generation. Only
+        replace the unsent suffix, never a prefix of a signed turn."""
+        nonlocal measured
+
+        def suffix(page: list[_ToolResult]) -> list[dict]:
+            tail = [{**msg, "content": r.body(native)}
+                    for msg, r in zip(outgoing[-unsent:], page)]
+            tail[-1]["content"] += checkpoint + "\n\n" + finish
+            return tail
+
+        def count(page: list[_ToolResult]) -> Optional[int]:
+            trial = outgoing[:-unsent] + suffix(page)
+            if counted:
+                return m.backend.count_tokens(trial, specs, cancel=ctx.loop.cancel,
+                                              options=options, tool_choice=choice)
+            return _used(trial, ratio)
+
+        hard = _room(0, ctx_budget) - COMPACT_MIN_ROOM
+        fitted = _fit_results(tool_notes[-unsent:], used,
+                              min(hard, _room(0, ctx_budget) - reserve), count,
+                              hard_limit=hard)
+        if fitted is None:
+            return used
+        page, size = fitted
+        tool_notes[-unsent:] = page
+        messages[-unsent:] = suffix(page)
+        outgoing[-unsent:] = messages[-unsent:]
+        if counted:
+            measured = (size, len(outgoing))
+        saved = f"{used - size:,}" if counted else f"~{used - size:,}"
+        ctx.ui.log(f"  {role}: trimmed unsent tool results, freeing "
+                   f"{saved} tokens for the reply.", verbose)
+        return size
+
+    def _budget_line(room: int, counted: bool) -> str:
+        source = "counted" if counted else "estimated"
+        short = f", shortfall {reserve - room:,}" if room < reserve else ""
+        return (f"{room:,} tokens available for thinking and answering "
+                f"({source} prompt, reserve {reserve:,}{short})")
 
     attempt = 0
     while settings_mod.below(attempt, ctx.settings.llm_max_retries):
@@ -1375,21 +1608,57 @@ def _reason(
             # unavailable the checkpoint already included it with the rest.
             note = f"\n\n<prior-work>\n{withdrawal_notes}\n</prior-work>"
             outgoing = [*outgoing[:-1], {**outgoing[-1],
-                        "content": last_result + note + "\n\n" + finish}]
+                        "content": _last_result() + note + "\n\n" + finish}]
         # As much room as the budget has left, recomputed for this prompt:
         # the prompt differs every iteration and every role — and grows
         # with each tool round — and there is no point asking for more than
         # the budget holds or less than it does. The server counts the
         # prompt exactly, tools field included, where it can; that count
         # is then what _used builds on until the conversation is reshaped.
-        counted = m.backend.count_tokens(outgoing, specs, cancel=ctx.loop.cancel,
-                                         options=options, tool_choice=choice)
-        if counted is not None:
-            measured = (counted, len(outgoing))
-        room = _room(_used(outgoing), ctx_budget)
+        # A transport retry can still have an exact count for the whole
+        # unchanged prompt. Never compare it to character-only trials.
+        prefix = measured
+        if measured is not None and measured[1] == len(outgoing):
+            counted = measured[0]
+        else:
+            counted = m.backend.count_tokens(outgoing, specs, cancel=ctx.loop.cancel,
+                                             options=options, tool_choice=choice)
+            if counted is not None:
+                measured = (counted, len(outgoing))
+        ratio = m.backend.chars_per_token()
+        used = _used(outgoing, ratio)
+        room = _room(used, ctx_budget)
         if not closed and _no_lookup_room(room):
-            _close(f"has reached the reply's reserve (~{room:,} tokens left)")
+            # The count including the temporary room line is obsolete.
+            # _close checks whether the earlier prefix remains valid.
+            measured = prefix
+            why = "is below" if room < reserve else "is near"
+            _close(f"{why} its {reserve:,}-token reply reserve")
             continue
+        # Decide on the actual closed history: disabling tools can itself
+        # change replay, template cost and the need for a checkpoint.
+        reported_room = None
+        if unsent and room < reserve:
+            reported_room = room
+            results = sum(len(r.text) for r in tool_notes[-unsent:])
+            ctx.ui.log(f"  {role}: {_budget_line(room, counted is not None)}; "
+                       f"latest tool turn (characters): reasoning/prose {turn_work:,}, "
+                       f"results {results:,}, checkpoint {len(checkpoint):,}.", verbose)
+            used = _refit(outgoing, used, counted is not None, ratio, options, choice)
+            room = _room(used, ctx_budget)
+        # One speculative rescue for a loss of at least a quarter of the
+        # reserve. Smaller misses don't justify replacing verbatim work.
+        if (COMPACT_MIN_ROOM <= room <= reserve * 3 // 4 and tool_notes
+                and not folded and work and COMPACT_ENABLED and not recovery_tried
+                and not (compacted_until == len(work) and cached_rest)):
+            recovery_tried = True
+            if _fold("recovered reply space by compacting its tool reasoning",
+                     improve_on=room):
+                continue
+            ctx.ui.log(f"  {role}: compaction did not safely free reply space; "
+                       "keeping the original tool history.", verbose)
+        if room != reported_room and ((closed and tool_notes) or room < reserve):
+            ctx.ui.log(f"  {role}: {_budget_line(room, counted is not None)}.", verbose)
         if room < COMPACT_MIN_ROOM:
             if tool_notes and not folded:
                 _fold(f"left only ~{room:,} tokens for its answer")
@@ -1476,6 +1745,9 @@ def _reason(
             _retry_pause(ctx, attempt, e, role, verbose)
             continue
 
+        # Freeze these messages forever. Keep the renderers separately
+        # in tool_notes: only a new plain prompt may restore more text.
+        unsent = 0
         prompt_tokens = reply.usage.get("prompt_tokens")
         if isinstance(prompt_tokens, int) and prompt_tokens > 0:
             measured = (prompt_tokens, len(outgoing))
@@ -1524,6 +1796,8 @@ def _reason(
                     measured = None
                 continue
             rounds += 1
+            turn_work = sum(map(len, work[before:]))
+            checkpoint = ""
             if reply.reasoning_field:
                 traces[len(messages)] = reply.reasoning_field
             _, _, replay = _replay()
@@ -1573,18 +1847,27 @@ def _reason(
             # continuation offers no tools; what was looked up rides along
             # in the task.
             partial: Optional[Dict[str, str]] = None
-            if work:
+            unchanged_failure = False
+            if not folded and compacted_until:
+                # An optional fold may have produced a useful summary
+                # without buying enough space to replace the conversation.
+                summary = cached_summary
+                new = work[compacted_until:]
+                unchanged_failure = bool(cached_rest and not new and not thinking.strip())
+                thinking = "\n\n".join(filter(None, [cached_rest, *new, thinking]))
+            elif work:
+                unchanged_failure = folded and work == [cached_rest] and not thinking.strip()
                 thinking = "\n\n".join([*work, thinking])
-            if not COMPACT_ENABLED:
+            if not COMPACT_ENABLED or unchanged_failure:
                 partial = {"summary": summary, "thinking": thinking, "answer": content}
             elif thinking.strip() or content.strip() or summary:
-                task = _task_without_tools()
+                tail = _tool_tail()
                 if tool_notes or not closed:
-                    task += ("\n\n---\nThe tools are closed now: make no more tool "
+                    tail += ("\n\n---\nThe tools are closed now: make no more tool "
                              "calls, and finish with what you have.")
                 resumed, partial = _resume_compacted(
-                    ctx, role, base_system, task, thinking, content, verbose,
-                    summary=summary,
+                    ctx, role, base_system, user_prompt, thinking, content, verbose,
+                    summary=summary, results=tool_notes, tool_tail=tail,
                 )
                 if resumed:
                     ctx.ui.log(f"  {role} completed after compaction + "

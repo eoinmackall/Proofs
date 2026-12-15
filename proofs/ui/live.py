@@ -1,9 +1,15 @@
 """The live terminal block: a compact view of the run, redrawn in place.
 
-While a run is live, the terminal's alternate screen holds, at its top,
-the lines the run printed before the block first came up (the startup
-lines: the workspace, the run id, the models, the mode, the DAG's warnings),
-as many as fit above the block, and then one block:
+While a run is live, the terminal's alternate screen holds, at its top, a
+title: the command and what it was asked to do (command(): "proofs run",
+the conjecture, how many loops, the strategy, the verifiers, ...). Under it
+are the lines the run printed before the block first came up (the startup
+lines: the workspace, the run id, the models and the server checks, the
+code tools, the mode, the DAG's warnings), and then one block. When the
+startup lines do not all fit above the block, the last ones show, with a
+line saying which, and the arrows, Page Up/Down, Home and End (and the
+wheel, which kitty sends as arrows here) scroll them (scroll(), read by
+ui.input.HotKey); the title stays. The block:
 
     the last few log lines (LOG_LINES), each with the agent that logged
         it and what kind of line it is (tool call, accept, reject, ...),
@@ -87,6 +93,10 @@ _KIND_STYLES = {
     "warning": "#d3869b",
     "compaction": "#fabd2f",
 }
+# The title's command name ("proofs run"): the purple of the window
+# borders on the author's desktop (Hyprland's col.active_border,
+# rgb(118,115,189)). A terminal without truecolor gets the nearest colour.
+_TITLE_STYLE = "bold #7673bd"
 _LEADING_LABEL = re.compile(r"^\s*(warning|error):\s*", re.I)
 
 
@@ -185,7 +195,8 @@ class _Block:
         log = ui.recent()
 
         rows = ui.board.snapshot()
-        room = ui.console.size.height - self._FIXED - max(1, len(log))
+        room = (ui.console.size.height - self._FIXED - max(1, len(log))
+                - (1 if ui.command_fields() is not None else 0))
         shown, hidden = _cap(rows, max(1, min(MAX_AGENT_ROWS, room)))
 
         table = Table(box=None, pad_edge=False, expand=True, show_edge=False,
@@ -209,33 +220,50 @@ class _Block:
         if hidden:
             parts.append(Text(_more(hidden), style="dim", no_wrap=True,
                               overflow="ellipsis"))
-        # The startup lines get the rows the block leaves, less one for the
-        # blank line between them and the block: each is one row (cut, not
-        # wrapped), and those that do not fit are counted on the last.
+        # The screen's title, on its first line: the command and what it
+        # was asked to do (LiveUI.command). Then the startup lines, in the
+        # rows the block leaves less one for the blank line between them
+        # and the block: each is one row (cut, not wrapped), and those that
+        # do not fit are scrolled (LiveUI.scroll).
+        command = ui.command_fields()
+        title = []
+        if command is not None:
+            name, details = command
+            title = [Text.assemble((name, _TITLE_STYLE), "  ", ", ".join(details),
+                                   no_wrap=True, overflow="ellipsis")]
         height = (self._FIXED + max(1, len(log)) + len(shown)
-                  + (1 if hidden else 0))
-        banner = _fit(ui.banner(), ui.console.size.height - height - 1)
-        if banner:
-            parts[:0] = [*banner, Text("")]
+                  + (1 if hidden else 0) + len(title))
+        banner = _fit(ui, ui.console.size.height - height - 1)
+        top = [*title, *banner]
+        if top:
+            parts[:0] = [*top, Text("")]
         return Group(*parts)
 
 
-def _fit(lines: List[str], room: int) -> List[Any]:
+def _fit(ui: "LiveUI", room: int) -> List[Any]:
     """The startup lines in at most room rows, one row each: all of them
-    when they fit, otherwise the first ones and "... N more startup lines"
-    (they are on the terminal's own screen, back when the run ends)."""
+    when they fit. Otherwise a window of room - 1 of them, as far back
+    from the last as the operator has scrolled (the last ones until they
+    do, as a terminal shows them), and under it a line saying which they
+    are and how to scroll."""
     from rich.text import Text
 
+    lines = ui.banner()
     if room <= 0 or not lines:
+        ui.scroll_window(0, 0)
         return []
-    if len(lines) > room:
-        more = len(lines) - (room - 1)
-        lines = lines[:room - 1]
-        tail = [Text(f"... {more} more startup line(s), on screen when the "
-                     f"run ends", style="dim", no_wrap=True,
-                     overflow="ellipsis")]
+    if len(lines) <= room:
+        ui.scroll_window(0, 0)
+        tail: List[Any] = []
     else:
-        tail = []
+        view = room - 1
+        back = ui.scroll_window(view, len(lines) - view)
+        first = len(lines) - view - back
+        hint = f"startup lines {first + 1}-{first + view} of {len(lines)}"
+        if ui.scrollable():
+            hint += "  (\u2191/\u2193, PgUp/PgDn, Home/End or the wheel to scroll)"
+        lines = lines[first:first + view]
+        tail = [Text(hint, style="dim", no_wrap=True, overflow="ellipsis")]
     return [Text(line.expandtabs(), no_wrap=True, overflow="ellipsis")
             for line in lines] + tail
 
@@ -309,6 +337,8 @@ class LiveUI(PlainUI):
         super().__init__()
         self.started = time.monotonic()
         self._header: Dict[str, str] = {}
+        # The command line's echo (command()): the block's first line.
+        self._command: Any = None
         self._lock = threading.Lock()
         self._recent: Deque[_Entry] = collections.deque(maxlen=LOG_LINES)
         # The lines printed before the block first comes up, which the
@@ -317,6 +347,15 @@ class LiveUI(PlainUI):
         # what prints now (a paused prompt, the end) is not among them.
         self._banner: List[str] = []
         self._shown_once = False
+        # Scrolling them, when they do not all fit: how many lines back
+        # from the last the window ends (0: at the last), and, from the
+        # last draw, the window's height and how far back it can go.
+        self._back = 0
+        self._view = 0
+        self._max_back = 0
+        # The key listener (ui.input.HotKey) that calls scroll(), when there
+        # is one (listen()): paused() takes the terminal back from it.
+        self._keys: Any = None
         # Which agent each thread is, from its status() calls: its log
         # lines are labelled with it.
         self._agents: Dict[int, str] = {}
@@ -422,6 +461,40 @@ class LiveUI(PlainUI):
         with self._lock:
             self._recent.append(_Entry(agent, _kind(message, err), text))
 
+    def listen(self, keys: Any) -> None:
+        """keys (a ui.input.HotKey made with on_scroll=self.scroll) reads
+        the terminal while the block is up: paused() pauses it too, so a
+        prompt's input() gets every key."""
+        self._keys = keys
+
+    def scrollable(self) -> bool:
+        return bool(self._keys is not None and self._keys.available)
+
+    def scroll(self, key: str) -> None:
+        """A scroll key (ui.input._SCROLL_KEYS), from the listener's thread:
+        moves the window over the startup lines and redraws at once."""
+        with self._lock:
+            step = {"up": 1, "down": -1, "page up": max(1, self._view),
+                    "page down": -max(1, self._view)}.get(key, 0)
+            if key == "home":
+                back = self._max_back
+            elif key == "end":
+                back = 0
+            else:
+                back = self._back + step
+            self._back = max(0, min(self._max_back, back))
+        with self._drawing:
+            if self._running:
+                self._live.refresh()
+
+    def scroll_window(self, view: int, max_back: int) -> int:
+        """Record the window the block draws (view lines, at most max_back
+        back from the last) and return how far back it is, kept within."""
+        with self._lock:
+            self._view, self._max_back = view, max_back
+            self._back = max(0, min(max_back, self._back))
+            return self._back
+
     def banner(self) -> List[str]:
         """The startup lines, without the blank lines at either end."""
         with self._lock:
@@ -462,6 +535,15 @@ class LiveUI(PlainUI):
             for key, value in fields.items():
                 self._header[key] = "" if value is None else str(value)
 
+    def command(self, name: str, details: list) -> None:
+        with self._lock:
+            self._command = (name, [str(d) for d in details])
+
+    def command_fields(self) -> Any:
+        """(name, details) from command(), or None before it."""
+        with self._lock:
+            return self._command
+
     def header_fields(self) -> Dict[str, str]:
         with self._lock:
             return dict(self._header)
@@ -469,6 +551,20 @@ class LiveUI(PlainUI):
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:
         ident = threading.get_ident()
+        # The key listener first, and outside _drawing: it waits for the
+        # listener to be idle, and a scroll() in progress holds _drawing.
+        keys = self._keys
+        if keys is not None:
+            keys.pause()
+        try:
+            with self._paused(ident):
+                yield
+        finally:
+            if keys is not None:
+                keys.resume()
+
+    @contextlib.contextmanager
+    def _paused(self, ident: int) -> Iterator[None]:
         with self._drawing:
             with self._lock:
                 self._pauses += 1

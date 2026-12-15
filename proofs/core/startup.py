@@ -124,15 +124,16 @@ The window is shared by the prompt and the reply, and the server is told
 only the max_tokens reason() asks for, so the room for thinking and
 answering is kept here. Every agent prompt that shows the lemma window is
 fitted before it is sent (_fit_prompt): one that would leave less than the
-reply's reserve (RESERVE_TOKENS) plus room for lookups (LOOKUP_ROOM) is
-rebuilt with a smaller window — the lemmas moved out of it are one search
-away. Inside a call, the prompt is sized from the server's
-own count of the last one plus what was appended since; lookups close once
-the prompt reaches the reserve, a result that would cut into it is trimmed
-to fit, and each result tells the model how much room is left. A prompt
-that leaves less than COMPACT_MIN_ROOM even so is never sent: reason()
-returns "too_large", and each caller does something other than send it
-again.
+reply's reserve (a quarter of the role's effective window) plus room for
+lookups (up to LOOKUP_ROOM) is rebuilt with a smaller lemma window — the
+lemmas moved out of it are one search away. Lookups close when another
+useful result is unlikely to fit. The closed prompt is counted where
+possible, and the latest unsent results can be trimmed without running
+tools again. A long reasoning turn may itself spend the reserve: for a
+large shortfall reason() tries a fold, keeping a usable conversation if
+compaction doesn't help. The reserve is a target, not a generation limit.
+A prompt leaving less than COMPACT_MIN_ROOM is never sent: fold the tool
+history, return partial work or report an initial prompt as "too_large".
 
 In --mode manual the picker is a person, and picking is two decisions rather
 than one: which lemma, and who proves it. A number and Enter means you prove
@@ -217,7 +218,7 @@ from ..axioms import AxiomsError
 from ..cli.flags import (
     add_backend_flags, add_lemma_window_flags, add_settings_file_flag,
     add_settings_flags,
-    add_tool_flags, model_flags,
+    add_tool_flags, command_line, model_flags,
 )
 from ..loops.mode import DEFAULT_MODE, HOTKEY_KEYS
 from ..loops.parallel import run_parallel
@@ -408,6 +409,7 @@ def main(
     )
     ctx.ui.header(conjecture=paths.root.name, model=ctx.models.summary(),
                   run=run.id)
+    ctx.ui.command("proofs run", command_line("run", args, paths.root.name))
     # Build the first snapshot; subsequent refreshes report new warnings.
     try:
         dag = ctx.dag
@@ -430,7 +432,10 @@ def main(
             f"{'automatic' if ctx.run.mode == 'manual' else 'manual'} "
             f"from the next planning step."
         ),
+        # The live block's scroll keys, read by the same listener.
+        on_scroll=getattr(ctx.ui, "scroll", None),
     ).start()
+    ctx.ui.listen(ctx.run.hotkey)
     if ctx.run.mode == "auto" and ctx.run.hotkey.hint():
         ctx.ui.log(f"mode=auto {ctx.run.hotkey.hint()}", args.verbose)
     elif ctx.run.mode == "manual":

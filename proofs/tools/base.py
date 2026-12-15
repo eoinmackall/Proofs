@@ -34,7 +34,10 @@ answer still to come, so run() takes the room left for it, in characters
 (reason() works it out before each call, keeping its reply reserve out of
 it). A tool that knows its own structure trims to whole entries
 (fit_entries: lookup_lemmas and search_lemmas return whole statements); any
-other result is cut at a line boundary, with a marker saying so.
+other result is cut at a line boundary, with a marker saying so. If the
+full prompt counts higher than expected, reason() can apply a smaller
+budget, or restore more of the result on a fresh task, without calling
+the handler a second time.
 """
 
 from __future__ import annotations
@@ -75,22 +78,60 @@ class Tool:
     on_close: Optional[Callable[[], None]] = None
 
 
+class _ResultPage(str):
+    """A model-facing view with a pure renderer over the original result.
+    Even a NO_ROOM view can have a source. A skipped tool has none."""
+
+    full_size: int
+    refit: Callable[[int], str]
+
+
+def restore_result(text: str, budget: int) -> str:
+    """Expand a shortened view for a fresh prompt. Never rerun a tool."""
+    if not isinstance(text, _ResultPage):
+        return text
+    if text == NO_ROOM:
+        # Even the placeholder may be longer than the actual result.
+        return text.refit(budget)
+    if len(text) < min(budget, text.full_size):
+        expanded = text.refit(budget)
+        if len(expanded) > len(text):
+            return expanded
+    return text
+
+
 def cut_to_budget(text: str, budget: Optional[int]) -> str:
     """text, cut at a line boundary to at most budget characters with a
     marker saying how much was left out — the generic trim, for a result
     whose tool does not trim itself. Unchanged when it fits or there is no
-    budget; NO_ROOM when not even one line fits."""
+    budget. If no line fits, return NO_ROOM or, for an error, preserve
+    the reason in the space available for that placeholder."""
     if budget is None or len(text) <= budget:
         return text
+    if isinstance(text, _ResultPage):
+        return text.refit(budget)
     marker = (
         f"\n[... cut here: the full result is {len(text):,} characters and "
         "the context window has room for only part of it. Room is running "
         "out: answer with what you have.]"
     )
     end = text.rfind("\n", 0, max(budget - len(marker), 0))
-    if end <= 0:
-        return NO_ROOM
-    return text[:end] + marker
+    if end > 0:
+        shown = text[:end] + marker
+    elif text.startswith("error:"):
+        # An invalid call is not a missing result. The NO_ROOM placeholder
+        # would itself have taken this much space even for a tiny budget.
+        room = max(budget, len(NO_ROOM))
+        if len(text) <= room:
+            return text
+        cut = " … [error cut for context]"
+        shown = text[:room - len(cut)] + cut
+    else:
+        shown = NO_ROOM
+    page = _ResultPage(shown)
+    page.full_size = len(text)
+    page.refit = lambda size: cut_to_budget(text, size)
+    return page
 
 
 def fit_entries(entries: List[Any], render: Callable[[List[Any], int], str],
@@ -101,15 +142,18 @@ def fit_entries(entries: List[Any], render: Callable[[List[Any], int], str],
     k that fits; NO_ROOM when not even one does. Half a statement is worse
     than none — the model would build on a hypothesis list cut short."""
     text = render(entries, 0)
-    if budget is None or len(text) <= budget:
-        return text
-    best = NO_ROOM
-    for k in range(1, len(entries)):
-        trial = render(entries[:k], len(entries) - k)
-        if len(trial) > budget:
-            break
-        best = trial
-    return best
+    full_size = len(text)
+    if budget is not None and full_size > budget:
+        text = NO_ROOM
+        for k in range(1, len(entries)):
+            trial = render(entries[:k], len(entries) - k)
+            if len(trial) > budget:
+                break
+            text = trial
+    page = _ResultPage(text)
+    page.full_size = full_size
+    page.refit = lambda size: fit_entries(entries, render, size)
+    return page
 
 
 @dataclass

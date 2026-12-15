@@ -33,6 +33,12 @@ class PlainUI:
         """The run-wide line a live renderer draws above the board
         (conjecture, model, run, iteration); not drawn here."""
 
+    def command(self, name: str, details: list) -> None:
+        """The command the run is ("proofs run") and what it was asked to
+        do (cli.flags.command_line), which a live renderer draws as the
+        block's first line; not drawn here, where the command line is in
+        the shell's history above."""
+
     def start(self) -> None:
         """Begin drawing (a live renderer); nothing to do here."""
 
@@ -56,6 +62,10 @@ class PlainUI:
         """The calling thread, which was agent, is leaving without a row to
         retire (label). Nothing to do here; a live renderer drops the
         thread's label (LiveUI)."""
+
+    def listen(self, keys: object) -> None:
+        """The key listener reading the terminal (LiveUI scrolls with it);
+        nothing to do here."""
 
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:

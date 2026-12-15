@@ -788,6 +788,7 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         # sizes the code slots for its verifiers alone.
         args.parallel_lemmas = 1
     ui = _command_ui(args)
+    ui.command("proofs verify", flags.command_line("verify", args, root.name))
     # --tools: check the tools and re-launch inside the sandbox (tools/run_code/setup.py).
     code = code_setup.setup_code(args, parser, args.workspace_root,
                                  conjecture=str(root), ui=ui)
@@ -824,6 +825,7 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     # --tools: the re-proving prover and reviser may run code, and the
     # whole repair runs inside the sandbox (tools/run_code/setup.py).
     ui = _command_ui(args)
+    ui.command("proofs repair", flags.command_line("repair", args, root.name))
     code = code_setup.setup_code(args, parser, args.workspace_root,
                                  conjecture=str(root), ui=ui)
     common = dict(

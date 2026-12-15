@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 from ..core.cancel import Cancelled
 from ..core.interrupts import COMMIT_WAIT_SECONDS, _force_exit
 from ..tools.run_code import execution
+from ..ui.input import HotKey, NullHotKey
 
 
 class DagScheduler:
@@ -182,6 +183,18 @@ def run_workers(
     workers = max(1, min(workers, len(sched)))
     if workers > 1:
         ctx.ui.log(f"Working on up to {workers} lemma(s) at once.", verbose)
+    # The live block's scroll keys need a listener, which a walk has none
+    # of (proofs run's hotkey listener reads them there): one for the walk,
+    # as ctx.run.hotkey, so a forced exit restores the terminal from it.
+    own_keys = None
+    scroll = getattr(ctx.ui, "scroll", None)
+    if scroll is not None and not ctx.run.hotkey.available:
+        own_keys = HotKey("", enabled=False, on_scroll=scroll)
+        if own_keys.available:
+            ctx.run.hotkey = own_keys.start()
+            ctx.ui.listen(own_keys)
+        else:
+            own_keys = None
     ctx.ui.start()
     try:
         if workers == 1:
@@ -192,6 +205,10 @@ def run_workers(
         return set(ctx.run.walk_changed)
     finally:
         ctx.ui.close()
+        if own_keys is not None:
+            own_keys.stop()
+            ctx.ui.listen(None)
+            ctx.run.hotkey = NullHotKey()
         ctx.run.fixed_walk = set()
         ctx.run.walk_changed = set()
         ctx.run.walk_dependents = False

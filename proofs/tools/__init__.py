@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Set
 
-from .base import NO_ROOM, Tool, ToolSet, cut_to_budget
+from .base import NO_ROOM, Tool, ToolSet, cut_to_budget, restore_result
 from .lookup_lemmas import LookupLemmas
 from .run_code.tool import RunCode
 from .search_lemmas import SearchLemmas
@@ -22,7 +22,7 @@ from .search_library import SearchLibrary
 
 __all__ = [
     "Call", "NO_ROOM", "Tool", "ToolPlugin", "ToolSet", "cut_to_budget",
-    "offered", "plugins", "register",
+    "offered", "plugins", "register", "restore_result",
 ]
 
 @dataclass(frozen=True)

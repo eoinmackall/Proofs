@@ -18,6 +18,11 @@ Two mechanisms, kept separate because they solve opposite problems:
     because the loop is blocked on HTTP, the press is acknowledged as soon as
     the current call returns and takes effect at the next planning step.
 
+The same listener reads the keys that scroll the live block's startup lines
+(ui/live.py) — the arrows, Page Up/Down, Home and End, which kitty also sends
+for the mouse wheel on the alternate screen — when it is given on_scroll, so
+verify and repair start one for that alone (loops/schedule.py).
+
 The two cannot both own the terminal, which is what `HotKey.paused()` is for:
 it takes stdin out of cbreak mode, waits for the listener thread to actually
 be idle, and only then lets the menu call input(). Skipping that wait is the
@@ -38,7 +43,7 @@ import contextlib
 import sys
 import threading
 import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 try:  # POSIX
     import os
@@ -54,6 +59,18 @@ try:  # Windows
     _HAVE_MSVCRT = True
 except ImportError:
     _HAVE_MSVCRT = False
+
+
+# The keys that scroll the live block's startup lines, by the sequences
+# terminals send for them (normal and application cursor mode, and the
+# variants for Home and End).
+_SCROLL_KEYS = {
+    "\x1b[A": "up", "\x1bOA": "up",
+    "\x1b[B": "down", "\x1bOB": "down",
+    "\x1b[5~": "page up", "\x1b[6~": "page down",
+    "\x1b[H": "home", "\x1bOH": "home", "\x1b[1~": "home", "\x1b[7~": "home",
+    "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end", "\x1b[8~": "end",
+}
 
 
 class HotKey:
@@ -76,12 +93,16 @@ class HotKey:
         keys: str = "h",
         enabled: bool = True,
         on_press: Optional[Any] = None,
+        on_scroll: Optional[Callable[[str], None]] = None,
     ) -> None:
-        self.keys = {k.lower() for k in keys if k.strip()}
+        # The toggle keys, none when disabled. on_scroll, when given, is
+        # called with a scroll key's name (_SCROLL_KEYS): the listener runs
+        # for it even with no toggle keys.
+        self.keys = {k.lower() for k in keys if k.strip()} if enabled else set()
         self.on_press = on_press
+        self.on_scroll = on_scroll
         self.available = bool(
-            enabled
-            and self.keys
+            (self.keys or on_scroll is not None)
             and sys.stdin.isatty()
             and (_HAVE_TERMIOS or _HAVE_MSVCRT)
         )
@@ -91,6 +112,11 @@ class HotKey:
         self._idle = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._saved: Any = None
+        # pause() / resume(): how many pauses are in progress, on any
+        # thread (the menu, a live block's paused(), both at once). The
+        # terminal is cooked from the first until the last ends.
+        self._pauses = 0
+        self._pause_lock = threading.Lock()
 
     # -- terminal mode -------------------------------------------------------
     def _to_cbreak(self) -> None:
@@ -132,6 +158,20 @@ class HotKey:
                 time.sleep(0.02)
         return ""
 
+    def _read_escape(self) -> str:
+        """The rest of an escape sequence whose ESC has just been read,
+        ESC included: a key's bytes arrive together, so a pause between
+        them means a bare Esc (returned as it is)."""
+        seq = "\x1b"
+        while len(seq) < 16:
+            if _escape_at(seq, 0) is not None:
+                break
+            ch = self._read_key(0.05)
+            if not ch:
+                break
+            seq += ch
+        return seq
+
     def _run(self) -> None:
         while not self._stop.is_set():
             if self._pause.is_set():
@@ -141,9 +181,21 @@ class HotKey:
             self._idle.clear()
             try:
                 ch = self._read_key(0.2)
+                if ch == "\x1b":
+                    ch = self._read_escape()
             except (OSError, ValueError, EOFError):
                 # stdin closed or hung up under us; nothing left to watch.
                 break
+            if len(ch) > 1:
+                # A key's escape sequence: never a toggle key (an arrow
+                # ends in a letter), a scroll key when it is one.
+                name = _SCROLL_KEYS.get(ch)
+                if name and self.on_scroll:
+                    try:
+                        self.on_scroll(name)
+                    except Exception:
+                        pass
+                continue
             if ch and ch.lower() in self.keys and not self._pressed.is_set():
                 self._pressed.set()
                 if self.on_press:
@@ -178,23 +230,38 @@ class HotKey:
             return True
         return False
 
-    @contextlib.contextmanager
-    def paused(self):
-        """Hand the terminal back to line-oriented input() for a while."""
-        if self._thread is None:
-            yield
-            return
-        self._pause.set()
-        self._idle.wait(timeout=1.0)   # let the thread finish any pending read
-        self._to_cooked()
-        try:
-            yield
-        finally:
+    def pause(self) -> None:
+        """Hand the terminal back to line-oriented input() until the
+        matching resume(). Pauses nest, on one thread or several: the
+        terminal is cooked from the first until the last ends."""
+        with self._pause_lock:
+            self._pauses += 1
+            if self._pauses > 1 or self._thread is None:
+                return
+            self._pause.set()
+            self._idle.wait(timeout=1.0)   # let the thread finish any pending read
+            self._to_cooked()
+
+    def resume(self) -> None:
+        with self._pause_lock:
+            self._pauses = max(0, self._pauses - 1)
+            # Stopped meanwhile: the terminal stays cooked (stop()).
+            if self._pauses or self._thread is None or self._stop.is_set():
+                return
             self._to_cbreak()
             self._pause.clear()
 
+    @contextlib.contextmanager
+    def paused(self):
+        """Hand the terminal back to line-oriented input() for a while."""
+        self.pause()
+        try:
+            yield
+        finally:
+            self.resume()
+
     def hint(self) -> str:
-        if not self.available:
+        if not self.available or not self.keys:
             return ""
         keys = "/".join(sorted(self.keys))
         return f"(press '{keys}' at any time to switch between manual and auto)"
