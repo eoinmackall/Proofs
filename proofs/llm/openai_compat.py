@@ -1,5 +1,4 @@
-"""The OpenAI-compatible transport: the one Backend there is, and the only
-place in this project that talks to a model over HTTP.
+"""The OpenAI-compatible transport, over the shared HTTP layer.
 
 Everything model-specific has to live in exactly one of two places, in order
 of preference:
@@ -15,12 +14,12 @@ of preference:
     https://generativelanguage.googleapis.com/v1beta/openai). llama.cpp's
     llama-server serves it locally; a hosted API (OpenAI, OpenRouter,
     DeepSeek, ...) serves it at its base URL. The same transport covers both.
-    The only difference is that a hosted API wants an
-    `Authorization: Bearer <key>` header, which this module sends whenever an
-    API key is supplied (--api-key).
+    This module sends `Authorization: Bearer <key>` whenever an API key
+    is supplied (--api-key). When a server exposes its template, the first
+    replay of each history shape checks whether reasoning survives it.
 
-The dialect of that endpoint — which sampling fields it accepts, and whether
-schema calls must have thinking suppressed — is a probe decision by default
+The dialect of that endpoint — sampling fields and thinking controls —
+is a probe decision by default
 (/props answers => llama.cpp), overridable with --backend
 {auto,llamacpp,openai} for the cases the probe can't see.
 
@@ -36,6 +35,7 @@ import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from . import transport
 from .base import (
@@ -105,6 +105,38 @@ def _context_limit_from_error(text: str) -> Tuple[Optional[int], Optional[int]]:
     return (int(m.group(1)) if m is not None else 0), prompt
 
 
+def _complaint(error: LLMError) -> str:
+    """Some proxies put only a container (e.g. 'body') in param."""
+    message = transport.parse_error(error.body).message or str(error)
+    return f"{error.param or ''} {error.code or ''} {message}".lower()
+
+
+def _refused_level(message: str, effort: str) -> bool:
+    """A template rejected this value, not just an older /tokenize API
+    complaining about the name of a field it does not support."""
+    return bool(re.search(r"(?:unexpected|invalid|unsupported) reasoning[ _]effort"
+                          rf"[\s:=]+['\"`]?{re.escape(effort)}\b", message, re.I))
+
+
+def _named_controls(said: str, controls: dict) -> set[str]:
+    """Only switches actually sent, including a template's inner keys."""
+    names = {key for key in controls if re.search(rf"\b{key}\b", said)}
+    if "reasoning_effort" in controls and re.search(r"\breasoning[ -]effort\b", said):
+        names.add("reasoning_effort")
+    if any(re.search(rf"\b{re.escape(key)}\b", said)
+           for key in controls.get("chat_template_kwargs", {})):
+        names.add("chat_template_kwargs")
+    return names
+
+
+# A validation error can point to the body or an assistant turn while
+# naming the actual unsupported field only in the accompanying message.
+_CONTAINER = re.compile(r"(?:(?:body|request)\.)?messages(?:\.?\[\d+\]|\.\d+)?|body|request")
+_OTHER_OPTIONS = re.compile(
+    r"\b(?:response_format|json_object|json_schema|schema|additionalproperties|"
+    r"temperature|top_[kp]|min_p|\w+_penalty|stream_options|max_(?:completion_)?tokens)\b")
+
+
 def _model_name_from_props(body: Dict[str, Any]) -> Optional[str]:
     """The file name of the model a llama-server has loaded, from /props.
 
@@ -130,7 +162,7 @@ def _model_name_from_props(body: Dict[str, Any]) -> Optional[str]:
 # supplied: tools", "Extra inputs are not permitted ... tools". An error that
 # merely mentions a tool (tool_call_id, a role "tool" message) does not match.
 _TOOLS_UNSUPPORTED_RE = re.compile(
-    r"jinja"
+    r"--jinja\b"
     r"|(?:does not|doesn't|do not|don't|not) support\w*\W+(?:\w+\W+){0,3}?"
     r"(?:tools|tool[ _-]?(?:use|call(?:ing|s)?)|function[ _-]?call(?:ing|s)?)"
     r"|\b(?:tools|tool[ _-]?(?:use|call(?:ing|s)?)|function[ _-]?call(?:ing|s)?)"
@@ -141,6 +173,8 @@ _TOOLS_UNSUPPORTED_RE = re.compile(
 
 
 class OpenAICompatibleBackend(Backend):
+    supports_json_object = True
+
     # Option names the loops' option dicts use -> request fields, for a
     # llama.cpp server: the standard OpenAI fields *plus* its sampler
     # extensions (top_k, min_p, repeat_penalty), all accepted on /v1.
@@ -218,6 +252,17 @@ class OpenAICompatibleBackend(Backend):
         )
         super().__init__()
         self.profile: Optional[Profile] = None
+        # This hosted protocol has no template endpoint. It requires the
+        # trace with tools, and ignores it without them (DeepSeek's Thinking
+        # Mode guide). This is a property of the API, not the model name.
+        self._deepseek_api = urlsplit(self.host).hostname == "api.deepseek.com"
+        self.requires_reasoning = self._deepseek_api
+        # Each configured route has its own backend. Even identical model
+        # names behind different providers need independent negotiation.
+        self._replay: dict[tuple[str, str, Optional[str]], dict | None] = {}
+        self._plain_refused: frozenset[str] = frozenset()
+        self._tokenize_effort = "both"
+        self._effort_rejected: set[str] = set()
         # The "model" field of the latest reply: on a hosted API, the model
         # that actually answered. See recorded_model().
         self.served_model: Optional[str] = None
@@ -305,6 +350,11 @@ class OpenAICompatibleBackend(Backend):
             # The file name of the model the server has loaded
             # (Profile.model_name).
             prof.model_name = _model_name_from_props(body)
+            caps = body.get("chat_template_caps")
+            if isinstance(caps, dict):
+                rejected = caps.get("reasoning_effort_rejected")
+                if isinstance(rejected, list):
+                    self._effort_rejected = {x for x in rejected if isinstance(x, str)}
             prof.probe_ok = True
 
         self._probe_models(prof)
@@ -324,6 +374,24 @@ class OpenAICompatibleBackend(Backend):
 
         self.profile = prof
         return prof
+
+    def effort_error(self, effort: str) -> Optional[str]:
+        if self._is_llama_cpp() and effort != "none" and effort in self._effort_rejected:
+            return f"the server's chat template rejects reasoning effort {effort!r}"
+        if self.profile and self.profile.tokenizer == "vllm":
+            # The tokenizer can surface a template's own list of accepted
+            # levels. An unavailable or older count route is not a veto.
+            body = {"model": self.model, "messages": [{"role": "user", "content": "x"}],
+                    **self._thinking_fields(True, {"effort": effort})}
+            try:
+                r = self._vllm_tokenize(body, None)
+            except LLMError:
+                return None
+            if r.status in (400, 422, 500):
+                said = transport.parse_error(r.text).message
+                if _refused_level(said, effort):
+                    return f"the server rejected reasoning effort {effort!r}: {said[:250]}"
+        return None
 
     def _get(self, url: str) -> "transport.Answer":
         return transport.request("GET", url, headers=self._headers,
@@ -412,54 +480,244 @@ class OpenAICompatibleBackend(Backend):
                 return route
         return None
 
-    def _count(self, route: str, messages: List[Dict[str, Any]],
-               tools: Optional[List[Dict[str, Any]]],
-               cancel: Any = None) -> Optional[int]:
-        """One count over route; None on any failure but a cancel."""
+    def _thinking_fields(self, think: bool, options: dict,
+                         omit: frozenset[str] = frozenset()) -> dict:
+        """Use the same template controls for counting and generation.
+        An explicit --effort none is not an optional stage hint."""
+        effort = options.get("effort")
+        refused = frozenset() if think else self._plain_refused | omit
+        if think and effort != "none":
+            fields = {"reasoning_effort": effort} if effort else {}
+            if options.get("chat_template_kwargs"):
+                fields["chat_template_kwargs"] = options["chat_template_kwargs"]
+            return fields
+        if self._deepseek_api:
+            # Chat Completions (not the Responses API) has a separate
+            # on/off switch; reasoning_effort selects the level only.
+            fields = {"thinking": {"type": "disabled"}}
+        elif self._is_llama_cpp():
+            fields = {"reasoning_effort": "none",
+                      "chat_template_kwargs": {"enable_thinking": False}}
+        elif (self.profile and self.profile.tokenizer == "vllm"
+              and "chat_template_kwargs" not in refused):
+            # Some templates accept enable_thinking but reject the literal
+            # effort "none". Do not send both to a template renderer.
+            fields = {"chat_template_kwargs": {"enable_thinking": False}}
+        else:
+            fields = {"reasoning_effort": "none"}
+        return {k: v for k, v in fields.items() if k not in refused}
+
+    def _vllm_tokenize(self, body: dict, cancel: Any) -> transport.Answer:
+        """Older /tokenize silently ignores top-level reasoning_effort;
+        its chat route passes it through to the template. Mirror it there
+        for counts only. Strict routes may accept just one representation.
+        Never strip the other template switches to make a probe succeed."""
+        url = f"{self.root}/tokenize"
+        effort = body.get("reasoning_effort")
+        if effort is None:
+            return self._post(url, body, cancel)
+
+        def send(shape: str) -> transport.Answer:
+            request = dict(body)
+            if shape != "top":
+                request["chat_template_kwargs"] = {
+                    **body.get("chat_template_kwargs", {}), "reasoning_effort": effort}
+            if shape == "nested":
+                del request["reasoning_effort"]
+            return self._post(url, request, cancel)
+
+        shape = self._tokenize_effort
+        result = send(shape)
+        if shape == "both" and result.status in (400, 422):
+            error = transport.parse_error(result.text)
+            said = f"{error.param or ''} {error.message}".lower()
+            if _refused_level(said, effort):
+                return result  # the template is refusing the level itself
+            shapes = ("top", "nested") if "chat_template_kwargs" in said else ("nested", "top")
+            for alternative in shapes:
+                retry = send(alternative)
+                if retry.status == 200:
+                    try:
+                        count = _int(retry.json().get("count"))
+                    except (ValueError, AttributeError):
+                        count = None
+                    if count and count > 0:
+                        with self._lock:
+                            self._tokenize_effort = alternative
+                        return retry
+                    continue
+                if _refused_level(transport.parse_error(retry.text).message, effort):
+                    return retry
+                if retry.status not in (400, 422):
+                    return retry
+        return result
+
+    def _render(self, route: str, messages: list, tools: Optional[list],
+                fields: dict, cancel: Any) -> str | int | None:
+        """The rendered text (llama.cpp) or its token count (vLLM)."""
+        body = {"messages": messages, **fields}
+        if tools:
+            body["tools"] = tools
         try:
             if route == "vllm":
-                body: Dict[str, Any] = {"model": self.model,
-                                        "messages": messages,
-                                        "add_generation_prompt": True}
-                if tools:
-                    body["tools"] = tools
-                r = self._post(f"{self.root}/tokenize", body, cancel)
-                if r.status != 200:
-                    return None
-                count = r.json().get("count")
-            else:
-                body = {"messages": messages}
-                if tools:
-                    body["tools"] = tools
-                r = self._post(f"{self.root}/apply-template", body, cancel)
-                if r.status != 200:
-                    return None
-                prompt = r.json().get("prompt")
-                if not isinstance(prompt, str):
-                    return None
-                r = self._post(f"{self.root}/tokenize", {"content": prompt},
-                               cancel)
-                if r.status != 200:
-                    return None
-                tokens = r.json().get("tokens")
-                count = len(tokens) if isinstance(tokens, list) else None
+                body.update(model=self.model, add_generation_prompt=True)
+                r = self._vllm_tokenize(body, cancel)
+                n = _int(r.json().get("count")) if r.status == 200 else None
+                return n if n and n > 0 else None
+            r = self._post(f"{self.root}/apply-template", body, cancel)
+            prompt = r.json().get("prompt") if r.status == 200 else None
+            return prompt if isinstance(prompt, str) and prompt else None
         except (LLMError, ValueError, AttributeError):
             return None
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+
+    def _count(self, route: str, messages: list, tools: Optional[list],
+               cancel: Any = None, fields: Optional[dict] = None) -> Optional[int]:
+        rendered = self._render(route, messages, tools, fields or {}, cancel)
+        if not isinstance(rendered, str):
+            return rendered
+        try:
+            r = self._post(f"{self.root}/tokenize", {"content": rendered}, cancel)
+            tokens = r.json().get("tokens") if r.status == 200 else None
+            return len(tokens) if isinstance(tokens, list) and tokens else None
+        except (LLMError, ValueError, AttributeError):
             return None
-        return count
+
+    def refuses_reasoning(self, error: RequestRejected, fields: set[str]) -> bool:
+        if error.status not in (400, 422) or self.requires_reasoning:
+            return False
+        # Prefer the structured parameter. A complaint about the reasoning
+        # model, its effort, or a *missing* trace is not a field refusal.
+        param = (error.param or "").lower()
+        message = transport.parse_error(error.body).message or str(error)
+        said = f"{error.code or ''} {message}".lower()
+        where = param if param and not _CONTAINER.fullmatch(param) else said
+        if not any(re.search(rf"\b{re.escape(key)}\b(?![ -](?:effort|model|mode)\b)",
+                             where) for key in fields):
+            return False
+        if re.search(r"\brequired\b|must (?:be provided|pass)|\bmissing\b", said):
+            return False
+        return bool(re.search(
+            r"unsupported|not (?:supported|allowed|permitted|accepted)|does not support|"
+            r"unknown (?:parameter|field|argument)|unrecognized|unexpected|extra_forbidden|"
+            r"extra (?:inputs|fields)|not a permitted", said))
+
+    def replay_options(self, field: str, mode: str, effort: Optional[str],
+                       cancel: Any = None) -> Optional[Dict[str, Any]]:
+        route = self.profile.tokenizer if self.profile else None
+        if not route or field not in REASONING_KEYS:
+            if self.requires_reasoning and mode in ("json", "withdrawn"):
+                return None
+            return {}
+        key = (field, mode, effort)
+        with self._lock:
+            if key in self._replay:
+                return self._replay[key]
+        # Never hold the usage lock over a network call. Concurrent first
+        # turns can probe independently; the first result wins.
+        result = self._probe_replay(route, field, mode, effort, cancel)
+        with self._lock:
+            return self._replay.setdefault(key, result)
+
+    def reject_replay_options(self, error: RequestRejected, field: str, mode: str,
+                              effort: Optional[str], options: Dict[str, Any]) -> bool:
+        if (error.status not in (400, 422) or not options.get("chat_template_kwargs")
+                or "chat_template_kwargs" not in _named_controls(_complaint(error), options)):
+            return False
+        # The bare template already dropped the trace. Do not trust the
+        # count endpoint's override again after generation rejected it.
+        key = (field, mode, effort)
+        with self._lock:
+            if self._replay.get(key) not in (None, options):
+                return False
+            self._replay[key] = None
+        return True
+
+    def _probe_replay(self, route: str, field: str, mode: str,
+                      effort: Optional[str], cancel: Any) -> dict | None:
+        """Test the actual history shape, not just HTTP acceptance. Only
+        synthetic data goes to these non-generating template probes."""
+        fn = {"name": "lookup", "arguments": "{}"}
+        assistant = {"role": "assistant", "content": ""}
+        result = {"role": "tool", "tool_call_id": "call_1", "content": "result"}
+        tools = None
+        if mode == "json":
+            assistant["content"] = '{"tool":"lookup","arguments":{}}'
+            result = {"role": "user", "content": "Result of lookup: result"}
+        else:
+            assistant["tool_calls"] = [{"type": "function", "id": "call_1", "function": fn}]
+            if mode != "withdrawn":
+                tools = [{"type": "function", "function": {"name": "lookup",
+                          "parameters": {"type": "object", "properties": {}}}}]
+        marker = "proofs_replay_7829"
+
+        def check(kwargs: dict, declarations: Optional[list]) -> Optional[bool]:
+            fields = self._thinking_fields(True, {"effort": effort,
+                                                  "chat_template_kwargs": kwargs})
+            if mode == "closed" and route != "vllm":
+                fields["tool_choice"] = "none"
+
+            def render(trace: str, query: str = "query") -> str | int | None:
+                messages = [{"role": "system", "content": "system"},
+                            {"role": "user", "content": query},
+                            {**assistant, field: trace}, result]
+                return self._render(route, messages, declarations, fields, cancel)
+
+            long = marker + " 17 31 53 79" * 16
+            full = render(long)
+            if isinstance(full, str):
+                return marker in full if "result" in full and "query" in full else None
+            if full is None:
+                return None
+            short = render("x")
+            if not isinstance(short, int):
+                return None
+            if full > short + 8:
+                return True
+            if full == short and not kwargs:
+                # A constant count (or a route ignoring messages) proves
+                # nothing. Check the same change in ordinary user text.
+                control = render("x", long)
+                if isinstance(control, int) and control > short + 8:
+                    return False
+            return None
+
+        def retained(kwargs: dict) -> Optional[bool]:
+            result = check(kwargs, tools)
+            # vLLM /tokenize has no tool_choice. Chat can be configured to
+            # exclude tools on "none", so check both possible renderings.
+            if route == "vllm" and mode == "closed" and result is not False:
+                other = check(kwargs, None)
+                if other is False or (kwargs and other is None):
+                    return other
+            return result
+
+        if retained({}) is not False:
+            return {}
+        if effort != "none":
+            for kwargs in ({"drop_thinking": False}, {"preserve_thinking": True},
+                           {"enable_thinking": True}):
+                if retained(kwargs):
+                    return {"chat_template_kwargs": kwargs}
+        return None
 
     def count_tokens(self, messages: List[Dict[str, Any]],
                      tools: Optional[List[Dict[str, Any]]] = None,
-                     cancel: Any = None) -> Optional[int]:
+                     cancel: Any = None, *, think: bool = True,
+                     options: Optional[Dict[str, Any]] = None,
+                     tool_choice: Optional[str] = None) -> Optional[int]:
         """The server's count of this prompt (Backend.count_tokens), over
         the route probe() found; None when it found none, or when this
         count failed (the caller estimates that one call instead)."""
         route = self.profile.tokenizer if self.profile is not None else None
         if route is None:
             return None
-        count = self._count(route, messages, tools, cancel)
-        if count is not None:
+        fields = self._thinking_fields(think, options or {})
+        # vLLM counts the declared-tools variant; /tokenize doesn't
+        # implement tool_choice. Its chat route may render a shorter one.
+        if tools and tool_choice and route != "vllm":
+            fields["tool_choice"] = tool_choice
+        count = self._count(route, messages, tools, cancel, fields)
+        if count is not None and not (options or {}).get("ignore_reasoning"):
             self.note_usage({"prompt_tokens": count}, prompt_chars(messages))
         return count
 
@@ -471,9 +729,8 @@ class OpenAICompatibleBackend(Backend):
              cancel: Any = None) -> Reply:
         """One completion, streamed (transport.stream). tools is the
         OpenAI-style `tools` field (a ToolSet's specs()), and tool_choice
-        its companion. reason() never sends "none": a vLLM server drops
-        the call a model writes anyway and returns an empty reply, so a
-        conversation whose tools are closed is sent without them instead.
+        its companion. Keep tools declared with choice "none" on closure
+        unless the server refused or mishandled that combination.
         A server that refuses tools raises ToolsUnsupported; every other
         failure is an LLMError subclass (see _refine)."""
         merged = dict(options or {})
@@ -490,44 +747,14 @@ class OpenAICompatibleBackend(Backend):
             if src in merged:
                 payload[dst] = merged[src]
 
-        if self._is_llama_cpp():
-            if schema is not None:
-                payload["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {"name": "reply", "strict": True,
-                                    "schema": schema},
-                }
-                # Thinking suppresses *the grammar*: with reasoning on, schema
-                # enforcement is not applied at all, so the model is free to
-                # emit fenced JSON — which then fails the server's own parser
-                # with a 500 (ggml-org/llama.cpp#20345). Turning reasoning off
-                # for this call is safe: the extraction stage does no new
-                # mathematics, it only copies.
-                payload["reasoning_effort"] = "none"
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
-            elif not think:
-                payload["reasoning_effort"] = "none"
-            # think truthy + no schema: omit everything, take the template
-            # default.
-        else:
-            # A hosted API: send the standard json_schema format and nothing
-            # llama.cpp-specific. reasoning_effort / chat_template_kwargs are
-            # dropped because a strict provider 400s on them (and only some
-            # models take reasoning_effort at all). If the model still wraps
-            # its JSON in a fence, extract()'s repair pipeline (loops/json_repair.py)
-            # reclaims it — the same fallback the llama.cpp path already has.
-            if schema is not None:
-                payload["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {"name": "reply", "strict": True,
-                                    "schema": schema},
-                }
-
-        # A configured effort (llm.models.NAME.effort, or --effort) as
-        # reasoning_effort, on every call that has not set it already: a
-        # llama.cpp schema call keeps its "none", which the grammar needs.
-        if merged.get("effort") and "reasoning_effort" not in payload:
-            payload["reasoning_effort"] = merged["effort"]
+        if schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "reply", "strict": True, "schema": schema},
+            }
+        elif merged.get("json_object"):
+            payload["response_format"] = {"type": "json_object"}
+        reasoning = bool(think) and "response_format" not in payload
 
         if tools:
             payload["tools"] = tools
@@ -540,12 +767,16 @@ class OpenAICompatibleBackend(Backend):
         # Anything else is raised as what it is (_refine) — which is
         # decided first, so a context-length or quota refusal that happens
         # to name max_tokens is never taken for one of these.
-        attempts = 4
+        # Allow for two named thinking switches and one ambiguous refusal
+        # in addition to the three standard request-shape corrections.
+        attempts = 4 if reasoning else 7
+        omitted: frozenset[str] = frozenset()
         for attempt in range(attempts):
             with self._lock:
                 field, with_usage = self.budget_field, self.stream_options
                 cap = self.max_output
-            body = dict(payload)
+            controls = self._thinking_fields(reasoning, merged, omitted)
+            body = {**payload, **controls}
             if "max_tokens" in body:
                 budget = body.pop("max_tokens")
                 body[field] = (min(int(budget), cap) if cap is not None
@@ -556,14 +787,31 @@ class OpenAICompatibleBackend(Backend):
             try:
                 reply = self._stream(body, cancel)
             except LLMError as e:
-                refined = self._refine(e, bool(tools))
+                refined = self._refine(e, bool(tools) and tool_choice != "none")
                 if (refined is e and isinstance(e, RequestRejected)
-                        and attempt < attempts - 1
-                        and self._relearn(e, field, with_usage,
-                                          body.get(field))):
-                    continue
+                        and attempt < attempts - 1):
+                    if self._relearn(e, field, with_usage, body.get(field)):
+                        continue
+                    if not reasoning and controls and e.status in (400, 422):
+                        said = _complaint(e)
+                        refused = _named_controls(said, controls)
+                        if refused:
+                            omitted = omitted.union(refused)
+                            continue
+                        # A proxy may say only "this model requires thinking".
+                        # Try once with no optional switches before blaming
+                        # the schema or sampling. Don't disturb a named refusal.
+                        if not _OTHER_OPTIONS.search(said):
+                            omitted = omitted.union(controls, {"reasoning_effort"})
+                            continue
                 raise refined
-            self.note_usage(reply.usage, prompt_chars(messages))
+            if omitted:
+                # A failed retry is no evidence about this provider. Also
+                # keep explicit reasoning calls independent of stage hints.
+                with self._lock:
+                    self._plain_refused = self._plain_refused.union(omitted)
+            self.note_usage(reply.usage, prompt_chars(
+                messages, ignore_reasoning=bool(merged.get("ignore_reasoning"))))
             return reply
         raise RuntimeError("unreachable")  # pragma: no cover
 

@@ -18,7 +18,7 @@ from .base import (
     DEFAULT_CTX_BUDGET, Backend, ContextLengthError, LLMError, Overloaded,
     Profile, QuotaExhausted, RateLimited, Reply, RequestRejected,
     TerminalError, ToolCall, ToolsUnsupported, TransientError,
-    reasoning_chars,
+    prompt_chars, reasoning_chars,
 )
 from . import transport
 from .anthropic import AnthropicBackend
@@ -33,7 +33,7 @@ __all__ = [
     "Flags", "Model",
     "Models", "Profile", "QuotaExhausted", "Reply", "RoutingError", "ToolCall",
     "ToolsUnsupported", "connect", "describe", "make_backend",
-    "reasoning_chars",
+    "prompt_chars", "reasoning_chars",
 ]
 
 
@@ -121,8 +121,7 @@ def describe(prof: Profile, requested_ctx: int) -> str:
         # Forced standard OpenAI against a server that does answer /props.
         lines.append(
             "--backend openai was forced, but the server answers /props: "
-            "only the standard OpenAI fields are sent, and thinking is not "
-            "suppressed for schema calls."
+            "using standard OpenAI sampling and thinking controls."
         )
     if prof.context_probed and requested_ctx > prof.context_limit:
         lines.append(

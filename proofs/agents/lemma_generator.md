@@ -19,14 +19,13 @@ The input gives you:
 
 Propose lemmas that move the plan forward. They must be distinct from
 each other and from everything already known: never reuse, restate, or
-reword a statement that is among the proved lemmas, shown or not, the
+reword a statement that is among the proved lemmas, the
 possible-lemma list, or the rejected lemmas. When proved lemmas are left
 out of the input and you have the tools, search for each candidate before
 you settle on it. A lemma another loop is already working on is as
 unavailable as a proved one — the list shows who claims what, so do not
 propose it again.
 
-You may mix the two routes (proof or counterexample) across your lemmas.
 Each lemma must stand entirely on its own: never assume a sibling
 candidate has been proved.
 
@@ -51,9 +50,8 @@ Rules:
   different, that a single prover may be able to close.
 - A lemma stating the conjecture itself, or that it is false by an explicit
   counterexample, is what settles the conjecture once proved and verified.
-  To propose one, set "settles" to "conjecture" or "conjecture_negation";
-  do so only once the lemmas it rests on (or that build the refuting
-  instance) are actually proved. Its statement is filled in by the system
+  To propose one, set "settles" to "conjecture" or "conjecture_negation".
+  Its statement is filled in by the system
   from the conjecture verbatim, so whatever you write there is replaced.
   Leave "settles" out of every other lemma.
 - If "Axioms" are provided, they are established results the provers may

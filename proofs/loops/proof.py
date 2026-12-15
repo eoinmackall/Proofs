@@ -43,6 +43,16 @@ _PREVIOUS_HEADS = {
     "investigation": "Previous attempt (reported not proved)",
     "partial": ("Previous attempt (cut off when it ran out of context; "
                 "not verified)"),
+    # proofs repair: the lemma's stored proof, accepted once, which cites
+    # lemmas that no longer stand (the opening reviser round).
+    "superseded": ("Previous proof (accepted before, but it cites lemmas "
+                   "that no longer stand)"),
+}
+
+# How the prover is shown review, by prev_kind: a verifier's rejection,
+# except for a superseded proof, whose review says why it no longer stands.
+_REVIEW_HEADS = {
+    "superseded": "Why the previous proof no longer stands",
 }
 
 
@@ -381,6 +391,7 @@ def _proof_loop(
     should_stop=None,
     audit_citations: bool = False,
     never_cite=None,
+    opening: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Steps 2-5 of the proof loop: prover -> verifiers -> reviser, shared
     by every worker of proofs run and by proofs repair.
@@ -407,8 +418,10 @@ def _proof_loop(
     is offered (prompts.reviser_system). The reviser is not called
     after the last prover round, where nothing it decided would be tried.
     In proofs run the id is a candidate's, which nothing cites; in proofs
-    repair it is the repaired lemma's, and the repair re-verifies its
-    dependents against whatever statement the loop ends on.
+    repair it is the repaired lemma's, and on_proof commits a proof of the
+    stored statement as a reproof under it and a proof of any other
+    statement as a new lemma under a new id (a statement never changes
+    under an id).
 
     `should_stop`, when given, is polled before every prover round,
     between the prover's corrections, and while an unreachable server is
@@ -431,9 +444,9 @@ def _proof_loop(
 
     The engine never touches the DAG or the checkpoint itself: `on_round` is
     called at the start of each prover round and at each step within it
-    (the prover's output, an overflow's partial work, each verdict, the
+    (the prover's output, an overflow's partial work, a verifier batch, the
     citation audit) with the in-flight state as it then stands (the caller
-    publishes it and checkpoints it), and `on_proof`
+    publishes it in memory and schedules or forces a checkpoint), and `on_proof`
     is called with the lemma's DAG node when a proof survives all three
     verifier checks, and with the node's hash as the verifiers checked it
     (_verified_hash), which the caller hands to commit_lemma_to_dag (the
@@ -455,6 +468,16 @@ def _proof_loop(
     repaired lemma and everything above it, which a live refresh can bring
     back from suspension (another process re-verifies the lemma) and which
     its new proof would close a citation cycle through.
+
+    `opening`, when given (proofs repair, on a lemma whose stored proof
+    cites lemmas the repair replaced), runs a reviser round before the
+    first prover round, on a failure the reviser is not otherwise shown: a
+    proof that no longer stands. Its keys: "proof", the stored proof;
+    "review", why it no longer stands (each lemma it cites that the repair
+    replaced, and what replaced it), which the next prover round is shown
+    with the proof; and "cited", the lemma ids the reviser is shown in full.
+    The reviser's decision sets up the first prover round, as any reviser
+    decision sets up the next, and costs no prover round.
 
     Returns {"proved", "exhausted", "lemma_id", "committed_id", "target",
     "result", "attempt_notes", "rounds", "stopped"}. result is the prover's
@@ -630,9 +653,11 @@ def _proof_loop(
         attempt += 1
 
     def apply_revision(action: str, text: str, new_stmt: str, result: str,
-               kind: str, verdict: str, lemmas: List[str]) -> None:
+               kind: str, verdict: str, lemmas: List[str],
+               next_round: bool = True) -> None:
         """Set up the next prover round from the reviser's decision on this
-        one: result (of kind prev_kind), the verifier's verdict ("" when
+        one (next_round: on the opening, which no prover round came
+        before, the first): result (of kind prev_kind), the verdict ("" when
         none ran), and the reviser's feedback, text. keep, or a decision
         with no usable statement: the prover is shown result, the verdict
         and the feedback. revise_statement: the same, result marked as an
@@ -698,7 +723,134 @@ def _proof_loop(
             )
         if text:
             attempt_notes.append(f"Reviser's feedback: {text}")
-        attempt += 1
+        if next_round:
+            attempt += 1
+
+    def ask_reviser(
+        dag: Any, suspended: Any, failure_block: str, parts: Dict[str, str],
+        result: str, kind: str, verdict: str, cited: List[str],
+        failed_note: str, *, overflowed: bool = False, next_round: bool = True,
+    ) -> str:
+        """Step 5, the reviser: shown the target and failure_block (the
+        failed result, of kind prev_kind, and verdict, why it failed), with
+        the lemmas cited in full; its decision sets up the next prover
+        round (apply_revision; next_round False on the opening, see
+        `opening`). parts are failure_block's pieces, for _fit_prompt's
+        report should the prompt not fit. Returns "applied"; "given_up"
+        when the round had to be split and no new lemma was left
+        (give_up_unsplit; the caller ends the loop); "unanswered" when the
+        reviser call came back with nothing to apply, a stop among them,
+        failed_note not yet noted."""
+        offered = offered_actions(overflowed=overflowed)
+        if not offered:
+            give_up_unsplit(failed_note)
+            return "given_up"
+        rev_sys = reviser_system(reviser_sys, offered)
+        # The reviser is shown the lemmas the failed attempt cited.
+        strategies.for_reviser(ctx, cited)
+
+        def build_reviser() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
+            return (
+                f"Conjecture:\n{conjecture}\n\n"
+                f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
+                f"{reviser_axiom_block}\n\n"
+                f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
+                f"{check_comments_block(ctx, lemma_id)}"
+                f"{failure_block}",
+                agent_tools(ctx, "reviser", dag, suspended),
+            )
+        reviser_user, reviser_tools = _fit_prompt(
+            ctx,
+            "reviser", rev_sys, build_reviser, verbose,
+            parts={
+                "the conjecture": conjecture,
+                "the axioms block": reviser_axiom_block,
+                "the lemma": json.dumps(target, indent=2),
+                **parts,
+            },
+        )
+        answer = _reason_until_answered(
+            ctx,
+            should_stop, verbose,
+            rev_sys, reviser_user, "reviser",
+            tools=reviser_tools,
+        )
+        if answer is None:
+            return "unanswered"
+        revision_text, _revision_status, _partial = answer
+        toggle_hotkey()
+
+        revision_res: Dict[str, Any] = {}
+        if revision_text:
+            revision_res = _parse_reviser_decision(
+                ctx, revision_text, verbose, offered)
+        elif _revision_status == "too_large":
+            # Not re-sent: the same prompt would not fit any better. The
+            # prover's next round, a different prompt, goes ahead.
+            ctx.ui.log(
+                "The reviser's prompt does not fit the context window even "
+                "with no lemmas shown in full (its largest parts are logged "
+                "above); the statement is kept, with no feedback.",
+                verbose,
+            )
+        elif _revision_status == "ceiling":
+            ctx.ui.log(
+                "The reviser ran out of its context window without "
+                "deciding; its partial work is discarded, and the statement "
+                "is kept, with no feedback.",
+                verbose,
+            )
+        else:
+            ctx.ui.log(
+                "Reviser returned nothing; the statement is kept, with no "
+                "feedback.",
+                verbose,
+            )
+
+        # A decision with no usable action keeps the statement.
+        action = chosen_action(revision_res, offered)
+        attempt_notes.append(failed_note)
+        apply_revision(
+            action,
+            str(revision_res.get("feedback") or "").strip(),
+            str(revision_res.get("new_statement") or "").strip(),
+            result, kind, verdict,
+            _relied_on(revision_res),
+            next_round=next_round,
+        )
+        return "applied"
+
+    if opening is not None and not resuming:
+        # proofs repair: the reviser first, on the stored proof and why it
+        # no longer stands; its decision sets up the first prover round.
+        dag = get_dag()
+        suspended = dag.suspension().suspended
+        if never_cite is not None:
+            suspended = suspended | frozenset(never_cite(dag))
+        superseded = str(opening.get("proof") or "")
+        why = str(opening.get("review") or "")
+        ctx.ui.log(
+            f"{lemma_id}: its proof cites lemmas that no longer stand; asking "
+            f"the reviser whether the lemmas that replaced them will do.",
+            verbose,
+        )
+        if ask_reviser(
+            dag, suspended,
+            f"A proof that no longer stands (proofs repair):\n{why}\n\n"
+            f"The proof (accepted before; it cites the lemmas that no longer "
+            f"stand):\n{superseded}",
+            {"the proof": superseded, "why it no longer stands": why},
+            superseded, "superseded", why,
+            [str(i) for i in opening.get("cited") or []],
+            "The stored proof cites lemmas that no longer stand.",
+            next_round=False,
+        ) == "unanswered":
+            # The first prover round is shown the stored proof and why it
+            # no longer stands, with no feedback.
+            prev_attempt, prev_kind, review = superseded, "superseded", why
+            prev_statement = target["statement"]
+            attempt_notes.append(
+                "The stored proof cites lemmas that no longer stand.")
 
     while settings_mod.within(attempt, ctx.settings.max_proof_attempts):
         # Each attempt's check starts on the verifiers' own model: a
@@ -842,6 +994,8 @@ def _proof_loop(
 
             # proofs repair --comments, on the lemma it repairs.
             comments = check_comments_block(ctx, lemma_id)
+            review_head = _REVIEW_HEADS.get(
+                prev_kind, "The verifier's rejection of the previous attempt")
 
             def build_prover() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
                 return (
@@ -851,7 +1005,7 @@ def _proof_loop(
                     f"Statement to investigate:\n{json.dumps(target, indent=2)}\n"
                     + previous
                     + (
-                        f"\nThe verifier's rejection of the previous attempt:\n"
+                        f"\n{review_head}:\n"
                         f"{review}\n"
                         if review
                         else ""
@@ -876,6 +1030,7 @@ def _proof_loop(
                     "the comments": comments,
                     "the carried computations": carry,
                 },
+                recovery=prev_attempt if prev_kind == "partial" else "",
                 should_stop=should_stop, verbose=verbose,
                 after_call=toggle_hotkey, label=f"for {lemma_id}",
             )
@@ -932,8 +1087,8 @@ def _proof_loop(
             # keeping the statement and sending the prover back with its
             # partial work is another rescue, not a repeat of the overflow.
             report = reply.report
-            # Saved now, so the operator can read the partial work in the
-            # checkpoint while the reviser works from it. The stage stays
+            # Publish the full partial work for the next checkpoint while
+            # the reviser works from a fitted excerpt. The stage stays
             # "prove": a resumed run re-runs this round from the prover.
             record_result(report, "partial")
             on_round(in_flight_state)
@@ -986,6 +1141,7 @@ def _proof_loop(
                     "the lemma": json.dumps(target, indent=2),
                     "the partial work": report,
                 },
+                recovery=report,
             )
             answer = _reason_until_answered(
                 ctx,
@@ -1199,8 +1355,8 @@ def _proof_loop(
                 if results.parallel:
                     ctx.status(role="verifiers")
                 # The verdicts are recorded in in_flight_state as they come
-                # and published (on_round: a whole-run checkpoint write,
-                # fsynced) once, when the check ends, however it ends
+                # and published to the shared run state (on_round) once,
+                # when the check ends, however it ends
                 # (finally): a rejection, a stop, a missing verdict, a
                 # cancel. A Ctrl-C reaches here as a cancel, so it saves
                 # them too; only a hard crash loses them, and a resumed
@@ -1369,83 +1525,20 @@ def _proof_loop(
                 f"Verifier's reasoning (why the proof failed):\n{reject_just}"
             )
 
-        offered = offered_actions(overflowed=verifier_overflow)
-        if not offered:
-            give_up_unsplit(failed_note)
-            break
-        rev_sys = reviser_system(reviser_sys, offered)
-        # The reviser is shown the lemmas the failed attempt cited.
-        strategies.for_reviser(ctx, list(cited_lemmas or []))
-
-        def build_reviser() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
-            return (
-                f"Conjecture:\n{conjecture}\n\n"
-                f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, suspended), indent=2)}"
-                f"{reviser_axiom_block}\n\n"
-                f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
-                f"{check_comments_block(ctx, lemma_id)}"
-                f"{failure_block}",
-                agent_tools(ctx, "reviser", dag, suspended),
-            )
-        reviser_user, reviser_tools = _fit_prompt(
-            ctx,
-            "reviser", rev_sys, build_reviser, verbose,
-            parts={
-                "the conjecture": conjecture,
-                "the axioms block": reviser_axiom_block,
-                "the lemma": json.dumps(target, indent=2),
+        step = ask_reviser(
+            dag, suspended, failure_block,
+            {
                 "the investigation" if reported else "the proof": result,
                 "the verifier's reasoning": reject_just or "",
             },
+            result, "investigation" if reported else "proof",
+            reject_just or "", list(cited_lemmas or []), failed_note,
+            overflowed=verifier_overflow,
         )
-        answer = _reason_until_answered(
-            ctx,
-            should_stop, verbose,
-            rev_sys, reviser_user, "reviser",
-            tools=reviser_tools,
-        )
-        if answer is None:
+        if step == "given_up":
+            break
+        if step == "unanswered":
             continue
-        revision_text, _revision_status, _partial = answer
-        toggle_hotkey()
-
-        revision_res: Dict[str, Any] = {}
-        if revision_text:
-            revision_res = _parse_reviser_decision(
-                ctx, revision_text, verbose, offered)
-        elif _revision_status == "too_large":
-            # Not re-sent: the same prompt would not fit any better. The
-            # prover's next round, a different prompt, goes ahead.
-            ctx.ui.log(
-                "The reviser's prompt does not fit the context window even "
-                "with no lemmas shown in full (its largest parts are logged "
-                "above); the statement is kept, with no feedback.",
-                verbose,
-            )
-        elif _revision_status == "ceiling":
-            ctx.ui.log(
-                "The reviser ran out of its context window without "
-                "deciding; its partial work is discarded, and the statement "
-                "is kept, with no feedback.",
-                verbose,
-            )
-        else:
-            ctx.ui.log(
-                "Reviser returned nothing; the statement is kept, with no "
-                "feedback.",
-                verbose,
-            )
-
-        # A decision with no usable action keeps the statement.
-        action = chosen_action(revision_res, offered)
-        attempt_notes.append(failed_note)
-        apply_revision(
-            action,
-            str(revision_res.get("feedback") or "").strip(),
-            str(revision_res.get("new_statement") or "").strip(),
-            result, "investigation" if reported else "proof", reject_just or "",
-            _relied_on(revision_res),
-        )
 
     return {
         "proved": proved,

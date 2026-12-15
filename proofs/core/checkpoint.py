@@ -25,8 +25,10 @@ checkpoint. A run that settles the conjecture deletes its checkpoint, so
 the next proofs run starts a new run; any other exit keeps it, with no
 loop in flight after a clean one, so the next run starts from its plan.
 
-The checkpoint is written after every step of a loop, not only at the start
-of a prover round:
+Every step updates the in-memory checkpoint. ParallelState batches ordinary
+changes across all loops for run.checkpoint_interval seconds, but writes
+immediately at startup, plan installation, lemma commit, citation checks
+and controlled shutdown. The on-disk format is unchanged:
 
     {"version": 2,
      "loops": {"loop-0": {"in_flight": {...} or null,
@@ -85,15 +87,15 @@ draws one again. An in-flight record is one loop's lemma:
                                       reported not proved, which resumes
                                       at the reviser; cited_lemmas,
                                       cited_axioms, code_runs: script
-                                      ids), written
-                                      as soon as the prover returns
+                                      ids), published in memory when
+                                      the prover returns
     prover_model                      the model that wrote result, which the
                                       committed lemma names (a resumed run
                                       may use another)
     verdicts                          each finished verifier's verdict:
                                       {agent, decision, justification,
-                                       model, requested, hash}, written as
-                                      each finishes
+                                       model, requested, hash}, published
+                                      together when the check ends
 
 The citations stage keeps the accepted proof's hash and its selected
 checks (including an empty selection), their receipt IDs, per-agent
@@ -112,6 +114,7 @@ accepting verdicts.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -131,18 +134,15 @@ STAGES = ("prove", "verify", "revise", "citations")
 
 
 class CitationCheckpointError(OSError):
-    """No durable intent for a batch that might write verification evidence."""
+    """Checkpoint durability is uncertain for a batch of verification evidence."""
 
 
-def report_checkpoint_stop(ctx, err: OSError, verbose: bool = True) -> None:
-    """The clean stop for a CitationCheckpointError. It is raised before any
-    agent is called or record written, so the files on disk are consistent
-    and the last checkpoint that did land is still a valid resume point."""
+def report_checkpoint_stop(ctx, err: CitationCheckpointError) -> None:
+    """Stop rather than advance a citation check without a durable snapshot."""
     ctx.ui.log(
-        f"Could not write the checkpoint ({err}); stopping the run. Nothing "
-        f"already recorded is lost: re-run the same command to resume once "
-        f"the checkpoint can be written.",
-        verbose,
+        f"{err}. Stopping the run. "
+        "Fix the storage problem and re-run to resume from the last saved state.",
+        err=True,
     )
 
 
@@ -571,10 +571,32 @@ def load_checkpoint(
     return out, unresumed
 
 
-def _atomic_write_checkpoint_file(ctx, data: Dict[str, Any], verbose: bool) -> None:
+def _sync_parent(path: str) -> None:
+    """Make the rename (or deletion) durable where directories can be synced.
+    Ignore unsupported operations, not storage errors such as EIO."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    fd = None
+    try:
+        fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        os.fsync(fd)
+    except OSError as exc:
+        # Some remote filesystems refuse fsync on a read-only directory
+        # descriptor with EBADF. Don't mask a bad open, close or file sync.
+        if fd is not None and exc.errno == errno.EBADF:
+            return
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _atomic_write_checkpoint_file(ctx, data: Dict[str, Any]) -> bool:
     """The shared atomic write: temp file beside the checkpoint, then
     os.replace over it. Readers see either the whole old file or the whole
-    new one, never a half-written mix.
+    new one, never a half-written mix. On failure, raise for a citation
+    transaction and return False for ordinary progress so it can be retried.
 
     The temp file is named per writer (pid + thread id), not shared: two
     writers opening one .tmp truncate each other's in-progress dump, and
@@ -583,9 +605,11 @@ def _atomic_write_checkpoint_file(ctx, data: Dict[str, Any], verbose: bool) -> N
     file whole for readers; the run's checkpoint lock (RunState), held by
     the callers that snapshot shared state, is what stops an older
     snapshot from landing over a newer one."""
-    if not ctx.paths.checkpoint_file:
-        return
-    tmp = f"{ctx.paths.checkpoint_file}.{os.getpid()}.{threading.get_ident()}.tmp"
+    path = ctx.paths.checkpoint_file
+    if not path:
+        return True
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    replaced = False
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -595,27 +619,42 @@ def _atomic_write_checkpoint_file(ctx, data: Dict[str, Any], verbose: bool) -> N
             # a citations-stage checkpoint is the record of what to recover.
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, ctx.paths.checkpoint_file)
+        os.replace(tmp, path)
+        replaced = True
+        _sync_parent(path)
+        return True
     except OSError as e:
-        ctx.ui.log(f"Could not write checkpoint {ctx.paths.checkpoint_file}: {e}", verbose)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if replaced:
+            message = f"Replaced checkpoint {path}, but directory sync failed: {e}"
+        else:
+            message = f"Could not write checkpoint {path}: {e}"
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         if any(f.get('stage') == 'citations' for f in flights_in(data)):
             # This is also the transaction intent: don't call agents or
             # append receipts if recovery wouldn't know their check IDs.
-            raise CitationCheckpointError(str(e)) from e
+            raise CitationCheckpointError(message) from e
+        ctx.ui.log(message, err=True)
+        return False
 
 
-def discard_checkpoint(ctx) -> None:
-    """Remove the checkpoint file if present.
-
-    Silent on failure: a checkpoint is a convenience file, and its absence
-    is always a valid state (a fresh run).
-    """
-    if ctx.paths.checkpoint_file and os.path.exists(ctx.paths.checkpoint_file):
-        try:
-            os.remove(ctx.paths.checkpoint_file)
-        except OSError:
-            pass
+def discard_checkpoint(ctx) -> bool:
+    """Remove the resolved run's checkpoint, if present."""
+    path = ctx.paths.checkpoint_file
+    if not path:
+        return True
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        ctx.ui.log(f"Could not clear checkpoint {path}: {exc}", err=True)
+        return False
+    try:
+        _sync_parent(path)
+    except OSError as exc:
+        ctx.ui.log(f"Removed checkpoint {path}, but directory sync failed: {exc}", err=True)
+        return False
+    return True

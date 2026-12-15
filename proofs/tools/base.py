@@ -7,10 +7,9 @@ the loop: the model asks for a tool, the handler runs, the result goes
 back, and the model goes on — until it gives its answer or the rounds run
 out (ToolSet.max_rounds()).
 
-A prompt mentions a tool only through the tool's own hint: reason() adds
-the ToolSet's prompt_hints() to the task while it offers the tools, and
-re-sends the task without them once it stops, so a model is never told to
-call a tool it no longer has.
+reason() adds the ToolSet's prompt_hints() to the initial task. When the
+tools close, it appends the closing instruction to the last tool result
+rather than changing the task that the model has already seen.
 
 There are two ways a model asks, and the loop speaks both:
 
@@ -138,8 +137,8 @@ class ToolSet:
         return -1 if min(rounds) < 0 else max(rounds)
 
     def prompt_hints(self) -> str:
-        """The block reason() adds to the task while the tools are offered:
-        each tool's hint. "" when none has one."""
+        """The hints reason() adds to the initial task when offering tools.
+        "" when no tool has a hint."""
         hints = [f"- {t.name}: {t.hint}" for t in self.tools if t.hint]
         if not hints:
             return ""

@@ -11,7 +11,8 @@ a small surface:
     backend.recorded_model() -> str       the model certificates record
     backend.recorded_model_known()        whether that is read off the
                                           server yet, or only the request
-    backend.count_tokens(messages, tools, cancel=...)
+    backend.count_tokens(messages, tools, cancel=..., think=..., options=...,
+                         tool_choice=...)
                                           a prompt's exact size, counted by
                                           the server; None where it cannot
     backend.chars_per_token()             the running chars/token estimate
@@ -248,9 +249,8 @@ ANTHROPIC_CONTENT_KEY = "anthropic_content"
 
 def reasoning_chars(message: Dict[str, Any]) -> int:
     """The length of the reasoning trace a message carries back to the
-    server (reason() sends it with a tool-call turn when the model needs
-    it): prompt text, so a prompt-size count must include it. 0 for every
-    other message."""
+    server with a tool-call turn: prompt text, so a prompt-size count
+    must include it. 0 for every other message."""
     n = sum(len(str(message[k])) for k in REASONING_KEYS if message.get(k))
     for block in message.get(ANTHROPIC_CONTENT_KEY) or ():
         if isinstance(block, dict) and block.get("type") == "thinking":
@@ -266,8 +266,7 @@ class Reply:
     usage: Dict[str, Any] = field(default_factory=dict)
     tool_calls: List[ToolCall] = field(default_factory=list)
     # The trace under the key the server sent it ({} when there was none),
-    # for a tool-call turn to carry back to a server that needs to see it
-    # again (reason()).
+    # for a tool-call turn to carry back unchanged (reason()).
     reasoning_field: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -284,10 +283,16 @@ class Backend(abc.ABC):
 
     #: The model name requests carry (--model).
     model: str
-    #: Whether a reply's reasoning must go back with its tool calls from
-    #: the first round (Model.echo_reasoning starts from it): the Anthropic
-    #: API's thinking blocks. Elsewhere reason() learns it when needed.
-    echoes_reasoning: bool = False
+    #: Send a tool turn's reasoning back from the first round. A successful
+    #: reply without it does not mean the model didn't need it.
+    echoes_reasoning: bool = True
+    #: Some protocols forbid retrying a tool turn without its reasoning.
+    requires_reasoning: bool = False
+    #: Native tools stay in the prompt with tool_choice="none" on closure.
+    #: A signed prefix forbids even a compatibility retry without them.
+    requires_tool_prefix: bool = False
+    #: Can request a JSON object independently of schema enforcement.
+    supports_json_object: bool = False
     #: Whether the API takes sampling fields at all (temperature,
     #: penalties): not the Anthropic API's current version, which refuses
     #: them on every model, so extract() sends it no greedy override.
@@ -359,9 +364,29 @@ class Backend(abc.ABC):
         revised by note_usage() as real usage arrives."""
         return self._chars_per_token
 
+    def refuses_reasoning(self, error: RequestRejected, fields: set[str]) -> bool:
+        """Whether this rejection explicitly disallows an echoed field."""
+        return False
+
+    def replay_options(self, field: str, mode: str, effort: Optional[str],
+                       cancel: Any = None) -> Optional[Dict[str, Any]]:
+        """Extra call options to render an assistant's reasoning field.
+        mode is native, closed (tools declared but disabled), withdrawn
+        or json. An inconclusive probe leaves the request alone ({});
+        None means known loss: send a readable checkpoint instead."""
+        return {}
+
+    def reject_replay_options(self, error: RequestRejected, field: str, mode: str,
+                              effort: Optional[str], options: Dict[str, Any]) -> bool:
+        """Whether generation refused a replay override the renderer accepted.
+        Remember it only for this backend and this replay shape."""
+        return False
+
     def count_tokens(self, messages: List[Dict[str, Any]],
                      tools: Optional[List[Dict[str, Any]]] = None,
-                     cancel: Any = None) -> Optional[int]:
+                     cancel: Any = None, *, think: bool = True,
+                     options: Optional[Dict[str, Any]] = None,
+                     tool_choice: Optional[str] = None) -> Optional[int]:
         """The server's own count of the prompt messages (and tools, the
         OpenAI-style field) make, chat template included: what a call's
         generation budget is sized from (loops/reasoning.py,
@@ -373,15 +398,16 @@ class Backend(abc.ABC):
         return None
 
 
-def prompt_chars(messages: List[Dict[str, Any]]) -> int:
+def prompt_chars(messages: List[Dict[str, Any]], *, ignore_reasoning: bool = False) -> int:
     """A prompt's size as the loops' estimator counts it
     (reasoning._estimate_tokens: content, tool calls, reasoning), not as
     the JSON sent — its escapes (a doubled backslash for every LaTeX
     command) would inflate the chars/token ratio and make every later
-    prompt look smaller than it is."""
+    prompt look smaller than it is. Exclude traces known to be ignored by
+    the renderer, even when the protocol still carries them on the wire."""
     import json
     return sum(
         len(str(m.get("content") or ""))
         + (len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
-        + reasoning_chars(m)
+        + (0 if ignore_reasoning else reasoning_chars(m))
         for m in messages)

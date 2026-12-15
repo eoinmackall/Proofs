@@ -43,6 +43,8 @@ every key, to start from (template()). The same file holds the code limits
     run.replan_every          lemmas committed under a plan
                               before the next is due; -1 re-plans only when
                               the operator asks
+    run.checkpoint_interval   seconds from the first pending change to a
+                              shared checkpoint; 0 writes every change
     run.citation_recheck_base probability base for direct citation rechecks
                               in proofs run; 1 always, -1 disabled
     tools.max_rounds          tool rounds one agent call may spend before it
@@ -64,10 +66,9 @@ every key, to start from (template()). The same file holds the code limits
     llm.connect_timeout       seconds a server may take to accept a
                               connection
 
-run.citation_recheck_base takes -1 to disable citation checks. Every other
-key but run.max_rejected_lemmas also takes -1, for no limit (a tool
-call's rounds are then bounded by the context window alone). within,
-below, counts and of_limit read a limit that may be -1.
+Except for BOUNDED, integer keys take -1 for no limit (for
+run.citation_recheck_base, to disable citation checks). within, below,
+counts and of_limit read a limit that may be -1.
 
 Two more keys are objects rather than integers, and route the agents'
 calls to models (llm/routing.py has their format and how their layers
@@ -97,6 +98,7 @@ DEFAULTS: Dict[str, int] = {
     "run.max_rejected_lemmas": 4,
     "run.max_loop_restarts": 3,
     "run.replan_every": 5,
+    "run.checkpoint_interval": 60,
     "run.citation_recheck_base": 2,
     "tools.max_rounds": 8,
     "tools.code_rounds": 8,
@@ -158,6 +160,7 @@ FIELDS: Dict[str, str] = {
     "run.max_rejected_lemmas": "max_rejected_lemmas",
     "run.max_loop_restarts": "max_loop_restarts",
     "run.replan_every": "replan_every",
+    "run.checkpoint_interval": "checkpoint_interval",
     "run.citation_recheck_base": "citation_recheck_base",
     "tools.max_rounds": "max_tool_rounds",
     "tools.code_rounds": "code_tool_rounds",
@@ -196,6 +199,7 @@ class Settings:
     max_rejected_lemmas: int = DEFAULTS["run.max_rejected_lemmas"]
     max_loop_restarts: int = DEFAULTS["run.max_loop_restarts"]
     replan_every: int = DEFAULTS["run.replan_every"]
+    checkpoint_interval: int = DEFAULTS["run.checkpoint_interval"]
     citation_recheck_base: int = DEFAULTS["run.citation_recheck_base"]
     max_tool_rounds: int = DEFAULTS["tools.max_rounds"]
     code_tool_rounds: int = DEFAULTS["tools.code_rounds"]
@@ -247,6 +251,7 @@ FLAGS: Dict[str, str] = {
     "run.max_rejected_lemmas": "--max-rejected-lemmas",
     "run.max_loop_restarts": "--max-loop-restarts",
     "run.replan_every": "--replan-every",
+    "run.checkpoint_interval": "--checkpoint-interval",
     "run.citation_recheck_base": "--citation-recheck-base",
     "tools.max_rounds": "--max-tool-rounds",
     "tools.code_rounds": "--max-code-rounds",
@@ -293,11 +298,12 @@ def flag_values(args: Any) -> Dict[str, Any]:
 
 
 # The smallest value each key takes, -1 (no limit) aside.
-_MINIMUM: Dict[str, int] = {"run.max_rejected_lemmas": 0, "run.max_new_lemmas": 0}
-# The keys that do not take -1: the reject list is written into the
-# planner's prompt and the checkpoint, so it stays bounded; a connection
-# that never times out would hang a call on a dead host.
-BOUNDED = frozenset({"run.max_rejected_lemmas", "llm.connect_timeout"})
+_MINIMUM: Dict[str, int] = {
+    "run.max_rejected_lemmas": 0, "run.max_new_lemmas": 0, "run.checkpoint_interval": 0,
+}
+# Neither the reject list nor the wait for a checkpoint or a connection
+# may be unbounded.
+BOUNDED = frozenset({"run.max_rejected_lemmas", "run.checkpoint_interval", "llm.connect_timeout"})
 
 
 def within(count: int, limit: int) -> bool:

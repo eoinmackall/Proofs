@@ -114,11 +114,11 @@ _FIELDS = ("host", "model", "backend", "ctx_budget", "temperature", "effort",
 _LIMIT_FIELDS = ("rpm", "tpm", "max_concurrency")
 # The effort levels each API takes: the Anthropic API's output_config.effort
 # (which levels a model takes is probed, AnthropicBackend.effort_error), and
-# the OpenAI-compatible reasoning_effort, whose levels vary by provider and
-# model and cannot be probed — a level the server refuses fails its calls.
+# the OpenAI-compatible reasoning_effort, whose levels vary by provider.
+# Some self-hosted templates can reject a level at probe time too.
 EFFORTS = {
     "anthropic": ("low", "medium", "high", "xhigh", "max"),
-    "openai": ("none", "minimal", "low", "medium", "high", "xhigh"),
+    "openai": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
 }
 
 
@@ -165,7 +165,7 @@ class ModelSpec:
     ctx_budget: Optional[int] = None
     # Sent with every call when set; None leaves it to the server.
     temperature: Optional[float] = None
-    # The reasoning effort (EFFORTS), sent the same way.
+    # Reasoning calls only; never applied to extraction or compaction.
     effort: Optional[str] = None
     api_key_env: Optional[str] = None
     # The limits its calls are held to (llm/limits.py); None for none.
@@ -357,12 +357,16 @@ class Model:
     ctx_budget: int = DEFAULT_CTX_BUDGET
     # Native tool calls: None until the server refuses one, then False.
     native_tools_ok: Optional[bool] = None
-    # Schema-constrained extraction proved incompatible with the model's
-    # default thinking (loops/reasoning.py, extract()).
+    # Native calls work, but keeping the declarations with tool_choice
+    # "none" was refused or repeatedly produced no answer.
+    tool_choice_refused: bool = False
+    _closure_failures: int = field(default=0, init=False, repr=False)
+    # Extraction falls back one step at a time: schema, object, prompt.
     schema_mode_broken: bool = False
-    # The model needs its reasoning trace sent back on tool-call turns
-    # (loops/reasoning.py, reason()).
-    echo_reasoning: bool = False
+    json_object_broken: bool = False
+    # Send reasoning back on tool turns unless the server refused it and
+    # accepted the same conversation without it (loops/reasoning.py).
+    echo_reasoning: bool = True
     # The server refused extract()'s greedy sampling fields once: they are
     # not sent to it again.
     greedy_refused: bool = False
@@ -382,6 +386,19 @@ class Model:
             if getattr(self, flag) == value:
                 return False
             setattr(self, flag, value)
+            return True
+
+    def learn_withdrawal(self, *, explicit: bool) -> bool:
+        """A usable answer after withdrawing declarations. One explicit
+        refusal is enough; an empty reply or late call could be a fluke.
+        Count independent recoveries only on this configured model."""
+        with self._lock:
+            if self.tool_choice_refused:
+                return False
+            self._closure_failures += 1
+            if not explicit and self._closure_failures < 2:
+                return False
+            self.tool_choice_refused = True
             return True
 
     @property

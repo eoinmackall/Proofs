@@ -14,6 +14,7 @@ import time
 from typing import Any, Sequence
 
 from ..tools.run_code import execution
+from .checkpoint import CitationCheckpointError, report_checkpoint_stop
 
 COMMIT_WAIT_SECONDS = 30
 
@@ -112,12 +113,12 @@ def _on_sigint_repair(ctx, signum, frame) -> None:
 def _on_sigint(ctx, signum, frame) -> None:
     """Ctrl-C in proofs run.
 
-    While the workers run (RunState.parallel is set), the handler only
-    counts it: the main thread, waiting on the workers in
-    wait_for_workers, sees the count within a fraction of a second and
-    shuts the run down in normal control flow (shutdown). Before the
-    workers start or after they end, a KeyboardInterrupt — unless the main
-    thread is inside a write it must not split (a commit section), which
+    While RunState.parallel is set, the handler only counts it: the main
+    thread shuts down in normal control flow (wait_for_workers), or finishes
+    the final checkpoint if the workers have already left. Once that is saved,
+    Ctrl-C can interrupt the final workspace refresh or lock wait. Outside
+    the parallel run, a KeyboardInterrupt — unless the main thread is inside
+    a write it must not split (a commit section), which
     is finished first and then exits (_commit_section replays
     _exit_interrupted). A second Ctrl-C force-exits (_force_exit)."""
     ctx.run.sigint_count += 1
@@ -139,14 +140,21 @@ _POLL_SECONDS = 0.2
 
 def wait_for_workers(ctx, threads: Sequence[threading.Thread],
                      state: Any) -> None:
-    """Join the worker threads, watching for a Ctrl-C the signal handler
-    counted (_on_sigint): on one, shutdown() — which exits 130."""
+    """Join the workers, flushing pending progress on the run's timer.
+    A Ctrl-C counted by the signal handler takes priority (shutdown)."""
     while True:
         alive = [t for t in threads if t.is_alive()]
         if ctx.run.sigint_count:
             shutdown(ctx, threads, state)
         if not alive:
             return
+        if state.running():
+            try:
+                state.flush_checkpoint_if_due()
+            except CitationCheckpointError as exc:
+                # As on a worker, stop scheduling, join, then retry the
+                # checkpoint without publishing a possibly partial batch.
+                state.stop_on_write_error(f"{exc}. Stopping the run.")
         alive[0].join(_POLL_SECONDS)
 
 
@@ -188,10 +196,13 @@ def shutdown(ctx, threads: Sequence[threading.Thread], state: Any) -> None:
             ctx.run.commit_cond.wait_for(
                 lambda: ctx.run.commits_in_progress == 0,
                 timeout=COMMIT_WAIT_SECONDS)
-    state.write_checkpoint()
-    ctx.ui.log(
-        f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run "
-        f"the same command to resume where this run stopped.",
-        err=True,
-    )
+    try:
+        if state.write_checkpoint():
+            ctx.ui.log(
+                f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run "
+                f"the same command to resume where this run stopped.",
+                err=True,
+            )
+    except CitationCheckpointError as exc:
+        report_checkpoint_stop(ctx, exc)
     sys.exit(130)

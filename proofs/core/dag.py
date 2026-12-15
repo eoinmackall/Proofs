@@ -24,7 +24,10 @@ the run, and six random hex digits, drawn again if the run has used them —
 so it is unique everywhere without any coordination, and a lemma is known by
 the same id from the moment it is proposed to the moment it is committed.
 proofs repair does not touch the original: it appends a reproof to its own
-run's stream, the whole new version under the same id,
+run's stream, the whole new version under the same id and of the same
+statement (a statement never changes under an id: a repair that proves a
+changed statement commits an ordinary new lemma under a new id, and the
+lemma it started from stays as it was),
 
     {"type": "reproof", "id": "<the lemma's id>",
      "supersedes": "<version hash of the version it replaces>", ...}
@@ -907,6 +910,7 @@ def _store_computations(ctx, node: Dict[str, Any]) -> None:
 def commit_lemma_to_dag(
     ctx, lemma_id: str, node: Dict[str, Any], verified_hash: Optional[str],
     verbose: bool = True, checks: Sequence[Dict[str, Any]] = (),
+    *, restates: Optional[str] = None, original: Optional["Dag"] = None,
 ) -> str:
     """Certify node and commit it to the run's dags/ stream under the id
     its candidate was given (new_lemma_id); returns the id.
@@ -914,16 +918,43 @@ def commit_lemma_to_dag(
     The order is certificate, then lemma (_certify_before_write): a reader
     between the two sees a certificate for a lemma not in the DAG yet,
     which counts for nothing, never a lemma without its certificate. Under
-    the DAG lock, so the threads of a parallel run commit one at a time."""
-    from .refresh import publish
+    the DAG lock, so the threads of a parallel run commit one at a time.
+
+    restates, when given, is the lemma a repair re-proved under a changed
+    statement (proofs repair): the statement never changes under an id, so
+    the proof is committed as this new lemma, which nothing records as
+    replacing that one. It is guarded as a reproof is (commit_reproof),
+    original being the DAG the repair started from: if that lemma changed
+    meanwhile — another process repaired, pruned or forked it, or a walk
+    saw it or what it stands on move — or a citation of the new proof
+    became suspended since the prover's round (refresh.unusable_citation),
+    LemmaChanged is raised and nothing is written."""
+    from .refresh import publish, unusable_citation, walk_blocked
+    original = original or ctx.dag
     with publish(ctx) as dag:
         if lemma_id in dag.lemmas:
             # new_lemma_id never hands out an id the DAG holds, and a lemma
             # is committed once: this is a bug, not a state to recover from.
             raise ValueError(f"{lemma_id} is already in the DAG")
+        if restates is not None:
+            current = dag.lemmas.get(restates)
+            before = original.lemmas.get(restates)
+            if (current is None or before is None or restates in dag.forked
+                    or walk_blocked(ctx, dag, restates)
+                    or original.hashes.get(restates) != dag.hashes.get(restates)
+                    or version_of(current) != version_of(before)):
+                raise LemmaChanged(f'{restates} changed during its repair; nothing '
+                                   f'was written')
+            bad = unusable_citation(ctx, dag, node, replacement=True)
+            if bad is not None:
+                raise LemmaChanged(
+                    f'{restates}: {bad}, which the proof of its revised statement '
+                    f'cites, became suspended during the repair; nothing was written')
+        record = _record(ctx, LEMMA, lemma_id, node)
+        if restates is not None:
+            _check_repair_hash(dag, lemma_id, record, verified_hash, restates=restates)
         _store_computations(ctx, node)
         audits.write_checks(ctx, dag, checks, writer(ctx, certificates.DIR_NAME))
-        record = _record(ctx, LEMMA, lemma_id, node)
         _certify_before_write(ctx, dag, lemma_id, node, record, verified_hash, verbose)
         writer(ctx, DIR_NAME).append(record)
         return lemma_id
@@ -941,6 +972,20 @@ class LemmaChanged(Exception):
     written: nothing was written, and the walk skips it."""
 
 
+def _check_repair_hash(dag: Dag, lemma_id: str, record: Dict[str, Any],
+                       verified_hash: Optional[str], *, restates: Optional[str] = None) -> None:
+    """Under the publication lock, before writing even scripts or audits.
+    A repair must publish the version checked, whether under the old id or
+    a fresh one. Failure to *write* a matching certificate is separate."""
+    try:
+        h = dag.hash_of(lemma_id, record)
+    except merkle.MerkleCycleError:
+        h = None
+    if h is None or h != verified_hash:
+        raise LemmaChanged(f'{restates or lemma_id}: a lemma its new proof cites changed during '
+                           f'the verification; nothing was written')
+
+
 def commit_reproof(
     ctx, lemma_id: str, node: Dict[str, Any], verified_hash: Optional[str],
     verbose: bool = True, *, original: Optional[Dag] = None,
@@ -948,7 +993,9 @@ def commit_reproof(
 ) -> None:
     """Commit a re-proof of a lemma already in the DAG (proofs repair): a
     reproof record in the run's own stream, superseding the current
-    version, certified first the way a new lemma is."""
+    version, certified first the way a new lemma is. The new proof is of
+    the lemma's own statement: a proof of another statement is a new lemma
+    (commit_lemma_to_dag with restates), and is refused here."""
     from .refresh import publish, unusable_citation, walk_blocked
     original = original or ctx.dag
     before = original.lemmas[lemma_id]
@@ -971,24 +1018,17 @@ def commit_reproof(
             raise LemmaChanged(f'{lemma_id} changed during its repair: its new proof cites '
                                f'{loop[0]}, which now stands on it; nothing was written')
         record = _record(ctx, REPROOF, lemma_id, node)
+        if record["statement"] != merkle.normalize(str(current.get("statement") or "")):
+            # A bug, not a state to recover from: the caller commits a
+            # changed statement as a new lemma.
+            raise ValueError(f"a reproof of {lemma_id} must keep its statement")
         record["supersedes"] = version_of(current)
         bad = unusable_citation(ctx, dag, record, replacement=True)
         if bad is not None:
             raise LemmaChanged(f'{lemma_id}: {bad}, which its new proof cites, became '
                                f'suspended during the repair; nothing was written')
         fresh = _repeats_current(ctx, dag, lemma_id, current, record)
-        # Something the new proof stands on changed while it was verified:
-        # the version that would be committed is not the one checked. A
-        # repair writes nothing then, rather than replace the refuted
-        # version with one no certificate can cover. (A certificate that
-        # merely fails to be written still commits, as for any lemma.)
-        try:
-            h = dag.hash_of(lemma_id, record)
-        except merkle.MerkleCycleError:
-            h = None
-        if h is None or h != verified_hash:
-            raise LemmaChanged(f'{lemma_id}: a lemma its new proof cites changed during '
-                               f'the verification; nothing was written')
+        _check_repair_hash(dag, lemma_id, record, verified_hash)
         if fresh:
             # The current version word for word: accepted again, as a
             # re-verification accepts. A second record of it would be

@@ -83,7 +83,10 @@ With the default single worker, that comes to:
      same id, with a fresh budget, and the prover is shown only the
      feedback.
 
-   A loop keeps one lemma id from start to finish. After
+   A loop keeps one lemma id from start to finish (in `proofs repair`,
+   where the id is a stored lemma's, a proof of a changed statement is
+   committed under a new id instead: see
+   [Verify, repair, prune and status](#verify-repair-prune-and-status)). After
    `run.max_proof_attempts` (default 3) prover rounds the lemma is given up
    and its final statement goes on the reject list the planner and the
    generator read. A new lemma starts the count again, at most
@@ -130,9 +133,15 @@ settles nothing: the run warns and carries on.
 
 The prompts instruct each model to emit strict JSON directly, so every
 response is first parsed as-is; a schema-constrained *extraction* call only
-runs as a fallback. The underlying tension there — on llama.cpp, reasoning
-silently voids the grammar — is handled inside `proofs/llm/openai_compat.py`, which
-disables reasoning for exactly the calls that carry a schema.
+runs as a fallback. On OpenAI-compatible servers that reject `json_schema`,
+Proofs tries `json_object` with the schema in the prompt before falling back
+to prompt-only JSON. Refused or empty structured formats don't use up the
+attempt to get a plain JSON reply. Extraction and compaction don't inherit
+the prover's reasoning effort. Proofs asks the server to disable thinking
+for these stages, using template controls where available, `thinking` on
+DeepSeek Chat Completions, or `reasoning_effort: "none"` on other hosted
+APIs. If the server accepts a retry without an optional switch, Proofs
+remembers that for this model entry. Its defaults may still enable thinking.
 
 The prover is never extracted: a reply that does not parse as its JSON
 object is a *model error*, never taken as the proof. A model error — a
@@ -167,15 +176,24 @@ itself is not a failure but the next pass: its trace is folded into the
 summary, its text extends the verbatim answer, and the model resumes from
 the new cut.
 
+Each compaction chunk gets the usual transport retries (`llm.max_retries`).
+If a chunk still fails, Proofs keeps the summary through the last successful
+chunk and the remaining work separately. It won't continue from an incomplete
+summary as though the missing work had been covered.
+
 The rescue is bounded to two compaction-and-resume passes
 (`llm.max_compaction_passes`): the first usually finishes an answer that merely
 ran long, the second covers the genuinely long proofs. Still unfinished then
 — or when a pass leaves nothing to build on, or no headroom is left —
 `reason()` reports the ceiling and hands back the partial work. The proof
-loop compacts it a final time (folding the last cut-off trace into the
-summary) and sends the summary plus the verbatim partial answer to the
-reviser, which decides as for any failure. Keeping or revising the
-statement sends the prover back with its partial work: a fresh call starts
+loop compacts it a final time. The checkpoint keeps the full recovery
+report, including the partial answer and any work still unsummarised.
+The reviser and the next prover each get a copy fitted to their own
+prompt and reply reserve. A shortened copy is marked; it favours established
+results, the lemmas relied on and the tail of unfinished work. A fallback
+fits its copy from the original report, not another model's excerpt.
+Keeping or revising the statement sends the prover back with its partial
+work: a fresh call starts
 again from its prompt, so this is one more rescue, not a repeat of the
 overflow. A new lemma starts the prover on the new statement. An overflow
 that captured no work at all is a model error, for the prover to correct.
@@ -193,10 +211,10 @@ Each call asks for `max_tokens` = the context budget (`--ctx-budget`, default
 *counted*, not estimated: vLLM's `/tokenize`, or llama.cpp's
 `/apply-template` and `/tokenize`, apply the server's own chat template
 and tokenizer (no model runs; tens of milliseconds for a short prompt,
-about half a second for a 140k-token one). An estimate's error grows with
-the prompt — LaTeX runs nearer 2.5 characters a token than 4 — so a server
-that counts never sees a call larger than the budget. Where the server
-counts nothing (a hosted API), the prompt is estimated from its characters,
+about half a second for a 140k-token one). The counting and generation
+endpoints can differ: for example, vLLM's `/tokenize` counts declared tools
+while its chat endpoint can omit them on closure. Where a count is unavailable
+(for example on a hosted API), the prompt is estimated from its characters,
 the ratio revised from each reply's reported usage. When the budget is
 larger than the window the server actually has — a hosted API whose window
 was not read at startup — the server does not truncate:
@@ -244,8 +262,8 @@ provider SDK is needed. That layer:
 
 The OpenAI-compatible code serves two kinds of server:
 
-- **llama.cpp** — a local `llama-server`. There the grammar suppresses
-  thinking, so reasoning is disabled for schema calls.
+- **llama.cpp** — a local `llama-server`. Thinking can interfere with
+  grammar enforcement, so extraction requests disable it.
 - **a hosted API** — any OpenAI-compatible provider (OpenAI, OpenRouter,
   DeepSeek, Google Gemini, ...), pointed at by `--host` with its base URL and authenticated
   with `--api-key`.
@@ -319,8 +337,8 @@ OpenAI-compatible shim:
 - the system prompt carries a cache breakpoint, so a role's repeated calls
   read it from the prompt cache; a call that offers tools also caches its
   growing conversation, round by round.
-- an `effort` (`--effort`, or a model entry's `effort`) is sent as
-  `output_config.effort`, checked at startup against the levels the model
+- an `effort` (`--effort`, or a model entry's `effort`) is sent on reasoning
+  calls as `output_config.effort`, checked at startup against the levels the model
   takes; unset, the model's default applies (`medium` on Claude Opus 5.5).
 - no sampling field is ever sent: on the API version used (`2026-10-21`)
   Claude refuses `temperature`, `top_p` and `top_k` outright, so a
@@ -386,9 +404,10 @@ fields gets the call again without them, and never again that run.
 where its API takes it: `low`, `medium`, `high`, `xhigh` or `max` on an
 `anthropic` model (sent as `output_config.effort`; a level the model does
 not take, as its probe reports, stops the command at startup), and `none`,
-`minimal`, `low`, `medium`, `high` or `xhigh` elsewhere (sent as
-`reasoning_effort`; which levels a provider takes varies and cannot be
-probed). Like `temperature`, it is not sent unless set. No sampling field is sent unless `temperature` is set (or
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max` elsewhere. Supported
+levels vary: a local template may reject a level at startup, and hosted
+APIs may reject it on the first reasoning call. Leave it unset to use the
+server's default. No sampling field is sent unless `temperature` is set (or
 `--temperature`, for the `--model` model): the server's own defaults, the
 ones the model's card recommends, apply. Its
 API key is never in the file: `api_key_env` names the environment variable
@@ -413,8 +432,12 @@ charge is corrected to what the server reports it used.
 }
 ```
 
-What the server says is shared, though, by every entry naming the same
-host, model and API key — one deployment to the provider. A 429 or 529 on
+Each configured model entry learns its own request settings. Roles routed
+to that entry share them, but a refusal on one provider doesn't change the
+settings on another, even when both serve the same model name.
+
+Deployment health is shared by entries naming the same host, model and
+API key. A 429 or 529 on
 any call holds every call to it until the server's `Retry-After` has
 passed (or a backoff that doubles with each new wave of throttling). And
 a deployment that keeps failing is held off for a while — after a refusal
@@ -429,8 +452,8 @@ A route maps a role to a model's name: `planner`, `lemma_generator`,
 `reviser` or `librarian`, or a glob over them
 (`verifier_*`). `default` serves every role nothing else routes. Two stages
 of a call can be routed apart from its role: `extract`, the extraction that
-copies a reply into JSON, and `compact`, the summarising pass of a call that
-[hit the context wall](#when-a-call-hits-the-context-wall); unrouted, each
+copies a reply into JSON, and `compact`, which summarises tool turns and
+[calls that hit the context wall](#when-a-call-hits-the-context-wall); unrouted, each
 goes to the role's own model. Every verifier must route to one model for
 now — a certificate records one model for the whole check — so the
 verifiers follow each other: a verifier no route names takes the model the
@@ -718,11 +741,11 @@ server options.
 | `--model NAME` | required unless routed | Sent as the `model` field of every request. On a hosted API, the model to use (e.g. `gpt-4o`); a llama-server ignores it and serves the model it loaded. Not what certificates record — see [Backend](#backend). With `--host`, it serves every role the `--settings` file does not route elsewhere; with a routed `default`, neither is needed. See [Model routing](#model-routing). |
 | `--host URL` | required unless routed | The API's base URL as its docs give it, version path included — nothing is appended but the route (`chat/completions`, `models`): `http://localhost:8080/v1` for a llama-server or vLLM, `https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, `https://generativelanguage.googleapis.com/v1beta/openai` for Gemini. A llama-server's `/props` is probed at the base without its final `/v1`. With `--backend anthropic` it defaults to `https://api.anthropic.com` (a host with or without its `/v1`). Given with `--model`. |
 | `--temperature T` | none | Sampling temperature for every call to the `--model` model. By default none is sent and the server's own applies, which is almost always right. A model in `llm.models` takes a `temperature` field instead. |
-| `--effort LEVEL` | none | Reasoning effort for every call to the `--model` model, where its API takes one — see [Model routing](#model-routing) for the levels. By default none is sent and the server's own applies. |
+| `--effort LEVEL` | none | Effort for reasoning calls, not extraction or compaction — see [Model routing](#model-routing) for the levels. If unset, reasoning calls use the server's default. |
 | `--with-fallback` | off | Send a call its model cannot serve — quota or credit used up, or no answer through the retries — to the fallback model (`llm.routes.fallback`, else the default route's), per call. A verification check restarts on the fallback, so its certificate names one model. Without it, a spent quota stops the command. See [Model routing](#model-routing). |
 | `--route ROLE=NAME` | none | Route a role (or a glob over roles, or the `extract`/`compact` stage) to the model `NAME` in `llm.models`, for this command. Repeatable. See [Model routing](#model-routing). |
 | `--api-key KEY` | none | Sent as `Authorization: Bearer <key>`. Needed for a hosted API; leave unset for a plain local llama-server. |
-| `--backend {auto,llamacpp,openai,anthropic}` | `auto` | Which dialect of the OpenAI-compatible endpoint to speak: the full llama.cpp option set (with thinking suppressed for schema calls), or the standard OpenAI set. `auto` takes the probe's answer; `llamacpp` and `openai` force it, for when the probe can't see the real server. `anthropic` speaks the Anthropic Messages API instead, with `--host` defaulting to `https://api.anthropic.com` — see [Backend](#backend). |
+| `--backend {auto,llamacpp,openai,anthropic}` | `auto` | Which dialect of the OpenAI-compatible endpoint to speak: the full llama.cpp option set or the standard OpenAI set. `auto` takes the probe's answer; `llamacpp` and `openai` force it, for when the probe can't see the real server. `anthropic` speaks the Anthropic Messages API instead, with `--host` defaulting to `https://api.anthropic.com` — see [Backend](#backend). |
 | `--max-iterations N` | `run.max_iterations`, -1 | Loop iterations before the run stops (per loop). `-1` runs until the conjecture is settled or you interrupt it. See [Settings](#settings). |
 | `--max-proof-attempts N` | `run.max_proof_attempts`, 3 | Prover rounds per lemma before it is given up. `-1` never gives a lemma up. |
 | `--max-model-errors N` | `run.max_model_errors`, 3 | Unusable prover replies in a row (unreadable, empty, bad citations or script references) one round may have before the lemma is given up for the pass. Each is sent back to the prover, with what was wrong, to correct; none counts as a round. Also taken by `proofs repair`. |
@@ -738,6 +761,7 @@ server options.
 | `--settings FILE` | none | A JSON [settings file](#settings), relative to the current directory or absolute: code limits, run settings and model routes, over the built-in defaults; every flag overrides it. Also taken by `verify`, `repair`, `library update`/`build` and `limits`. |
 | `--code-timeout`, `--code-memory`, `--code-loops`, `--code-threads`, `--code-max-tasks`, `--code-output-cap`, `--code-reserve-memory` | see `proofs limits` | Override one [code limit](#limits) for this run. |
 | `--unsandboxed-code` | off | Run code without the sandbox (where bubblewrap is unavailable). Scripts then run with your permissions, network and files. |
+| `--checkpoint-interval N` | `run.checkpoint_interval`, 60 | Seconds to batch ordinary checkpoint changes across all workers. `0` writes every change immediately. |
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
 | `--resume RUN_ID` | off | Continue the given run from its checkpoint. |
 | `--parallel N` | 1 | Run N workers around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once (N × V with `--parallel-verifiers V`). `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Workers and the buffer](#workers-and-the-buffer). |
@@ -810,10 +834,40 @@ round limit (`proofs/tools/base.py`). `reason()` runs the loop — at most
 search and `tools.max_library` (3) passages per library search (see
 [Settings](#settings)) —
 using native tool calls where the server supports them and a JSON protocol
-otherwise (`--tool-mode`). The tools' hints are added to the
-task only while the tools are offered: once they are closed (rounds spent,
-no room left, or a compaction rescue) the task is re-sent without them,
-with the tool results and a line saying the tools are closed.
+otherwise (`--tool-mode`). In both modes, each tool turn carries back the
+reasoning the server returned. A refusal specifically naming an unsupported
+reasoning field, followed by a successful retry without it, teaches Proofs
+to omit it for that model for the rest of the run. Required thinking blocks
+are never stripped.
+
+When lookups close, Proofs ends the last tool result with a request to
+answer now. It keeps earlier messages and tool definitions unchanged and
+sets `tool_choice` to `none`. If an OpenAI-compatible server rejects this
+or returns an empty reply or another call, Proofs can retry without the
+declarations. A successful retry after an explicit refusal, or two such
+recoveries after empty replies or late calls, teaches Proofs to withdraw
+declarations on closure for that entry. It never changes the prefix of
+signed Anthropic thinking.
+
+Where `/apply-template` or `/tokenize` is available, Proofs checks each
+kind of tool history on first use with synthetic messages, without running
+inference. If a template drops reasoning, Proofs tests `drop_thinking`,
+`preserve_thinking` and `enable_thinking` and uses a setting only if it
+restores the trace. If replay is known to fail, Proofs prepares a summary
+on the `compact` route and reserves space for it on the reasoning model
+before sizing the tool results. Multiple calls in one turn share one
+summary, attached to the final result. If summarisation
+fails, Proofs carries the outstanding work verbatim when it fits, otherwise
+returning partial work. This also applies to JSON tools on `api.deepseek.com`,
+which ignores reasoning without native declarations. The prompt estimate
+counts the checkpoint, not also the ignored fields. Prefer `--tool-mode auto`.
+An inconclusive probe leaves replay unchanged: acceptance alone doesn't
+prove the server rendered the trace.
+
+If the history won't fit or the server cannot continue it, Proofs sends
+the task with the tool results written in and uses the `compact` stage to
+summarise the reasoning and prose from the tool turns. Those turns
+also count towards the [context-wall rescue](#when-a-call-hits-the-context-wall).
 
 ### Code tools (Sage, Python)
 
@@ -1125,10 +1179,14 @@ with a `"type"`. Files are numbered in hex, `000001.jsonl`,
 `000002.jsonl`, …, at most 40 MB each; a record is never split between files.
 A lemma record holds the lemma's id, statement, proof, the ids it cites
 (`cited_lemmas`, `cited_axioms`), its computations, when it was
-proved and the model that proved it. `proofs repair` never edits a lemma: it appends a **reproof** — the
+proved and the model that proved it. A lemma's statement never changes under
+its id. `proofs repair` never edits a lemma: for a new proof of the same
+statement it appends a **reproof** — the
 whole new version under the same id, with `supersedes` naming the version it
 replaces by that version's own content hash — to its own run's stream, until
-`proofs prune` compacts it (see [Pruning](#pruning)). A
+`proofs prune` compacts it (see [Pruning](#pruning)). A proof of a revised
+statement is an ordinary new lemma under a new id, and the lemma the repair
+started from stays as it was. A
 lemma's current version is the version no other version supersedes,
 whatever order the lines are in.
 
@@ -1277,18 +1335,33 @@ first three kinds hold, as far as the proofs allow.
   refutations are dismissed and the repair stops.
   Otherwise the lemma is re-proved through the same prover, verifier and
   reviser loop as `proofs run`, the prover first shown the stored proof and
-  the rejection, and the new proof is committed as a reproof under the same
-  id, in the repair's own run stream. A new proof under the same statement
-  leaves every dependent's certificate valid. If the reviser revised the
-  statement or replaced it with a new lemma, the lemmas citing it lose their
-  certificates, so the repair then walks the lemmas above it, each once
-  everything it cites there is settled, re-verifying each one that cites a
-  statement the repair revised (and only those) and re-proving any that
-  are rejected; one that cannot be re-proved stays suspended, and so does
-  everything above it. A lemma above that also cites another lemma that
-  stays suspended (another refuted one, say: `--all` repairs those
-  together; or one already uncertified, for `proofs verify --uncertified`)
-  is skipped rather than checked against a statement about to change.
+  the rejection. The reviser may keep the statement, revise it, or replace
+  it with a new lemma, but a statement never changes under an id: a proof
+  of the lemma's own statement is committed as a reproof under its id, in
+  the repair's own run stream, and leaves every dependent's certificate
+  valid; a proof of any other statement is committed as an ordinary new
+  lemma under a new id, and the repaired lemma stays as it was, refuted.
+  Nothing records the new lemma as replacing it: a later repair of the
+  same lemma may prove yet another statement.
+
+  The lemmas citing a lemma the repair could prove only under a revised
+  statement are left standing on one that no longer stands, so the repair
+  then walks the lemmas above it, each once everything it cites there is
+  settled, and **re-works** each one citing such a lemma (and only those).
+  The reviser goes first: shown the stored proof, why the lemma it cites no
+  longer stands and the lemma proved in its place, it decides whether the
+  proof needs the old lemma at all, whether the new one can stand in for
+  it, or whether the proof or the statement has to change (to take on a
+  hypothesis the new lemma added, say). The loop then goes on as any
+  re-proof does, committing the same way. A re-worked lemma that keeps its
+  statement ends the climb on its branch; one proved only under a revised
+  statement is itself left behind, and the climb goes on through the lemmas
+  citing it — up to the lemma that settles the conjecture, whose revised
+  statement no longer settles it (the log says so). One that cannot be
+  re-proved stays suspended, and so does everything above it. A lemma above
+  that also cites another lemma that stays suspended (another refuted one,
+  say: `--all` repairs those together; or one already uncertified, for
+  `proofs verify --uncertified`) is skipped.
   Repair refuses a
   [forked](#streams) lemma, the one named or one the walk reaches, since a
   reproof would supersede only one of its versions: if one of them is
@@ -1301,9 +1374,13 @@ first three kinds hold, as far as the proofs allow.
   are missing. If what it cites is only not pulled yet, pull instead: the
   re-proof replaces its proof.
 - **`proofs repair DIR --all`** repairs every lemma a refutation counts
-  against, each as above, cited lemmas first, and re-checks the lemmas
+  against, each as above, cited lemmas first, and re-works the lemmas
   above them in the same walk: a lemma citing two refuted lemmas is
-  re-checked once, after both, against their final statements. The refuted
+  looked at once, after both, with what was proved in their place. A
+  refuted lemma citing one the walk could prove only under a revised
+  statement is re-worked against the new lemma, with its own refutation
+  shown too, rather than re-verified. A lemma left behind by a revision
+  stays refuted, so the next `--all` repairs it again. The refuted
   lemmas are read once, at the start, and every lemma is tried at most
   once: one rejected again keeps its new refutation for the next run. A
   refuted lemma citing one that stays
@@ -1519,9 +1596,12 @@ A run writes a **version-2** checkpoint in its run's directory:
 one slot per loop, each holding that loop's iteration budget and its lemma
 in flight (or none) at the step it reached, plus the shared reject list,
 the steering plan and the buffer — the waiting candidates and which loop
-has claimed each. It is written atomically after every step. A version-1
-checkpoint, left by the serial run of earlier versions, is ignored and
-replaced on the next write.
+has claimed each. Workers update one shared snapshot in memory. The first
+pending change starts a `run.checkpoint_interval` timer (default 60 seconds);
+later changes do not reset it. When it expires, the main thread writes the
+whole run atomically, even if all workers are waiting for model replies.
+An idle run does not rewrite the file. A version-1 checkpoint, left by the
+serial run of earlier versions, is ignored and replaced on the next write.
 
 Re-run the same command with the same `--parallel N` to resume: every
 loop's budget continues rather than resets, the saved plan steers the run
@@ -1832,17 +1912,28 @@ in flight is cut off, its scripts killed, and the checkpoint written once
 the workers are out. If Ctrl-C lands while an accepted lemma is being
 committed and certified, the run finishes that step first (press Ctrl-C
 again to force), so a lemma is never left committed without its
-certificate. The checkpoint records what a cancelled run would
-otherwise lose: where the iteration budget stood, the latest plan, the
+certificate. On normal shutdown, Proofs saves the workers' progress before
+its final workspace refresh. A single Ctrl-C can interrupt that refresh or
+the wait for a workspace lock without losing the saved progress.
+
+The checkpoint records what a cancelled run would otherwise lose:
+where the iteration budget stood, the latest plan, the
 planner's reject list (`rejected_lemmas`: the statements of the last
 `run.max_rejected_lemmas` lemmas that spent every prover round unproved),
 and the lemma in flight — its prover round, the step it reached (`prove`,
 `verify`, `citations` or `revise`), the prover's output for that round,
 the selected citation rechecks, the verdict of every verifier that finished,
 and the prover's latest output (`last_result`: its text, its kind and the
-statement it answered), kept for you to read. It is written after every step, and
-deleted when the conjecture resolves; any other exit keeps it, with nothing
-in flight after a clean one.
+statement it answered), kept for you to read. The checkpoint is deleted
+when the conjecture resolves; otherwise a clean exit saves the latest state.
+
+Startup, a new plan, a lemma commit and citation recheck decisions (including
+an empty selection) write the checkpoint immediately, as does Ctrl-C. Other
+changes are batched for 60 seconds by default. A power loss, crash or forced
+exit can lose changes since the last successful write, so a resumed run may
+repeat model calls or restore an earlier budget or buffer. It still loads
+committed lemmas from the DAG. Use `--checkpoint-interval 0` to write each
+update immediately instead.
 
 Re-run the same command to pick up where the run stopped. With no flag,
 `proofs run` continues your most recent run on the conjecture — unless
@@ -1859,7 +1950,8 @@ model the server reports (a llama-server's weights file, whatever
 otherwise that verifier runs again, since a certificate names one model.
 A saved proof that no longer stands (a citation that stopped resolving, a
 script gone from the scratch directory) sends the round back to the prover
-at no cost to its budget. Only the interrupted call itself is lost.
+at no cost to its budget. With a clean Ctrl-C there is no need to wait for
+the timer: the interrupted call itself is lost, not the last published step.
 
 A bad checkpoint degrades instead of crashing: an unreadable one, one of
 another version, or one written with a different `--parallel N` is ignored
@@ -1897,9 +1989,10 @@ The same file holds the [code limits](#limits) (`code.*`) and the
 is refused. An API key is never read from it (name an environment variable
 with `api_key_env`), so a settings file holds no secret of its own. `proofs run`
 takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
-`proofs repair` those, `--max-proof-attempts`, `--max-model-errors` and `--max-new-lemmas`. Every key but
-`run.max_rejected_lemmas` and `run.citation_recheck_base` takes `-1` for no limit, in the file or a flag
-(tool rounds are then bounded by the context window alone).
+`proofs repair` those, `--max-proof-attempts`, `--max-model-errors` and `--max-new-lemmas`.
+The integer settings take `-1` for no limit unless noted below, except for
+`run.max_rejected_lemmas`, `run.checkpoint_interval` and `llm.connect_timeout`,
+which do not take `-1`. Unlimited tool rounds are still bounded by the context window.
 
 | Key | Default | Flag | Meaning |
 | --- | --- | --- | --- |
@@ -1911,6 +2004,7 @@ takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
 | `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Restarts in a row of a crashed thread before it is given up. |
 | `run.citation_recheck_base` | 2 | `--citation-recheck-base` | Direct citation check probability `p^(-d)`; `1` always, `-1` off. |
 | `run.replan_every` | 5 | `--replan-every` | Lemmas committed under a plan before the next is due. `-1` re-plans only when the operator asks. |
+| `run.checkpoint_interval` | 60 | `--checkpoint-interval` | Seconds from the first pending change to a shared checkpoint. `0` writes every change immediately. |
 | `tools.max_rounds` | 8 | `--max-tool-rounds` | Tool rounds one agent call may spend before it must answer. |
 | `tools.code_rounds` | 8 | `--max-code-rounds` | The same, for a call offered `run_code`. |
 | `tools.max_lookup` | 10 | `--max-lookup` | Lemmas one `lookup_lemmas` call may return. |

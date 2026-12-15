@@ -466,10 +466,14 @@ def build_parser() -> argparse.ArgumentParser:
             "removed it, say) is re-proved straight away. With --all, "
             "repair every lemma a refutation counts against, cited lemmas "
             "first, each at most once; --dangling adds every lemma citing "
-            "what is not there. Either way the lemmas above are then "
-            "re-checked, each once everything it cites is settled, and "
-            "re-verified (re-proved if rejected) when a revised statement "
-            "broke its certificate."
+            "what is not there. A proof of the lemma's own statement is a "
+            "new version under its id; a proof of a revised statement is a "
+            "new lemma under a new id, the original left as it was. Either "
+            "way, the lemmas above that cite a lemma proved only under a "
+            "revised statement are then re-worked against the new lemma, "
+            "each once everything it cites is settled: the reviser decides "
+            "whether its proof needs the old lemma, whether the new one will "
+            "do, or whether the proof or its statement must change."
         ),
     )
     p.add_argument("dir", metavar="DIR", help=_DIR_HELP)

@@ -162,11 +162,13 @@ def _unwritten(check: Check) -> bool:
 
 
 def recover_checks(ctx, flights: Iterable[Optional[Mapping[str, Any]]], *,
-                   keep_staged: bool = False) -> None:
-    """Reconcile receipts in one pass. On an ordinary resume, keep unwritten
-    acceptances staged for the parent. Rejections must be made visible before
-    checking for resolution. When abandoning a parent, flush all its finished
-    checks (even if the parent no longer restores).
+                   keep_staged: bool = False) -> bool:
+    """Reconcile receipts; return whether any checks were marked published.
+
+    On an ordinary resume, keep unwritten acceptances staged for the parent.
+    Rejections must be made visible before checking for resolution. When
+    abandoning a parent, flush all its finished checks (even if the parent
+    no longer restores).
 
     A flight's abandoned_checks (finished results the checkpoint salvaged
     from a check list it could not resume, checkpoint.py) are always
@@ -176,8 +178,10 @@ def recover_checks(ctx, flights: Iterable[Optional[Mapping[str, Any]]], *,
     staged = [c for f in pending for c in f.get("checks", ()) if _unwritten(c)]
     abandoned = [c for f in pending for c in f.get("abandoned_checks", ()) if _unwritten(c)]
     if not staged and not abandoned:
-        return
-    with _commit_section(ctx), publish(ctx) as dag:
+        return False
+    # Waiting for the workspace lock and reading the DAG are interruptible.
+    # Only the receipt writes themselves must not be split by Ctrl-C.
+    with publish(ctx) as dag:
         abandoned = [c for c in abandoned if c["lemma_id"] in dag.lemmas]
         keys = {c["check_id"] for c in (*staged, *abandoned)}
         existing = {c["check_id"] for c in dag.certificates if c.get("check_id") in keys}
@@ -187,11 +191,13 @@ def recover_checks(ctx, flights: Iterable[Optional[Mapping[str, Any]]], *,
                       or c["hash"] != dag.hashes.get(c["lemma_id"])]
         checks = [*staged, *abandoned]
         if not checks:
-            return
-        try:
-            audits.write_checks(ctx, dag, checks, writer(ctx, certificates.DIR_NAME),
-                                existing=existing)
-        except OSError as exc:
-            raise audits.CitationCommitError(str(exc)) from exc
-        for c in checks:
-            c["published"] = True
+            return False
+        with _commit_section(ctx):
+            try:
+                audits.write_checks(ctx, dag, checks, writer(ctx, certificates.DIR_NAME),
+                                    existing=existing)
+            except OSError as exc:
+                raise audits.CitationCommitError(str(exc)) from exc
+            for c in checks:
+                c["published"] = True
+    return True

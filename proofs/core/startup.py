@@ -35,11 +35,12 @@ the position of the iteration budget, the latest plan, the planner's reject
 list (`rejected_lemmas`: the statements of the last run.max_rejected_lemmas
 lemmas that went through every prover round unproved), and each loop's
 lemma in flight — its statement as the reviser last left it, the prover
-round, the step it is at (prove, verify, revise), the prover's output for
-that round and the verdicts of the verifiers that have finished. It is
-written after every step, and by the SIGINT handler itself on Ctrl-C,
-which writes the last step's state and exits 130; a second Ctrl-C
-force-exits. Re-running the same command continues the most recent run
+round, the step it is at (prove, verify, citations, revise), the prover's
+output for that round and the verdicts of the verifiers that have finished.
+Ordinary changes are batched in memory for run.checkpoint_interval seconds;
+plans, commits and citation transactions are written immediately. Ctrl-C
+asks the main thread to flush the last step's state and exit 130; a second
+Ctrl-C force-exits. Re-running the same command continues the most recent run
 from its checkpoint: the budget goes on where it stopped, the saved plan
 stands in for the planner, and a loop cancelled mid-lemma picks up at the
 step it was on — the verifiers that had not finished, or the reviser — so a
@@ -167,9 +168,9 @@ The axioms (proofs/axioms) are the conjecture's short, hand-written list of
 results its proofs may cite without proving: conjectures/<name>/axioms.toml,
 which the maintainer writes and pins with proofs axioms lock (or update),
 committing it with axioms.lock. Every command checks the two agree before it
-reads the DAG. The run shows every axiom in full to the planner, the prover
-and the reviser on every call (the list is capped, so it always fits), and
-the verifiers the statements of the ones a proof cites.
+reads the DAG. The run shows every axiom in full to the planner, the lemma
+generator, the prover and the reviser on every call (the list is capped, so
+it always fits), and the verifiers the statements of the ones a proof cites.
 
 A conjecture directory may also carry a comments.md beside its
 conjecture.md: free-form operator notes on possible approaches to a proof or

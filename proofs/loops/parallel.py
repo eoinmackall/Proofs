@@ -120,8 +120,8 @@ class LemmaBuffer:
         # beyond that is discarded, as any candidate without a slot is.
         self.marked_cap = marked_cap
         # Called after every change to the slots, with
-        # self.cond released: ParallelState sets it to its checkpoint
-        # writer, which takes self.cond itself (checkpoint_entries).
+        # self.cond released: requesting a checkpoint can take it again
+        # under the checkpoint lock (checkpoint_entries).
         self.on_change: Callable[[], None] = lambda: None
 
     def __len__(self) -> int:
@@ -363,17 +363,15 @@ class ParallelState:
                     the reservations, and the scheduler's own state — the
                     plan, the running plan and generate tasks, the waiting
                     workers; every worker with nothing to do waits on it
-      state_lock    the per-loop slots, own_commits, the operator note
+      state_lock    the per-loop slots, own_commits, the operator note,
+                    the first pending checkpoint change
       rejected_lock the shared reject list
       run.dag_lock  the commits to the run's streams (Context.run)
       run.checkpoint_lock  the checkpoint's snapshot-then-replace
     cond is taken before state_lock or rejected_lock, never after, and is
-    never held while the checkpoint is written. The checkpoint is a
-    whole-file rewrite taken under the checkpoint lock — the loop slots
-    under state_lock, the reject list under rejected_lock, the plan and the
-    buffer under cond, then one atomic replace over a per-writer temp file
-    — so the file is always a consistent, current state even though many
-    threads poke at it.
+    never held during file I/O. Workers publish every change in memory.
+    The main thread flushes ordinary changes together; a plan, commit or
+    citation transaction takes a synchronous snapshot of the whole run.
     """
 
     def __init__(
@@ -390,7 +388,8 @@ class ParallelState:
             len(loop_ids))
         self.buffer = LemmaBuffer(len(loop_ids) + 2 * self.batch,
                                   marked_cap=self.ctx.code.loops)
-        self.buffer.on_change = self.write_checkpoint
+        self.buffer.on_change = self._checkpoint_changed
+        self._dirty_since: Optional[float] = None
         self.cond = self.buffer.cond
         self.loops: Dict[str, Dict[str, Any]] = {
             lid: {"in_flight": None, "iterations_used": 0} for lid in loop_ids
@@ -426,7 +425,7 @@ class ParallelState:
         # Lemmas this run has committed: what run.replan_every counts.
         # Other runs' lemmas, pulled or refreshed in, never count.
         self.own_commits = 0
-        self.refresh_failed = False
+        self.write_failed = threading.Event()
         self.rejected_lemmas: List[Dict[str, str]] = []
         self.rejected_lock = threading.Lock()
         # The operator's last 'replan' reason, for the next plan only
@@ -481,6 +480,13 @@ class ParallelState:
 
     def request_stop(self) -> None:
         self._stop_all()
+
+    def stop_on_write_error(self, message: str) -> None:
+        """Don't try to publish more evidence on a possibly partial batch."""
+        self.write_failed.set()
+        self.ctx.run.failed = True
+        self.request_stop()
+        self.ctx.ui.log(message, err=True)
 
     def set_resolution(self, kind: str) -> None:
         with self.state_lock:
@@ -790,7 +796,7 @@ class ParallelState:
         checkpoint the spend, so a cancelled run does not re-spend it."""
         with self.state_lock:
             self.loops[loop_id]["iterations_used"] += 1
-        self.write_checkpoint()
+        self._checkpoint_changed()
 
     def set_in_flight(
         self, loop_id: str, state: Optional[Dict[str, Any]]
@@ -799,7 +805,12 @@ class ParallelState:
         position (None when its lemma is settled)."""
         with self.state_lock:
             self.loops[loop_id]["in_flight"] = copy.deepcopy(state)
-        self.write_checkpoint()
+        if state is not None and state.get("stage") == "citations":
+            # The selection (even an empty one), replacement check IDs and
+            # outcomes are transaction records, not just progress updates.
+            self.write_checkpoint()
+        else:
+            self._checkpoint_changed()
 
     def take_in_flight(self, loop_id: str) -> Optional[Dict[str, Any]]:
         """This loop's pending round at start-of-run.
@@ -842,7 +853,12 @@ class ParallelState:
         the reject list, check whether the DAG now settles the conjecture
         (check_dag), wake the scheduler, and checkpoint. Returns the id the
         lemma was committed under."""
-        committed = commit_lemma_to_dag(self.ctx, lemma_id, node, verified_hash, verbose, checks)
+        try:
+            committed = commit_lemma_to_dag(self.ctx, lemma_id, node, verified_hash, verbose, checks)
+        except Exception as exc:
+            if checks:
+                raise CitationCommitError(str(exc)) from exc
+            raise
         with self.state_lock:
             self.own_commits += 1
         with self.rejected_lock:
@@ -850,7 +866,12 @@ class ParallelState:
         self.check_dag()
         with self.cond:
             self.cond.notify_all()
-        self.write_checkpoint()
+        try:
+            self.write_checkpoint()
+        except CitationCheckpointError as exc:
+            # The in-flight slot still says 'citations' until the worker
+            # returns from on_proof, but publication has already succeeded.
+            raise CitationCheckpointError(f"Lemma {committed} was committed to the DAG. {exc}") from exc
         return committed
 
     def external_update(self, old, dag) -> None:
@@ -869,15 +890,6 @@ class ParallelState:
             if line:
                 self.ctx.ui.log(line, self.verbose)
         self.check_dag()
-
-    def refresh(self) -> None:
-        """The refresh before the final resolution check, on the main thread."""
-        try:
-            self.ctx.refresh()
-        except streams.StreamError as exc:
-            self.refresh_failed = self.ctx.run.failed = True
-            self.ctx.ui.log(f'{exc}. Stopping; resume from checkpoint.', err=True)
-            self.request_stop()
 
     def check_dag(self) -> None:
         """After every change to the DAG, and once at the start: stop the
@@ -903,7 +915,7 @@ class ParallelState:
             note_rejection(self.ctx, self.rejected_lemmas, lemma_id, statement)
         with self.cond:
             self.cond.notify_all()
-        self.write_checkpoint()
+        self._checkpoint_changed()
 
     def rejected_snapshot(self) -> List[Dict[str, str]]:
         with self.rejected_lock:
@@ -972,28 +984,53 @@ class ParallelState:
             for e in cp.get("buffer") or []
         ])
 
-    def write_checkpoint(self) -> None:
-        # The checkpoint lock spans the snapshot and the replace: with the two
-        # separated, a writer that snapshots first could replace last and
-        # land an older state over a newer one's.
-        with self.ctx.run.checkpoint_lock:
+    def _checkpoint_changed(self) -> None:
+        """Start one run-wide timer. Later changes never postpone the flush."""
+        if self.ctx.settings.checkpoint_interval == 0:
+            self.write_checkpoint()
+            return
+        with self.state_lock:
+            if self._dirty_since is None:
+                self._dirty_since = time.monotonic()
+
+    def flush_checkpoint_if_due(self) -> None:
+        """Polled by the main thread even while every worker is in a call.
+        Don't wait behind a worker already writing a snapshot."""
+        lock = self.ctx.run.checkpoint_lock
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            interval = self.ctx.settings.checkpoint_interval
             with self.state_lock:
-                loops = {
-                    lid: {
-                        "in_flight": slot["in_flight"],
-                        "iterations_used": slot["iterations_used"],
-                    }
-                    for lid, slot in self.loops.items()
-                }
-            rejected = self.rejected_snapshot()
-            plan = self.plan_snapshot()
-            buffer = self.buffer.checkpoint_entries()
-            _atomic_write_checkpoint_file(
-                self.ctx,
-                {"version": 2, "loops": loops, "rejected_lemmas": rejected,
-                 "plan": plan, "buffer": buffer},
-                verbose=False,
-            )
+                if self._dirty_since is None or time.monotonic() - self._dirty_since < interval:
+                    return
+            self._write_checkpoint_locked()
+        finally:
+            lock.release()
+
+    def write_checkpoint(self) -> bool:
+        """Flush synchronously, regardless of the timer or dirty state."""
+        with self.ctx.run.checkpoint_lock:
+            return self._write_checkpoint_locked()
+
+    def _write_checkpoint_locked(self) -> bool:
+        # Serialize snapshot through replace, but release the state locks
+        # before I/O. Clear the timer *before* writing: updates racing the
+        # write start a new timer and cannot be cleared by its completion.
+        with self.cond, self.state_lock:
+            self._dirty_since = None
+            data = {
+                "version": 2,
+                # Published in-flight records are replaced, never edited.
+                "loops": {lid: dict(slot) for lid, slot in self.loops.items()},
+                "rejected_lemmas": self.rejected_snapshot(),
+                "plan": self.plan_snapshot(),
+                "buffer": self.buffer.checkpoint_entries(),
+            }
+        saved = _atomic_write_checkpoint_file(self.ctx, data)
+        if not saved and self.ctx.settings.checkpoint_interval:
+            self._checkpoint_changed()  # retry after an interval, not every poll
+        return saved
 
 
 def _may_run_code(ctx, i: int) -> bool:
@@ -1726,12 +1763,7 @@ def _parallel_worker(
             # certifies it under the new id it is committed under, then
             # writes it.
             with _commit_section(ctx):
-                try:
-                    return state.add_lemma(lid, node, verified_hash, verbose, checks)
-                except Exception as exc:
-                    if checks:
-                        raise CitationCommitError(str(exc)) from exc
-                    raise
+                return state.add_lemma(lid, node, verified_hash, verbose, checks)
         result = run_proof_loop(
             ctx,
             verbose=verbose,
@@ -1837,9 +1869,9 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     axioms, axiom_block, planner_axiom_block, reviser_axiom_block = (
         _build_axiom_blocks(ctx)
     )
-    # The planner and the generator steer by the short view (empty at or
-    # above the limit); the prover in each loop gets the full collection through
-    # axiom_block.
+    # The planner and the generator share one block, every axiom in full,
+    # framed as what the prover may cite; the prover in each loop gets its
+    # own framing of the same list through axiom_block.
     plan_axiom_block = planner_axiom_block
     axiom_ids = {str(a["id"]) for a in axioms}
     comments_block = _build_comments_block(ctx)
@@ -1890,7 +1922,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     try:
         state.write_checkpoint()
     except CitationCheckpointError as e:
-        report_checkpoint_stop(ctx, e, verbose)
+        report_checkpoint_stop(ctx, e)
         ctx.run.failed = True
         return ctx.dag
     steering = {"planner_sys": planner_sys, "generator_sys": generator_sys,
@@ -1902,8 +1934,6 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     # shared state, so the run ends cleanly with its checkpoint intact. A
     # worker that crashes run.max_loop_restarts times in a row without
     # completing a task is given up for the run.
-    write_failed = threading.Event()
-    # The workers that gave up after max_loop_restarts crashes in a row.
     crashed_out: Set[str] = set()
     crash_lock = threading.Lock()
 
@@ -1926,13 +1956,14 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                         axioms, verifier_sys, axiom_ids, steering,
                     )
                     return
-                except (CitationCommitError, CitationCheckpointError) as e:
+                except CitationCheckpointError as e:
+                    state.stop_on_write_error(f'{lid}: {e}. Stopping; resume from checkpoint.')
+                    return
+                except CitationCommitError as e:
                     # A batch might be partly on disk. Reconcile against a
                     # fresh load, not a worker restart on the old snapshot.
-                    write_failed.set()
-                    lctx.run.failed = True
-                    state.request_stop()
-                    lctx.ui.log(f'{lid}: could not publish citation checks: {e}. Stopping; resume from checkpoint.')
+                    state.stop_on_write_error(
+                        f'{lid}: could not publish citation checks: {e}. Stopping; resume from checkpoint.')
                     return
                 except streams.StreamError as e:
                     # A stream file this run cannot append to (a record cut
@@ -1942,10 +1973,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                     # once a person has fixed the file. write_failed: the
                     # shutdown saves the checkpoint without recovering
                     # checks, which would append to the same broken file.
-                    write_failed.set()
-                    lctx.run.failed = True
-                    lctx.ui.log(f"{lid}: {e}. Stopping the run.")
-                    state.request_stop()
+                    state.stop_on_write_error(f"{lid}: {e}. Stopping the run.")
                     return
                 except llm.ContextLengthError as e:
                     # A mis-sized window, not a crash: every restart would
@@ -2053,43 +2081,65 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
             # Joined here, on the main thread, which also answers a Ctrl-C
             # (core/interrupts.py: the handler only counts it).
             wait_for_workers(ctx, threads, state)
+        # Save before the final workspace reads and lock waits. Once the
+        # workers' progress is safe, the first Ctrl-C can interrupt those.
+        saved = _save_final_checkpoint(state)
     finally:
         ctx.run.parallel = None
+    if ctx.run.sigint_count:
+        raise SystemExit(130)
+    if saved and not state.write_failed.is_set():
+        _finish_run(state)
+    return ctx.dag
 
-    if not write_failed.is_set() and not state.refresh_failed:
-        state.refresh()  # including a pull just before the final resolution check
-    if write_failed.is_set() or state.refresh_failed:
-        try:
-            state.write_checkpoint()
-        except CitationCheckpointError as e:
-            report_checkpoint_stop(ctx, e, verbose)
-        ctx.run.failed = True
-        return ctx.dag
-    # A sibling may have received a rejection while the settling loop was
-    # asking workers to stop. Never clear that evidence with the checkpoint.
-    pending = [slot['in_flight'] for slot in state.loops.values()]
-    recover_checks(ctx, pending, keep_staged=True)
-    dag = ctx.dag
-    if any(f and f.get('checks') for f in pending) and _settled(
-            ctx, dag, dag.suspension().suspended, conjecture, False):
-        recover_checks(ctx, pending)  # about to discard these parents
+
+def _save_final_checkpoint(state: ParallelState) -> bool:
+    try:
+        if state.write_checkpoint():
+            return True
+    except CitationCheckpointError as e:
+        report_checkpoint_stop(state.ctx, e)
+    state.ctx.run.failed = True
+    return False
+
+
+def _finish_run(state: ParallelState) -> None:
+    """Reconcile citation evidence before clearing the saved checkpoint."""
+    ctx, conjecture, verbose = state.ctx, state.conjecture, state.verbose
+    try:
+        ctx.refresh()  # pick up outside changes already on disk
+        # A sibling may have received a rejection while the settling loop
+        # was asking workers to stop. Never clear it with the checkpoint.
+        pending = [slot['in_flight'] for slot in state.loops.values()]
+        published = recover_checks(ctx, pending, keep_staged=True)
         dag = ctx.dag
-    state.resolution = _settled(ctx, dag, dag.suspension().suspended, conjecture, verbose)
+        if any(f and f.get('checks') for f in pending) and _settled(
+                ctx, dag, dag.suspension().suspended, conjecture, False):
+            # About to discard these parents: publish any staged acceptances too.
+            published |= recover_checks(ctx, pending)
+            dag = ctx.dag
+        state.resolution = _settled(ctx, dag, dag.suspension().suspended, conjecture, verbose)
+    except (CitationCommitError, streams.StreamError, OSError) as e:
+        state.stop_on_write_error(f'Could not finish the final DAG check: {e}. Resume from checkpoint.')
+        return
     if state.resolution is not None:
         # Nothing is written to the DAG: the settling lemma is the record,
         # and the resolution is recomputed from it (resolution.py).
-        discard_checkpoint(ctx)
+        with _commit_section(ctx):
+            if not discard_checkpoint(ctx):
+                ctx.run.failed = True
+                return
         ctx.ui.log(
             f"\nConjecture {state.resolution}; the checkpoint is cleared.",
             verbose,
         )
-        return ctx.dag
-    try:
-        state.write_checkpoint()
-    except CitationCheckpointError as e:
-        report_checkpoint_stop(ctx, e, verbose)
-        ctx.run.failed = True
-        return ctx.dag
+        return
+    if published:
+        # A second write is needed only for newly marked receipts. If
+        # interrupted before it, resume reconciles them by check ID.
+        with _commit_section(ctx):
+            if not _save_final_checkpoint(state):
+                return
     buffer_snapshot = state.buffer.snapshot()
     ctx.ui.log(
         f"\nRun finished without settling the conjecture: "
@@ -2099,4 +2149,3 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         f"restart. The DAG is kept either way.",
         verbose,
     )
-    return ctx.dag

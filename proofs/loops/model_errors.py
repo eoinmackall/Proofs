@@ -108,6 +108,7 @@ def ask(
     check: Check,
     *,
     parts: Optional[Dict[str, str]] = None,
+    recovery: str = "",
     should_stop: Optional[Callable[[], bool]] = None,
     verbose: bool = True,
     after_call: Optional[Callable[[], None]] = None,
@@ -136,7 +137,7 @@ def ask(
         if last is not None:
             fit_parts["the rejected reply"] = last_text
         user, tools = _fit_prompt(ctx, role, system_prompt, build_call,
-                                  verbose, fit_parts)
+                                  verbose, fit_parts, recovery=recovery)
         answer = _reason_until_answered(ctx, should_stop, verbose,
                                         system_prompt, user, role, tools=tools)
         if answer is None:

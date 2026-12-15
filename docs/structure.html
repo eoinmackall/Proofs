@@ -117,7 +117,7 @@
             <ul>
               <li><code>keep</code> — keep the statement and tell the prover how to close each gap the verifier or the prover identified. The prover's next attempt is shown its previous attempt, the verifier's rejection (if a verifier ran), and the reviser's <em>feedback</em>.</li>
               <li><code>revise_statement</code> — if concrete evidence shows the statement is false or badly posed, correct it. The prover is shown the same as for <code>keep</code>, with the attempt marked as one at the earlier statement.</li>
-              <li><code>new_lemma</code> — replace the target with a different lemma the reviser chooses, under the same ID, with a fresh round budget; the prover is shown only the new statement and the feedback. This can happen at most <code>run.max_new_lemmas</code> times per lemma.</li>
+              <li><code>new_lemma</code> — replace the target with a different lemma the reviser chooses, under the same ID, with a fresh round budget; the prover is shown only the new statement and the feedback. This can happen at most <code>run.max_new_lemmas</code> times per lemma. (In <code>proofs repair</code>, where the ID is a stored lemma’s that others may cite, a proof of a revised or new statement is committed under a new ID instead; see <a href="verification.html">Verification</a>.)</li>
             </ul>
           </li>
         </ol>
@@ -183,6 +183,7 @@
         </p>
         <ul>
           <li><strong>Pause and continue:</strong> Press Ctrl-C once and let Proofs finish any commit in progress. Repeat your run command to continue from the checkpoint. The iteration count continues too: if you stopped at <code>--max-iterations 1</code>, raise the limit to do more work.</li>
+          <li><strong>Checkpoint frequency:</strong> All workers share one timer. The first pending change starts it; 60 seconds later Proofs saves the latest state. Startup, new plans, lemma commits, citation rechecks and controlled shutdown flush immediately. A hard crash can cost work since the last save, but does not roll back the graph. Set <code>--checkpoint-interval 0</code> to write every update immediately.</li>
           <li><strong>Choose a run:</strong> By default Proofs resumes your latest checkpoint for this conjecture. If another process holds its lock, a new run starts alongside it. Use <code>--resume RUN_ID</code> to select a particular checkpoint, or <code>--fresh</code> for a new plan and budget. Neither clears the shared graph.</li>
           <li><strong>Switch models:</strong> A saved result keeps the name of the model that wrote it. A completed verifier step can be reused only if the proof hash and verifying model still match; otherwise that step runs again.</li>
         </ul>

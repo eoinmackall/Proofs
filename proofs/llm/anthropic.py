@@ -17,8 +17,7 @@ module translates them, and back:
   * an assistant turn with tool calls becomes text and tool_use blocks, or,
     when the reply carried thinking, its original content verbatim
     (ANTHROPIC_CONTENT_KEY): thinking blocks go back unchanged with their
-    tool calls, as the API requires. echoes_reasoning makes the loops send
-    them from the first tool round.
+    tool calls, as the API requires, even on a retry.
   * tool results become tool_result blocks, consecutive ones in one user
     message.
   * a schema call (extract()) sends output_config.format with the schema
@@ -28,7 +27,7 @@ module translates them, and back:
     trace to compact.
 
 A configured effort (llm.models.NAME.effort, or --effort) goes in
-output_config.effort on every call; the probe reads which levels the model
+output_config.effort on reasoning calls; the probe reads which levels the model
 takes, and a level it does not take is refused before the first call.
 
 No sampling field is ever sent: on API version 2026-10-21 temperature,
@@ -193,8 +192,10 @@ def translate(messages: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]
 
 
 class AnthropicBackend(Backend):
-    #: Thinking blocks go back with their tool calls (Model.echo_reasoning).
-    echoes_reasoning = True
+    #: Never retry a tool turn with its signed thinking blocks stripped.
+    requires_reasoning = True
+    #: Tool definitions are part of the signed prefix; tool_choice is not.
+    requires_tool_prefix = True
     #: No sampling fields: the API refuses them (module docstring).
     accepts_sampling = False
 
@@ -350,7 +351,7 @@ class AnthropicBackend(Backend):
         if schema is not None and self.structured_outputs is not False:
             output_config["format"] = {
                 "type": "json_schema", "schema": strict_schema(schema)}
-        if options.get("effort"):
+        if think and schema is None and options.get("effort"):
             output_config["effort"] = options["effort"]
         if output_config:
             payload["output_config"] = output_config
@@ -365,8 +366,9 @@ class AnthropicBackend(Backend):
 
     def count_tokens(self, messages: List[Dict[str, Any]],
                      tools: Optional[List[Dict[str, Any]]] = None,
-                     cancel: Any = None, probing: bool = False
-                     ) -> Optional[int]:
+                     cancel: Any = None, probing: bool = False, *,
+                     think: bool = True, options: Optional[Dict[str, Any]] = None,
+                     tool_choice: Optional[str] = None) -> Optional[int]:
         """The API's count of this prompt (POST /v1/messages/count_tokens),
         over the system, messages and tools a call sends; None when the
         probe found no count route, or this count failed (the caller
@@ -382,6 +384,8 @@ class AnthropicBackend(Backend):
             body["system"] = system
         if tools:
             body["tools"] = _tool_specs(tools)
+            if tool_choice:
+                body["tool_choice"] = {"type": tool_choice}
         try:
             r = transport.request(
                 "POST", f"{self.api}/messages/count_tokens",

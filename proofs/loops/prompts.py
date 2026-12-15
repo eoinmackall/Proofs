@@ -17,7 +17,7 @@ from ..tools.run_code import computations
 from . import strategies
 from .reasoning import (
     COMPACT_MIN_ROOM, _lookup_room, _model_for, _native_tools,
-    _prompt_tokens, _reserve, _room,
+    _prompt_tokens, _recovery_excerpt, _reserve, _room, _summary_room,
 )
 
 # The reviser's actions, in the order reviser.md takes them.
@@ -266,8 +266,13 @@ def _fit_prompt(
     build: Callable[[], Tuple[str, Optional["tools_mod.ToolSet"]]],
     verbose: bool,
     parts: Optional[Dict[str, str]] = None,
+    *, recovery: str = "",
 ) -> Tuple[str, Optional["tools_mod.ToolSet"]]:
     """An agent's (user prompt, tools), fitted to the context window.
+
+    recovery is the full checkpoint report included by build(), if any.
+    Bound only the copy shown to this recipient, never the saved work or
+    an unrelated proof. A fallback fits its own copy from the original.
 
     build() makes the prompt and the tools for the window sizes in effect:
     it calls planner_dag_view or prover_context, and agent_tools, so the
@@ -323,23 +328,64 @@ def _fit_prompt(
         finally:
             ctx.loop.window_override = saved
 
+    # Cap the report even before sending a prompt to a remote tokenizer.
+    # Prefer shrinking the searchable lemma window to cutting more work.
+    excerpt = recovery
+    if recovery:
+        reserve = max(COMPACT_MIN_ROOM, _reserve(ctx_budget))
+        limit = min(limit, _room(0, ctx_budget) - reserve)
+        cap = _summary_room(ctx_budget)
+        excerpt = _recovery_excerpt(recovery, int(cap * m.backend.chars_per_token()))
+
+    def display(prompt: str) -> str:
+        return prompt.replace(recovery, excerpt, 1) if excerpt != recovery else prompt
+
     user_prompt, tools = build()
-    used = estimate(user_prompt, tools)
+    used = estimate(display(user_prompt), tools)
     # The window build() was shown (lemma_window chooses one if none was).
     configured = ctx.loop.window.sizes() if ctx.loop.window is not None else ()
     sizes = configured
     while used > limit and any(sizes):
         sizes = tuple(n // 2 for n in sizes)
         user_prompt, tools = build_with(sizes)
-        used = estimate(user_prompt, tools)
+        used = estimate(display(user_prompt), tools)
+    if recovery:
+        # Measure the report's contribution including the real fixed task,
+        # corrections and framing. The compactor's tokenizer is irrelevant.
+        fixed = user_prompt.replace(recovery, "", 1)
+        base = estimate(fixed, tools)
+        counting_tools = tools
+        if tools and _room(base, ctx_budget) <= _reserve(ctx_budget):
+            # Even without the report reason() will close before turn one.
+            counting_tools = None
+            base = estimate(fixed, None)
+            used = estimate(display(user_prompt), None)
+        room = _room(base, ctx_budget)
+        available = max(0, min(cap, room - reserve))
+        # Character estimates can be optimistic on dense mathematics. Check
+        # the actual result and bound the number of extra tokeniser calls.
+        for _ in range(3):
+            cost = used - base
+            if cost <= available:
+                break
+            size = int(len(excerpt) * available / cost * 0.95)
+            excerpt = _recovery_excerpt(recovery, size)
+            used = estimate(display(user_prompt), counting_tools) if excerpt else base
+        if used - base > available:
+            excerpt, used = "", base
+        user_prompt = display(user_prompt)
+        if excerpt != recovery:
+            ctx.ui.log(f"  {role}: showing {len(excerpt):,} of {len(recovery):,} "
+                       f"recovery report characters on {m.label()}; the checkpoint "
+                       "keeps the full report.", verbose)
     # How to fit this prompt again, should its call fail over to a model
     # with another window (reasoning.reason): kept with the prompt it
     # fitted, so it is used only for exactly that prompt.
     ctx.loop.fitted[role] = (user_prompt, lambda: _fit_prompt(
-        ctx, role, system_prompt, build, verbose, parts))
+        ctx, role, system_prompt, build, verbose, parts, recovery=recovery))
     if role == "prover":
         ctx.loop.rebuild_with_lemmas[role] = (
-            user_prompt, lambda ids: _build_with_lemmas(ctx, build, ids))
+            user_prompt, lambda ids: display(_build_with_lemmas(ctx, build, ids)))
     if sizes != configured:
         ctx.ui.log(
             f"  {role}: showing at most {sum(sizes)} lemmas instead of "
@@ -350,7 +396,8 @@ def _fit_prompt(
     if _room(used, ctx_budget) < COMPACT_MIN_ROOM:
         # Only reached with every size at 0: the room limit is below
         # half the window, so the loop above ran to the end.
-        sized = {"the system prompt": system_prompt, **(parts or {})}
+        sized = {"the system prompt": system_prompt,
+                 **{key: display(value) for key, value in (parts or {}).items()}}
         ratio = max(m.backend.chars_per_token(), 1.0)
         largest = sorted(
             ((label, int(len(text) / ratio)) for label, text in sized.items()

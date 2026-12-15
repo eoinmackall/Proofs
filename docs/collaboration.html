@@ -145,11 +145,11 @@ git push</code></pre>
 
         <h2 id="forks">Reproofs &amp; Fork Resolution</h2>
         <p>
-          What if Alice and Bob both repair the same lemma before seeing the other’s change? If both write a new proof, each <code>repair</code> appends a <code>reproof</code> under the original lemma ID in the repairer’s own stream. Its <code>supersedes</code> field names the version it replaces. Git may merge both files cleanly, yet the lemma now has two successor versions. This is a <strong>fork</strong> in the lemma’s history, not a Git branch. Proofs compares the statements rather than preferring the last writer:
+          What if Alice and Bob both repair the same lemma before seeing the other’s change? If both write a new proof of its statement, each <code>repair</code> appends a <code>reproof</code> under the original lemma ID in the repairer’s own stream. (A repair that proves a revised statement does not touch the original ID: it commits a new lemma with its own ID, so Alice’s and Bob’s revisions simply sit side by side as two lemmas.) Its <code>supersedes</code> field names the version it replaces. Git may merge both files cleanly, yet the lemma now has two successor versions. This is a <strong>fork</strong> in the lemma’s history, not a Git branch. Proofs compares the statements rather than preferring the last writer:
         </p>
         <ul>
           <li><strong>Agreeing statements</strong>: if the latest versions differ only in their proofs or in whitespace, any certified version can represent the lemma. If several qualify, the smallest lemma hash breaks the tie. <code>proofs prune</code> keeps the winning certified version and drops the rest.</li>
-          <li><strong>Conflicting statements:</strong> If one successor weakens the hypotheses while the other keeps them, a citation to the ID is ambiguous. Proofs suspends the lemma, reports the conflicting file and line locations, and leaves them alone even during pruning. Review the statements together, keep the intended version, and commit the resolution before building on it.</li>
+          <li><strong>Conflicting statements:</strong> A repair never writes one, but streams from older versions of Proofs may hold them. If one successor weakens the hypotheses while the other keeps them, a citation to the ID is ambiguous. Proofs suspends the lemma, reports the conflicting file and line locations, and leaves them alone even during pruning. Review the statements together, keep the intended version, and commit the resolution before building on it.</li>
         </ul>
 
         <nav class="pager" aria-label="Pagination">

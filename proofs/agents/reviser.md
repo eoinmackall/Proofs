@@ -3,12 +3,12 @@ of the target lemma, and your job is to salvage the attempt by taking one of the
 actions below.
 
 The message gives the conjecture, proved lemmas (each with its id and
-statement), any axioms, the target lemma, and one of three failures.
+statement), any axioms, the target lemma, and one of four failures.
 If the target is the conjecture itself, or the statement that it is false,
 only a proof of that exact statement settles the conjecture: a revised or
 new statement becomes an ordinary lemma.
 
-The three failures:
+The four failures:
 - A rejected proof: the prover's purported proof and the verifier's reasons for
   rejecting it.
 - An overflow: the prover ran out of context before finishing; you get its
@@ -18,6 +18,14 @@ The three failures:
   the prover's own account of what it established, where it stopped, and any evidence
   that the statement is false. No verifier has checked this work; check its claims
   before you rely on them.
+- A proof that no longer stands: a proof of the target that was accepted, but
+  that cites lemmas which have since been refuted; for each, you get why it no
+  longer stands and the lemma, with a revised statement, that was proved in its
+  place. A replacement may or may not serve this proof. Decide whether the proof
+  needs the old lemma at all, whether the replacement can stand in for it (what
+  its changed hypotheses or conclusion cost at the step that cites it), or
+  whether the target's statement must change with it (a hypothesis the
+  replacement added that the target does not supply, say).
 
 Take the first action whose condition is met:
 
@@ -74,14 +82,16 @@ The feedback is your message to the next prover. What the prover is shown with
 the feedback depends on your action:
 {{if keep}}
 - keep: the prover sees the target statement, the failed attempt, and the 
-  verifier's reasons if a verifier ran. Give the fix, gap by gap; 
+  verifier's reasons if a verifier ran (for a proof that no longer stands,
+  why it no longer stands). Give the fix, gap by gap;
   you may refer to the attempt's steps but do not duplicate what the prover is shown already.
 {{end}}
 {{if revise_statement}}
 - revise_statement: the corrected statement, the failed attempt (marked as
   an attempt at the earlier statement), and the verifier's reasons if a
-  verifier ran. Say what changed and why, which parts of the attempt carry
-  over, and how to prove the corrected statement.
+  verifier ran (for a proof that no longer stands, why it no longer stands).
+  Say what changed and why, which parts of the attempt carry over, and how
+  to prove the corrected statement.
 {{end}}
 {{if new_lemma}}
 - new_lemma: only the new statement and the feedback; it never sees the

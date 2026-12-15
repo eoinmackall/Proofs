@@ -48,6 +48,10 @@ _SETTINGS_HELP = {
     "run.replan_every":
         "Lemmas committed under a plan before the next is "
         "due (the operator's replan asks for one at any time)",
+    "run.checkpoint_interval":
+        "Seconds to batch ordinary checkpoint changes across all workers; "
+        "0 writes each change immediately. Plans, commits, citation checks "
+        "and shutdown always flush immediately",
     "run.citation_recheck_base":
         "Recheck each direct lemma citation with probability N^(-d), where d "
         "is its current number of acceptances; 1 always, -1 disables",
@@ -158,7 +162,7 @@ def add_backend_flags(parser: argparse.ArgumentParser) -> None:
         help=(
             "Which dialect of the OpenAI-compatible endpoint to speak. "
             "auto (default): probe /props — an answer means llama.cpp (full "
-            "option set, thinking suppressed for schema calls), no answer "
+            "option set, template thinking controls), no answer "
             "means a generic endpoint (standard OpenAI fields). llamacpp / "
             "openai force one side of that decision, for when the probe "
             "can't see the real server (a proxy in front of llama-server, a "
@@ -193,11 +197,11 @@ def add_backend_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--effort", default=None, metavar="LEVEL",
         help=(
-            "Reasoning effort for every call to the --model model, where its "
-            "API takes one: low, medium, high, xhigh or max with --backend "
+            "Effort for reasoning calls to --model, not extraction or "
+            "compaction: low, medium, high, xhigh or max with --backend "
             "anthropic (checked against what the model takes at startup); "
-            "none, minimal, low, medium, high or xhigh as reasoning_effort "
-            "otherwise. By default none is sent and the server's own "
+            "none, minimal, low, medium, high, xhigh or max where supported "
+            "otherwise. If omitted, the server's own reasoning default "
             "applies; a model in llm.models takes an effort field instead."
         ),
     )
@@ -316,7 +320,7 @@ def add_settings_flags(parser: argparse.ArgumentParser,
                        keys: Iterable[str] = settings_mod.KEYS) -> None:
     """A flag for each of keys (settings_mod.FLAGS), overriding the
     --settings file for this command; settings_mod.flag_values reads
-    them back. Every one but --max-rejected-lemmas takes -1, no limit."""
+    them back. The flags in settings_mod.BOUNDED do not take -1."""
     for key in keys:
         parser.add_argument(
             settings_mod.FLAGS[key], dest=settings_mod.flag_dest(key),
