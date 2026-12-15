@@ -1,6 +1,7 @@
 """The live terminal block: a compact view of the run, redrawn in place.
 
-While a run is live, the bottom of the terminal holds one block:
+While a run is live, the terminal's alternate screen holds one block, at
+its top:
 
     the last few log lines (LOG_LINES), each with the agent that logged
         it and what kind of line it is (tool call, accept, reject, ...),
@@ -14,8 +15,18 @@ While a run is live, the bottom of the terminal holds one block:
 
 The log does not scroll above the block: each message replaces the oldest
 of the lines shown, and the block keeps its place. --ui plain prints every
-line instead. When the run ends, the block goes and the lines it last
-showed are printed, so the terminal is left with how the run ended.
+line instead. When the run ends, the alternate screen goes, the terminal's
+own screen comes back as it was, and the lines the block last showed are
+printed there, so the terminal is left with how the run ended.
+
+Why the alternate screen: on the terminal's own screen the block is redrawn
+by moving the cursor up over it, and a resize breaks that. A terminal that
+reflows (kitty) rewraps the block's lines to the new width, so a block drawn
+full screen can come out taller than the window once it is back to its
+usual size; the rows that go into the scrollback can no longer be reached
+to erase, and every resize left another copy of the block's top there. The
+alternate screen has no scrollback and is not reflowed: each redraw starts
+at its top-left corner and fills it, whatever its size.
 
 The block redraws itself twice a second, so the time column moves while a
 call is waiting on the server; nothing is streamed from the model. Only
@@ -23,7 +34,8 @@ that redraw writes to the terminal while the block is up — a log() just
 records the line, and a stray print from anywhere is caught (_Sink) and
 recorded the same way — so no two threads ever race to move the cursor.
 Anything that reads the terminal (the manual menu, a pasted proof, a y/N)
-runs inside paused(), which takes the block off the screen until it is done;
+runs inside paused(), which takes the block off the screen until it is done
+(back to the terminal's own screen, where the prompt prints);
 meanwhile only the paused thread's lines print, and the other threads' are
 recorded as under the block, so none lands in the middle of what is shown.
 
@@ -221,91 +233,6 @@ def _more(hidden: List[Tuple[str, Any]]) -> str:
     )
 
 
-def _rstrip(line: List[Any]) -> List[Any]:
-    """One rendered line without its trailing blank padding: the spaces at
-    its end that draw nothing (no background, reverse, underline or
-    strike to show)."""
-    from rich.segment import Segment
-
-    out = list(line)
-    while out:
-        seg = out[-1]
-        style = seg.style
-        if seg.control or (style is not None and (
-                style.bgcolor or style.reverse or style.underline
-                or style.strike)):
-            break
-        text = seg.text.rstrip(" ")
-        if text:
-            out[-1] = Segment(text, seg.style, seg.control)
-            break
-        out.pop()
-    return out
-
-
-def _reflowing(live: Any, console: Any) -> None:
-    """Make live find the top of its block after the terminal is resized.
-
-    rich redraws by moving the cursor up as many lines as it last drew.
-    A terminal that rewraps its lines when it narrows (kitty, and most
-    others now) turns each of those lines into as many rows as it takes at
-    the new width — the table's lines are as wide as the old terminal, so
-    every one of them — and moving up by the old count stops partway up
-    the block, leaving its top behind on every redraw. This counts the
-    rows at the width the terminal has now instead.
-
-    It also drops each line's trailing padding (_rstrip). The terminal
-    keeps written spaces as text and rewraps them with the rest, so a
-    padded line drawn full screen turns into two or three rows once the
-    window is back to its usual size. Enough of those make the block
-    taller than the screen, and the rows pushed into the scrollback can no
-    longer be reached to erase. They stay above the block as a copy of its
-    top. Every line is erased before it is redrawn, so the padding is not
-    needed."""
-    from rich.live_render import LiveRender
-
-    class _Render(LiveRender):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            self._widths: List[int] = []
-
-        def __rich_console__(self, console: Any, options: Any) -> Any:
-            widths = []
-            line: List[Any] = []
-            for segment in super().__rich_console__(console, options):
-                if segment.text == "\n" and not segment.control:
-                    line = _rstrip(line)
-                    widths.append(sum(s.cell_length for s in line))
-                    yield from line
-                    yield segment
-                    line = []
-                else:
-                    line.append(segment)
-            line = _rstrip(line)
-            widths.append(sum(s.cell_length for s in line))
-            yield from line
-            self._widths = widths
-
-        def _rewrapped(self) -> None:
-            if self._shape is None or not self._widths:
-                return
-            width = max(1, console.size.width)
-            rows = sum(max(1, -(-w // width)) for w in self._widths)
-            self._shape = (self._shape[0], rows)
-
-        def position_cursor(self) -> Any:
-            self._rewrapped()
-            return super().position_cursor()
-
-        def restore_cursor(self) -> Any:
-            self._rewrapped()
-            return super().restore_cursor()
-
-    old = live._live_render
-    live._live_render = _Render(old.renderable, old.style,
-                                old.vertical_overflow)
-
-
 class _Sink(io.TextIOBase):
     """sys.stdout / sys.stderr while the block is up: a stray print from
     anywhere becomes a log line, by whole lines, instead of writing
@@ -363,8 +290,8 @@ class LiveUI(PlainUI):
         self._live = Live(
             _Block(self), console=self.console, refresh_per_second=2,
             transient=True, redirect_stdout=False, redirect_stderr=False,
+            screen=True,
         )
-        _reflowing(self._live, self.console)
         self._running = False
         # Set by close(), for good: a paused() that ends after it (a worker
         # answering a prompt the run has stopped waiting for) does not

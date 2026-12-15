@@ -770,7 +770,7 @@ server options.
 | `--mode {auto,manual}` | `auto` | Automated selection vs. manual menu at the planning step. |
 | `--hotkey KEY` | `h` | Keystroke that toggles auto/manual mid-run (pass `''` to disable). |
 | `--verbose / --no-verbose` | on | Console logging. |
-| `--ui {auto,live,plain}` | `auto` | `live` keeps a compact [status board](#the-status-board) at the bottom of the terminal: the last few log lines and a row per agent; `plain` prints every log line instead, with no board; `--no-verbose` prints neither. `auto` is live on a terminal (with `--verbose` and `rich` installed), plain otherwise. |
+| `--ui {auto,live,plain}` | `auto` | `live` keeps a compact [status board](#the-status-board) on the terminal's alternate screen: the last few log lines and a row per agent; `plain` prints every log line instead, with no board; `--no-verbose` prints neither. `auto` is live on a terminal (with `--verbose` and `rich` installed), plain otherwise. |
 
 ### The lemma window and tools
 
@@ -1712,7 +1712,7 @@ proofs/
     command.py         # proofs export
   ui/
     plain.py           # line-by-line output
-    live.py            # the live terminal block (rich): the status board under the log
+    live.py            # the live terminal block (rich): the status board, on the alternate screen
     status.py          # the status board: what each agent is doing
     input.py           # terminal input: the hotkey, the manual menu's readers
 pyproject.toml             # the package and the `proofs` console script
@@ -1866,8 +1866,9 @@ conjecture cannot replace one. To steer a single conjecture, use
 
 ### The status board
 
-On a terminal, `proofs run` keeps one compact block at the bottom of the
-screen, redrawn in place. On top are the last three log lines, each with
+On a terminal, `proofs run` keeps one compact block on the terminal's
+alternate screen (as `less` or `htop` do), redrawn in place; resizing the
+window, full screen and back, leaves nothing behind in the scrollback. On top are the last three log lines, each with
 the agent that logged it and, in a column of its own, what kind of line it
 is: `tool call`, `accept`, `reject`, `commit`, `compaction`, `warning` or
 `error`, each in its own colour. A message of several lines (a plan, a
@@ -1887,7 +1888,8 @@ and the rest are counted by role on a last line (`+58 more: 41 prover,
 12 verifier, 5 waiting`). Nothing is streamed from the model, so the time
 column is what moves during a long call. The block steps aside while the
 manual menu, a pasted proof or a y/N is on screen. When the run ends the
-block is cleared and the log lines it last showed are printed. `--ui plain`
+terminal's own screen comes back as it was and the log lines the block
+last showed are printed. `--ui plain`
 turns it off; it is off anyway when the output is not a terminal, and when
 `rich` is not installed (`nix develop` provides it).
 

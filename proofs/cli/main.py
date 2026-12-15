@@ -136,8 +136,8 @@ def _add_backend_flags(sp: argparse.ArgumentParser, help_for: str) -> None:
         "--ui", choices=("auto", "live", "plain"), default="auto",
         help=(
             "How the walk reports: live keeps a status board of every "
-            "agent at the bottom of the terminal, under the last few log "
-            "lines; plain prints every log line. auto (default): live on "
+            "agent, under the last few log lines, on the terminal's "
+            "alternate screen; plain prints every log line. auto (default): live on "
             "a terminal, plain otherwise."
         ),
     )

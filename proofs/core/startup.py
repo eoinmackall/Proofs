@@ -336,8 +336,9 @@ def main(
     parser.add_argument(
         "--ui", choices=("auto", "live", "plain"), default="auto",
         help=(
-            "How the run reports: live keeps a status board of every agent "
-            "at the bottom of the terminal, under the scrolling log; plain "
+            "How the run reports: live keeps a status board of every agent, "
+            "under the last few log lines, on the terminal's alternate "
+            "screen; plain "
             "prints the log lines only. auto (default): live on a terminal, "
             "plain otherwise."
         ),
