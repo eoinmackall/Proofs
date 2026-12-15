@@ -1,7 +1,9 @@
 """The live terminal block: a compact view of the run, redrawn in place.
 
-While a run is live, the terminal's alternate screen holds one block, at
-its top:
+While a run is live, the terminal's alternate screen holds, at its top,
+the lines the run printed before the block first came up (the startup
+lines: the workspace, the run id, the models, the mode, the DAG's warnings),
+as many as fit above the block, and then one block:
 
     the last few log lines (LOG_LINES), each with the agent that logged
         it and what kind of line it is (tool call, accept, reject, ...),
@@ -207,7 +209,35 @@ class _Block:
         if hidden:
             parts.append(Text(_more(hidden), style="dim", no_wrap=True,
                               overflow="ellipsis"))
+        # The startup lines get the rows the block leaves, less one for the
+        # blank line between them and the block: each is one row (cut, not
+        # wrapped), and those that do not fit are counted on the last.
+        height = (self._FIXED + max(1, len(log)) + len(shown)
+                  + (1 if hidden else 0))
+        banner = _fit(ui.banner(), ui.console.size.height - height - 1)
+        if banner:
+            parts[:0] = [*banner, Text("")]
         return Group(*parts)
+
+
+def _fit(lines: List[str], room: int) -> List[Any]:
+    """The startup lines in at most room rows, one row each: all of them
+    when they fit, otherwise the first ones and "... N more startup lines"
+    (they are on the terminal's own screen, back when the run ends)."""
+    from rich.text import Text
+
+    if room <= 0 or not lines:
+        return []
+    if len(lines) > room:
+        more = len(lines) - (room - 1)
+        lines = lines[:room - 1]
+        tail = [Text(f"... {more} more startup line(s), on screen when the "
+                     f"run ends", style="dim", no_wrap=True,
+                     overflow="ellipsis")]
+    else:
+        tail = []
+    return [Text(line.expandtabs(), no_wrap=True, overflow="ellipsis")
+            for line in lines] + tail
 
 
 def _cap(rows: List[Tuple[str, Any]], limit: int) -> Tuple[list, list]:
@@ -281,6 +311,12 @@ class LiveUI(PlainUI):
         self._header: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._recent: Deque[_Entry] = collections.deque(maxlen=LOG_LINES)
+        # The lines printed before the block first comes up, which the
+        # alternate screen would otherwise hide for the whole run: drawn
+        # above the block (_Block). _shown_once: the block has been up, so
+        # what prints now (a paused prompt, the end) is not among them.
+        self._banner: List[str] = []
+        self._shown_once = False
         # Which agent each thread is, from its status() calls: its log
         # lines are labelled with it.
         self._agents: Dict[int, str] = {}
@@ -318,6 +354,7 @@ class LiveUI(PlainUI):
 
     def _show(self) -> None:
         self._running = True
+        self._shown_once = True
         sys.stdout = _Sink(self, self._streams[0], err=False)
         sys.stderr = _Sink(self, self._streams[1], err=True)
         self._live.start()
@@ -374,6 +411,9 @@ class LiveUI(PlainUI):
                     and threading.get_ident() not in self._pausing)
         if not self._running and not held:
             super().log(message, verbose, err)
+            if not self._shown_once:
+                with self._lock:
+                    self._banner.extend(message.splitlines())
             return
         text = _one_line(message)
         if not text:
@@ -381,6 +421,16 @@ class LiveUI(PlainUI):
         agent = self._agents.get(threading.get_ident(), "")
         with self._lock:
             self._recent.append(_Entry(agent, _kind(message, err), text))
+
+    def banner(self) -> List[str]:
+        """The startup lines, without the blank lines at either end."""
+        with self._lock:
+            lines = list(self._banner)
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return lines
 
     def recent(self) -> List[_Entry]:
         with self._lock:

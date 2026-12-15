@@ -1868,7 +1868,11 @@ conjecture cannot replace one. To steer a single conjecture, use
 
 On a terminal, `proofs run` keeps one compact block on the terminal's
 alternate screen (as `less` or `htop` do), redrawn in place; resizing the
-window, full screen and back, leaves nothing behind in the scrollback. On top are the last three log lines, each with
+window, full screen and back, leaves nothing behind in the scrollback.
+Above it stay the lines the run printed before it came up (the workspace,
+the run id, the models, the mode, the DAG's warnings), as many as fit; on a
+short window the rest are counted on a last line. At the top of the block
+are the last three log lines, each with
 the agent that logged it and, in a column of its own, what kind of line it
 is: `tool call`, `accept`, `reject`, `commit`, `compaction`, `warning` or
 `error`, each in its own colour. A message of several lines (a plan, a
