@@ -30,12 +30,20 @@ _LEMMA_SCHEMA: Dict[str, Any] = {
 PLANNER_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "action": {"type": "string", "enum": ["write_plan", "keep_current_plan", "select_plan"]},
+        "id": {"type": "string"},
+        "title": {"type": "string"},
         "plan_summary": {"type": "string"},
-        "priorities": {"type": "array", "items": {"type": "string"}},
+        "progress": {"type": "string"},
+        "rationale": {"type": "string"},
+        **{k: {"type": "array", "items": {"type": "string"}}
+           for k in ("parents", "priorities", "obstacles", "alternatives")},
+        "important_lemmas": {"type": "array", "items": {
+            "type": "object", "properties": {"id": {"type": "string"}, "role": {"type": "string"}},
+            "required": ["id", "role"],
+        }},
     },
-    "required": [
-        "plan_summary",
-    ],
+    "required": ["action"],
 }
 
 

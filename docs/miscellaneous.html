@@ -180,7 +180,11 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
             </thead>
             <tbody>
               <tr>
-                <td><code>recent</code> <em>(default)</em></td>
+                <td><code>none</code> <em>(run default)</em></td>
+                <td>No extras. Planning calls prioritise unreviewed current results, important lemma statements, then late results from earlier plans. The planner works oldest first; the generator sees newest first and can still see the last five results after a keep decision. Search remains available.</td>
+              </tr>
+              <tr>
+                <td><code>recent</code></td>
                 <td>The <code>--lemmas-all</code> newest lemmas (anyone's) plus your <code>--my-lemmas</code> newest (default ⌊N/2⌋ each, deduplicated) ordered by <code>proved_at</code>.</td>
               </tr>
               <tr>

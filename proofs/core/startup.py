@@ -40,8 +40,8 @@ output for that round and the verdicts of the verifiers that have finished.
 Ordinary changes are batched in memory for run.checkpoint_interval seconds;
 plans, commits and citation transactions are written immediately. Ctrl-C
 asks the main thread to flush the last step's state and exit 130; a second
-Ctrl-C force-exits. Re-running the same command continues the most recent run
-from its checkpoint: the budget goes on where it stopped, the saved plan
+Ctrl-C force-exits. --resume RUN_ID (plus --independent for an independent
+run) continues from its checkpoint: the budget goes on where it stopped, the saved plan
 stands in for the planner, and a loop cancelled mid-lemma picks up at the
 step it was on — the verifiers that had not finished, or the reviser — so a
 Ctrl-C costs the interrupted call and nothing before it. --fresh starts a
@@ -51,8 +51,9 @@ conjecture is settled (resolution.py) the run's checkpoint is deleted.
 Planning is a strategy, not a lemma
 -----------------------------------
 proofs run is N workers (--parallel N, 1 by default) around one shared DAG
-(loops/parallel.py). The planner writes a strategy and ordered priorities,
-again every run.replan_every commits; the lemma generator turns them into
+(loops/parallel.py). The planner reviews the active strategy after
+run.replan_every results from it, on loss of an important lemma or at
+the operator's request. The generator turns the plan's priorities into
 candidate lemmas in a shared buffer; and in --mode auto each worker proves
 the oldest candidate it may claim. Every candidate is given its permanent
 id by the code when it is proposed (core.dag.new_lemma_id), so no two can
@@ -221,10 +222,11 @@ from ..cli.flags import (
     add_tool_flags, command_line, model_flags,
 )
 from ..loops.mode import DEFAULT_MODE, HOTKEY_KEYS
-from ..loops.parallel import run_parallel
 from ..loops.models import attach as attach_models
 from ..loops.models import build as build_models
+from ..loops.parallel import run_parallel
 from ..loops.reasoning import _fail_context_length, _fail_terminal
+from ..planning.records import valid_id
 from ..tools.run_code.setup import add_code_flags, setup_code
 from ..ui import live
 from ..ui.input import HotKey
@@ -232,7 +234,7 @@ from ..workspace import config
 from ..workspace import layout as workspace
 from ..workspace import settings as settings_mod
 from . import streams
-from .checkpoint import RunError, attach_run, open_run
+from .checkpoint import CitationCheckpointError, RunError, start_run
 from .context import Context, Paths
 from .dag import _warn_suspended
 from .interrupts import _on_sigint
@@ -296,6 +298,14 @@ def main(
             "continued, or a new one started if it is running elsewhere)."
         ),
     )
+    which.add_argument('--plan', metavar='HASH',
+                       help='Start a new run using an existing plan (full SHA-256 hash).')
+    visibility = parser.add_mutually_exclusive_group()
+    visibility.add_argument('--independent', action='store_true',
+                            help='Start a new run or explicitly resume one with access only '
+                                 'to its own plans. Proved lemmas are still shared.')
+    visibility.add_argument('--make-dependent', action='store_true',
+                            help='With --resume, permanently enable access to shared plans.')
     parser.add_argument(
         "--parallel",
         type=_positive,
@@ -344,10 +354,17 @@ def main(
             "plain otherwise."
         ),
     )
-    add_lemma_window_flags(parser)
+    add_lemma_window_flags(parser, planning=True)
     add_tool_flags(parser)
     add_code_flags(parser)
     args = parser.parse_args(argv)
+    if args.plan is not None and not valid_id(args.plan):
+        parser.error('--plan requires a complete 64-character lowercase SHA-256 hash')
+    if args.plan and args.independent:
+        parser.error('--plan cannot be combined with --independent')
+    if args.make_dependent and not args.resume:
+        parser.error('--make-dependent requires --resume RUN_ID')
+    ctx.run.initial_plan = args.plan
     ctx.ui, ui_note = live.choose(args.ui, args.verbose)
     if ui_note:
         ctx.ui.log(f"note: {ui_note}", err=True)
@@ -399,10 +416,11 @@ def main(
     ctx.paths = Paths.from_run_paths(paths)
     ctx.ui.log(workspace.describe(paths), args.verbose)
     try:
-        run = open_run(paths.root, ctx.user, fresh=args.fresh, resume=args.resume)
-    except RunError as e:
+        fresh = args.fresh or bool(args.plan) or (args.independent and not args.resume)
+        run = start_run(ctx, paths.root, fresh=fresh, resume=args.resume,
+                        independent=args.independent, make_dependent=args.make_dependent)
+    except (RunError, CitationCheckpointError) as e:
         parser.error(str(e))
-    attach_run(ctx, run)
     ctx.ui.log(
         f"run {run.id}" + (" (continuing it)" if run.resumed else " (new)"),
         args.verbose,
@@ -454,6 +472,9 @@ def main(
         run_parallel(ctx, args.parallel, verbose=args.verbose)
         if ctx.run.failed:
             sys.exit(1)
+    except (RunError, streams.StreamError) as e:
+        ctx.ui.log(str(e), err=True)
+        sys.exit(1)
     except llm.ContextLengthError as e:
         _fail_context_length(ctx, e)
         sys.exit(1)

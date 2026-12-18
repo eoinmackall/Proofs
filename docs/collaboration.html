@@ -94,7 +94,7 @@
         </p>
         <ul>
           <li><strong>Stable names:</strong> Each ID includes a contributor, a run, and six hex digits, for example <code>alice/3f9a2c1b4d5e6f70/7d1e90</code>. It means the same lemma in every clone; Bob doesn’t renumber Alice’s results when he adds his own.</li>
-          <li><strong>Separate writers, one graph:</strong> Each run appends to its own files. <code>proofs run</code> combines all runs for this conjecture at startup and refreshes lazily: between tasks and proof rounds and before committing, never on a timer. This picks up local writes, pulls and prune results. A check in flight keeps its original snapshot; a changed proof cannot inherit its verdict. Plans and checkpoints stay separate.</li>
+          <li><strong>Separate writers, one graph:</strong> Each run appends to its own files. <code>proofs run</code> combines all runs for this conjecture at startup and refreshes lazily: between tasks and proof rounds and before committing, never on a timer. This picks up local writes, pulls and prune results. A check in flight keeps its original snapshot; a changed proof cannot inherit its verdict. Plan history is read separately at planning boundaries. If Bob adopts Alice’s strategy, he records his results in his own stream, never Alice’s. The active choice and checkpoint stay local. Proofs warns and skips damaged external plan records, but stops if its own plan stream is damaged or its active plan is missing. Evidence streams are always read strictly.</li>
           <li><strong>Checkable evidence:</strong> Certificates name the reviewer and model. Every clone with the same files computes the same <a href="verification.html#suspension">suspension state</a>; nobody has to merge a “solved” flag. For another opinion, Bob can run <code>proofs verify parity --lemma ID --full</code> with his own model.</li>
         </ul>
 
@@ -133,6 +133,7 @@ git push</code></pre>
               <tr><td><code>certificates/&lt;user&gt;/&lt;run&gt;/000001.jsonl</code></td><td>That run (acceptances)</td><td>Yes</td></tr>
               <tr><td><code>computations/&lt;user&gt;/&lt;run&gt;/</code>, <code>code/&lt;user&gt;/&lt;run&gt;/</code></td><td>That run (script executions &amp; SHA-256 scripts)</td><td>Yes</td></tr>
               <tr><td><code>refutations/*.json</code></td><td><code>verify</code>, <code>repair</code>, or citation rechecks</td><td>Yes</td></tr>
+              <tr><td><code>plans/&lt;user&gt;/&lt;run&gt;/*.jsonl</code></td><td>Immutable strategies and batches of result IDs. Review before sharing: strategies can reflect private suggestions.</td><td>Yes</td></tr>
               <tr><td><code>checkpoints/&lt;user&gt;/&lt;run&gt;/</code>, <code>scratch/</code></td><td>Local run state, locks, live scripts</td><td>No</td></tr>
               <tr><td><code>references/</code>, <code>comments.md</code></td><td>User-local sources, notes</td><td>No</td></tr>
             </tbody>

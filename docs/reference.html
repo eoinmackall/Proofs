@@ -152,13 +152,16 @@
               <tr><td><code>--comments TEXT</code></td><td>none</td><td>On <code>verify</code>/<code>repair</code>: a note for the agents checking (and, in a repair, re-proving) the named lemma, or every lemma with <code>--uncertified</code>/<code>--all</code>. It points them at what to check and is not evidence. Certificates and refutations do not record it.</td></tr>
               <tr><td><code>--mode {auto,manual}</code></td><td><code>auto</code></td><td>Automated candidate selection, or <a href="structure.html#manual-mode">manual mode</a> (<code>manual</code>): an interactive menu.</td></tr>
               <tr><td><code>--hotkey KEY</code></td><td><code>h</code></td><td>Keystroke toggling automatic/manual mode mid-run (<code>''</code> disables).</td></tr>
-              <tr><td><code>--strategy NAME[,DIAL]</code></td><td><code>recent</code></td><td>Lemma window selection: <code>recent</code>, <code>random,BETA</code>, <code>depth,JITTER</code>, <code>breadth</code>, <code>relevance</code>, or <code>popular</code>.</td></tr>
-              <tr><td><code>--window-size N</code></td><td><code>30</code></td><td>Max proved lemmas shown in full (<code>-1</code> for all).</td></tr>
+              <tr><td><code>--strategy NAME[,DIAL]</code></td><td><code>none</code> (run), <code>recent</code> (repair)</td><td>Supplementary lemma window selection: <code>none</code>, <code>recent</code>, <code>random,BETA</code>, <code>depth,JITTER</code>, <code>breadth</code>, <code>relevance</code>, or <code>popular</code>.</td></tr>
+              <tr><td><code>--window-size N</code></td><td><code>30</code></td><td>Supplementary lemma window size (<code>-1</code> for all).</td></tr>
               <tr><td><code>--lemmas-all N</code> / <code>--my-lemmas N</code></td><td><code>⌊N/2⌋</code></td><td>Override the two pools of <code>--strategy recent</code>.</td></tr>
               <tr><td><code>--tool-mode {auto,json}</code></td><td><code>auto</code></td><td>Native server tool calls with automatic JSON fallback, or JSON protocol from the start.</td></tr>
               <tr><td><code>--tools LIST</code></td><td>off</td><td>Enable sandboxed <code>run_code</code> for declared tools (<code>sage</code>, <code>python</code>, or <code>all</code>).</td></tr>
               <tr><td><code>--run-code</code></td><td>off</td><td>On <code>verify</code>, show the saved scripts and ask before re-executing them. Requires <code>--tools</code> with the tools those scripts need.</td></tr>
               <tr><td><code>--code-*</code> / <code>--unsandboxed-code</code></td><td>see <code>limits</code></td><td>Override code limits for this command (e.g. <code>--code-loops</code>), or disable sandboxing.</td></tr>
+              <tr><td><code>--plan HASH</code></td><td>off</td><td>Start a new run from an existing plan’s complete SHA-256 hash.</td></tr>
+              <tr><td><code>--independent</code></td><td>off</td><td>Start a new run or explicitly resume one with access only to its own plans. Proved lemmas are shared.</td></tr>
+              <tr><td><code>--make-dependent</code></td><td>off</td><td>With <code>--resume RUN_ID</code>, permanently allow access to shared plans.</td></tr>
               <tr><td><code>--fresh</code> / <code>--resume RUN_ID</code></td><td>auto-resume</td><td>Start a fresh run ID or resume a specific run from its checkpoint.</td></tr>
               <tr><td><code>--ui {auto,live,plain}</code></td><td><code>auto</code></td><td>Compact Rich live status board vs. scrolling plain log lines. On <code>run</code>, <code>verify</code> and <code>repair</code>.</td></tr>
               <tr><td><code>--verbose</code> / <code>--no-verbose</code></td><td>on</td><td>Toggle console logging.</td></tr>
@@ -189,7 +192,7 @@
               <tr><td><code>run.max_new_lemmas</code></td><td><code>3</code></td><td><code>--max-new-lemmas</code></td><td>Times the reviser may replace a lemma with a new one, each restarting its prover rounds; <code>0</code> never.</td></tr>
               <tr><td><code>run.max_rejected_lemmas</code></td><td><code>4</code></td><td><code>--max-rejected-lemmas</code></td><td>Recent rejected statements shown to planning agents (<code>0</code> hides; bounded, no <code>-1</code>).</td></tr>
               <tr><td><code>run.max_loop_restarts</code></td><td><code>3</code></td><td><code>--max-loop-restarts</code></td><td>Consecutive restarts of a crashed worker before retiring it.</td></tr>
-              <tr><td><code>run.replan_every</code></td><td><code>5</code></td><td><code>--replan-every</code></td><td>Lemmas committed under a plan before replanning. With <code>-1</code>, replan only on request.</td></tr>
+              <tr><td><code>run.replan_every</code></td><td><code>5</code></td><td><code>--replan-every</code></td><td>New results from the active plan before review. <code>-1</code> disables periodic reviews, not manual requests or loss of important lemmas.</td></tr>
               <tr><td><code>run.checkpoint_interval</code></td><td><code>60</code></td><td><code>--checkpoint-interval</code></td><td>Seconds to batch ordinary <a href="structure.html#checkpointing">checkpoint changes</a> across all workers. <code>0</code> writes each change immediately; no <code>-1</code>.</td></tr>
               <tr><td><code>run.citation_recheck_base</code></td><td><code>2</code></td><td><code>--citation-recheck-base</code></td><td>Base <code>p</code> for <code>p<sup>-d</sup></code> direct citation audits (<code>1</code> always, <code>-1</code> off).</td></tr>
               <tr><td><code>tools.max_rounds</code></td><td><code>8</code></td><td><code>--max-tool-rounds</code></td><td>Tool rounds per call for <code>search_lemmas</code> / <code>lookup_lemmas</code> / <code>search_library</code>.</td></tr>
@@ -243,6 +246,7 @@ conjectures/
     references/                          # gitignored: your source material (not citable)
     library/                             # gitignored: its search index and CONTENTS.md
     comments.md                          # gitignored: private planner notes
+    plans/&lt;user&gt;/&lt;run&gt;/*.jsonl          # committed strategies and result IDs
     checkpoints/&lt;user&gt;/&lt;run&gt;/            # gitignored: atomic checkpoints &amp; locks
     scratch/&lt;user&gt;/&lt;run&gt;/                # gitignored: in-flight scripts</code></pre>
 

@@ -2,6 +2,7 @@
 full (--strategy). Every other proved lemma is found with the tools
 (search_lemmas, lookup_lemmas); the prompt says only how many there are.
 
+    none        no supplements to the plan's results and important lemmas
     recent      the --lemmas-all newest lemmas, anyone's, and the
                 --my-lemmas newest of the current user's own: half of
                 --window-size (rounded down) each unless they are given
@@ -26,8 +27,8 @@ full (--strategy). Every other proved lemma is found with the tools
 Every other strategy shows --window-size lemmas; ties are broken by
 recency (proved_at, then id). Suspended lemmas are never chosen.
 
-A window is chosen by the strategy when the planner starts (for_planner)
-and when the lemma generator does (for_generator). The prover and the
+A window is chosen at each planner and generator call (for_planning).
+The selected strategy supplements, but never replaces, feedback. The prover and the
 reviser are shown no strategy's choice: a prover round starts with only
 the lemmas the last reviser named for it, none at first (for_prover), and
 a reviser is shown only the lemmas the failed attempt relied on
@@ -56,6 +57,10 @@ from ..core.dag import owner_of
 # the deepest), rather than every one.
 BREADTH_POOL = 2000
 
+# In priority order, before the strategy's optional supplementary parts.
+PLANNING_PARTS = ('current_plan_progress', 'important_lemmas', 'results_from_earlier_plans',
+                  'recently_reviewed_results')
+
 
 @dataclass(frozen=True)
 class Window:
@@ -64,6 +69,42 @@ class Window:
 
     parts: Tuple[Tuple[str, ...], ...]
     query: str = ""
+    planning: bool = False
+    costs: Mapping[str, int] | None = None
+    omitted: tuple[int, ...] = ()
+
+    def bounded(self, chars: int, *, retry: tuple[int, int] | None = None) -> Window:
+        """Bound each planning category *before* rendering or tokenizing it.
+        Skip a very large entry, don't let it exclude all later statements.
+        Actual token counts, not this estimate, determine the final fit."""
+        if self.costs is None:
+            return self
+        parts, omitted = [], []
+        # The initial cap is per category. A retry measures the remaining
+        # room for the failed category and all lower priorities together.
+        retry_start, room = retry or (len(self.parts), 0)
+        for i, part in enumerate(self.parts):
+            left = chars if i < retry_start else room
+            kept = []
+            for lid in part:
+                cost = self.costs[lid]
+                if cost <= left:
+                    kept.append(lid)
+                    left -= cost
+            if i >= retry_start:
+                room = left
+            parts.append(tuple(kept))
+            omitted.append(len(part) - len(kept))
+        return Window(tuple(parts), self.query, True, self.costs, tuple(omitted))
+
+    def smaller(self, sizes: tuple[int, ...]) -> tuple[int, ...]:
+        """Drop supplements before earlier results, important statements,
+        and finally the current plan's new results. Non-planning windows
+        and the parts of a single supplementary strategy shrink together."""
+        start = 0
+        if self.planning:
+            start = min(len(PLANNING_PARTS), max(i for i, n in enumerate(sizes) if n))
+        return sizes[:start] + tuple(n // 2 for n in sizes[start:])
 
     def sizes(self) -> Tuple[int, ...]:
         return tuple(len(part) for part in self.parts)
@@ -100,21 +141,30 @@ def plan_query(conjecture: str, plan: Optional[Mapping[str, Any]]) -> str:
     return conjecture
 
 
-def for_planner(ctx, dag: Any, suspended: Collection[str], query: str) -> Window:
-    """The planner starts: choose its window, held for this call."""
-    window = choose(ctx, dag, suspended, query)
-    ctx.loop.window = window
-    return window
-
-
-def for_generator(ctx, dag: Any, suspended: Collection[str], query: str) -> Window:
-    """The lemma generator chooses its own window on every call:
-    plans are written only every few commits, and a window held from the
-    last one would leave out the lemmas proved since — the very lemmas the
-    generator must not propose again."""
-    window = choose(ctx, dag, suspended, query)
-    ctx.loop.window = window
-    return window
+def for_planning(ctx, dag: Any, suspended: Collection[str], query: str, review,
+                 *, generator: bool = False) -> Window:
+    """Fresh on each planner and generator call. Each ID belongs to its
+    highest-priority part; never resolve a pruned ID as a short ID."""
+    extra = choose(ctx, dag, suspended, query)
+    costs = {}
+    parts = []
+    # Reviewers work through the queue fairly. Generators need to avoid
+    # repeating the latest work, even when periodic reviews are disabled.
+    current = reversed(review.current) if generator else review.current
+    earlier = reversed(review.earlier) if generator else review.earlier
+    for ids in (current, review.important, earlier, review.recent if generator else (), *extra.parts):
+        part = []
+        for lid in ids:
+            if lid in costs or lid not in dag.lemmas or lid in suspended:
+                continue
+            node = dag.lemmas[lid]
+            costs[lid] = (100 + len(lid) + len(node.get('statement', ''))
+                          + sum(len(str(c)) + 10 for k in ('cited_lemmas', 'cited_axioms')
+                                for c in node.get(k, ())))
+            part.append(lid)
+        parts.append(tuple(part))
+    ctx.loop.window = Window(tuple(parts), extra.query, planning=True, costs=costs)
+    return ctx.loop.window
 
 
 def exactly(ctx, ids: Sequence[str]) -> Window:
@@ -142,6 +192,8 @@ def for_reviser(ctx, ids: Sequence[str]) -> Window:
 def choose(ctx, dag: Any, suspended: Collection[str], query: str) -> Window:
     """The window ctx.settings.strategy chooses from dag, for query."""
     name, dial = ctx.settings.strategy, ctx.settings.strategy_dial
+    if name == 'none':
+        return Window(())
     lemmas = dag.lemmas
     eligible = [lid for lid in lemmas if lid not in suspended]
     size = ctx.settings.window_size

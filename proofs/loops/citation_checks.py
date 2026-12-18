@@ -200,4 +200,9 @@ def recover_checks(ctx, flights: Iterable[Optional[Mapping[str, Any]]], *,
                 raise audits.CitationCommitError(str(exc)) from exc
             for c in checks:
                 c["published"] = True
+    # Local evidence doesn't generate an external-update announcement. A
+    # worker abandoning a saved round may just have suspended a lemma.
+    # Notify only after publish has ingested the batch and released its locks.
+    if ctx.run.parallel is not None:
+        ctx.run.parallel.check_dag()
     return True

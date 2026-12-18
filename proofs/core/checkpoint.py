@@ -28,20 +28,21 @@ loop in flight after a clean one, so the next run starts from its plan.
 Every step updates the in-memory checkpoint. ParallelState batches ordinary
 changes across all loops for run.checkpoint_interval seconds, but writes
 immediately at startup, plan installation, lemma commit, citation checks
-and controlled shutdown. The on-disk format is unchanged:
+and controlled shutdown. This is private, gitignored operational state:
 
-    {"version": 2,
+    {"version": 3,
      "loops": {"loop-0": {"in_flight": {...} or null,
                           "iterations_used": n}, ...},
      "rejected_lemmas": [...],
-     "plan": {"plan_summary", "priorities"} or null,
+     "planning": {"active_plan", "independent", "unreviewed", "unpublished", ...},
      "buffer": [{"lemma": {...}, "claimed_by": "loop-0" or null}, ...]}
 
-rejected_lemmas is the planner's reject list; plan the latest planner
-output, which a resuming run uses instead of calling the planner; buffer
-the waiting candidates and which loop has claimed each. (Version 1 was the
-removed serial run's shape: a run ignores such a file, and the next write
-replaces it.) Every candidate carries the permanent id it was given when proposed
+rejected_lemmas is the planner's reject list; planning is local feedback
+and a pointer into plans/ (a version-2 plan remains private); buffer
+the waiting candidates and which loop has claimed each. Unsupported or
+unreadable checkpoints are preserved: explicit resume refuses them, while
+implicit resume warns and starts a different run. Every candidate carries
+the permanent id it was given when proposed
 (core.dag.new_lemma_id); a resumed run reserves all of them, so it never
 draws one again. An in-flight record is one loop's lemma:
 
@@ -124,6 +125,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
+from ..planning.records import valid_id
+from ..planning.state import validate_planning
 from . import locking
 
 CHECKPOINTS_DIRNAME = "checkpoints"
@@ -148,6 +151,10 @@ def report_checkpoint_stop(ctx, err: CitationCheckpointError) -> None:
 
 class RunError(Exception):
     """The run asked for cannot be run: missing, or running elsewhere."""
+
+
+class InvalidCheckpoint(RunError):
+    """Unsafe to overwrite. Auto-resume may start a different run instead."""
 
 
 @dataclass
@@ -208,6 +215,8 @@ def open_run(
     """The run proofs run continues (see the module docstring)."""
     base = runs_dir(conjecture_root, user_id)
     if resume is not None:
+        if not re.fullmatch(r'[0-9a-f]{16}', resume):
+            raise RunError('--resume requires a 16-digit hexadecimal run ID')
         directory = base / resume
         if not (directory / CHECKPOINT_FILENAME).is_file():
             known = ", ".join(
@@ -279,20 +288,64 @@ def clean_rejected(ctx, raw: Any) -> List[Dict[str, str]]:
     return out
 
 
-def _read(ctx, verbose: bool) -> Optional[Dict[str, Any]]:
-    path = ctx.paths.checkpoint_file
-    if not path or not os.path.exists(path):
-        return None
+def _read(path: str | Path, *, required: bool) -> dict[str, Any] | None:
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding='utf-8') as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        ctx.ui.log(f"Checkpoint {path} is unreadable ({e}); ignoring it.", verbose)
-        return None
-    if not isinstance(data, dict):
-        ctx.ui.log(f"Checkpoint {path} is malformed; ignoring it.", verbose)
-        return None
+    except (OSError, ValueError, RecursionError) as e:
+        if not required and isinstance(e, FileNotFoundError):
+            return None
+        raise InvalidCheckpoint(f'Cannot read checkpoint {path}: {e}') from e
+    if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] not in (2, 3):
+        raise InvalidCheckpoint(f'Malformed or unsupported checkpoint {path}')
+    if data['version'] == 3:
+        try:
+            validate_planning(data.get('planning'))
+        except ValueError as e:
+            raise InvalidCheckpoint(f'Invalid checkpoint {path}: {e}') from e
     return data
+
+
+def start_run(ctx, root: Path, *, fresh: bool, resume: str | None,
+              independent: bool, make_dependent: bool) -> Run:
+    """Resolve visibility under the run lock. Never overwrite a damaged
+    checkpoint or attach its ID to a run with possibly different visibility."""
+    run = open_run(root, ctx.user, fresh=fresh, resume=resume)
+    ctx.paths.checkpoint_file = str(run.checkpoint_file)
+    try:
+        configure_planning(ctx, run, independent, make_dependent)
+    except InvalidCheckpoint as exc:
+        os.close(run.lock_fd)
+        if resume is not None:
+            raise RunError(f'{exc}. Restore the file or use --fresh for a separate run.') from exc
+        ctx.ui.log(f'warning: {exc}. Preserving run {run.id} and starting a new run.', err=True)
+        run = open_fresh_run(root, ctx.user)
+    except (RunError, CitationCheckpointError):
+        os.close(run.lock_fd)
+        raise
+    attach_run(ctx, run)
+    ctx.run.resuming = run.resumed
+    return run
+
+
+def configure_planning(ctx, run: Run, independent: bool, make_dependent: bool) -> None:
+    """After taking run.lock, before reading plans. Never infer visibility
+    from loop compatibility or silently downgrade a damaged checkpoint."""
+    ctx.run.independent = independent
+    if not run.resumed:
+        return
+    data = _read(run.checkpoint_file, required=True)
+    planning = data['planning'] if data['version'] == 3 else {'independent': False}
+    if not planning['independent']:
+        if independent or make_dependent:
+            raise RunError(f'run {run.id} is not independent; resume without a visibility flag')
+    elif make_dependent:
+        planning['independent'] = False
+        if not _atomic_write_checkpoint_file(ctx, data):
+            raise RunError('could not save the change of plan visibility')
+    elif not independent:
+        raise RunError(f'run {run.id} is independent; use --resume {run.id} --independent, '
+                       f'--resume {run.id} --make-dependent (permanent), or --fresh')
 
 
 def _reserve_ids(ctx, in_flight: List[Any], rejected: List[Dict[str, str]],
@@ -443,6 +496,7 @@ def _validate_in_flight(ctx, raw: Any) -> Optional[Dict[str, Any]]:
         **({'checks': checks, 'audit_hash': raw.get('audit_hash')} if checks is not None else {}),
         **({'abandoned_checks': abandoned} if abandoned else {}),
         "lemma_id": lemma_id,
+        "origin_plan": raw.get('origin_plan') if valid_id(raw.get('origin_plan')) else None,
         "target": {"id": lemma_id, "statement": statement},
         "attempt": attempt,
         "prev_attempt": str(raw.get("prev_attempt") or ""),
@@ -502,34 +556,41 @@ def _unresumed(raw: Any) -> Optional[Dict[str, Any]]:
 def load_checkpoint(
     ctx, loop_ids: List[str], verbose: bool = True
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Read and validate the checkpoint (version 2).
+    """Read versions 2 and 3. Return (checkpoint, rounds not resumed).
 
-    Returns (the checkpoint, the rounds not resumed). The checkpoint is
-    {"loops": {loop_id: {"in_flight", "iterations_used"}},
-    "rejected_lemmas", "plan", "buffer"}, or None when there is nothing to
-    resume. A checkpoint written by a run with a different set of loops is
-    ignored rather than half-applied: per-loop slots are not transferable
+    A changed worker count resets loop slots, not run-level planning state:
+    per-loop slots are not transferable
     between runs of different shape. The rounds not resumed — every one of
     an ignored checkpoint's, and any whose record is unusable — come back
     as their finished, unwritten citation checks (_unresumed), for the
     caller to write before the file is replaced: a completed rejection is
     evidence, whatever happens to the run's scheduling.
     """
-    data = _read(ctx, verbose)
+    data = _read(ctx.paths.checkpoint_file, required=ctx.run.resuming)
     if data is None:
         return None, []
     name = os.path.basename(ctx.paths.checkpoint_file)
-    if data.get("version") != 2:
-        ctx.ui.log(f"Run {ctx.run_id}'s {name} has an unknown version "
-                   f"({data.get('version')!r}); ignoring it.", verbose)
-        return None, []
-    raw_loops = data.get("loops")
-    if not isinstance(raw_loops, dict) or set(raw_loops) != set(loop_ids):
-        ctx.ui.log(f"Run {ctx.run_id}'s {name} was written by a run with a "
-                   f"different set of loops; ignoring it.", verbose)
-        unresumed = [_unresumed(f) for f in flights_in(data)]
-        return None, [f for f in unresumed if f is not None]
+    planning = (data['planning'] if data['version'] == 3 else
+                {'independent': False, 'legacy': _validate_plan(data.get('plan'))})
+    if planning['independent'] != ctx.run.independent:
+        raise RunError('Checkpoint plan visibility changed; restart the command.')
+    # Capture origins before discarding committed slots. The proof stream
+    # may be one commit ahead of the last durable checkpoint.
+    committed = {}
+
+    def recover(lid, origin):
+        if valid_id(origin) and isinstance(lid, str) and lid in ctx.dag.lemmas:
+            committed[lid] = origin
+
+    for flight in flights_in(data):
+        recover(flight.get('lemma_id'), flight.get('origin_plan'))
+    raw_loops = data.get('loops')
     unresumed: List[Dict[str, Any]] = []
+    if not isinstance(raw_loops, dict) or set(raw_loops) != set(loop_ids):
+        ctx.ui.log(f"Run {ctx.run_id}'s {name} has a different set of loops; "
+                   "resetting loop slots but keeping planning state.", verbose)
+        unresumed = [u for f in flights_in(data) if (u := _unresumed(f)) is not None]
+        raw_loops = {}
     loops: Dict[str, Dict[str, Any]] = {}
     for lid in loop_ids:
         raw = raw_loops.get(lid)
@@ -547,23 +608,27 @@ def load_checkpoint(
             iterations_used = 0
         loops[lid] = {"in_flight": in_flight, "iterations_used": iterations_used}
     buffer = []
-    for e in data.get("buffer") or []:
+    entries = data.get('buffer')
+    for e in entries if isinstance(entries, list) else []:
         if not isinstance(e, dict) or not isinstance(e.get("lemma"), dict):
             continue
         lemma = e["lemma"]
-        if not str(lemma.get("id") or "").strip() or not str(lemma.get("statement") or "").strip():
+        if not all(isinstance(lemma.get(k), str) and lemma[k].strip() for k in ('id', 'statement')):
             continue
+        if not valid_id(lemma.get('origin_plan')):
+            lemma.pop('origin_plan', None)
         if lemma["id"] in ctx.dag.lemmas:
+            recover(lemma['id'], lemma.get('origin_plan'))
             continue  # committed before the checkpoint caught up: spent
         claimed = e.get("claimed_by")
         buffer.append({
             "lemma": lemma,
-            "claimed_by": claimed if claimed in loops else None,
+            "claimed_by": claimed if isinstance(claimed, str) and claimed in loops else None,
         })
     out = {
         "loops": loops,
         "rejected_lemmas": clean_rejected(ctx, data.get("rejected_lemmas")),
-        "plan": _validate_plan(data.get("plan")),
+        'planning': planning, 'committed_origins': committed,
         "buffer": buffer,
     }
     _reserve_ids(ctx, [lp["in_flight"] for lp in loops.values()],

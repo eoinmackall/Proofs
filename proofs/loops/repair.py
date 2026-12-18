@@ -35,7 +35,7 @@ from ..core.interrupts import (
 )
 from ..validity import verdicts
 from ..workspace.settings import (
-    DEFAULT_STRATEGY, DEFAULT_TOOL_MODE, DEFAULT_WINDOW_SIZE,
+    DEFAULT_TOOL_MODE, DEFAULT_WINDOW_SIZE, REPAIR_STRATEGY,
 )
 from .prompts import REVISER_ACTIONS, _build_axiom_blocks, reviser_system
 from .reasoning import VERIFIER_ROLES
@@ -980,7 +980,7 @@ def repair_entry(
     lemmas_all: Optional[int] = None,
     my_lemmas: Optional[int] = None,
     tool_mode: str = DEFAULT_TOOL_MODE,
-    strategy: Tuple[str, float] = DEFAULT_STRATEGY,
+    strategy: Tuple[str, float] = REPAIR_STRATEGY,
     window_size: int = DEFAULT_WINDOW_SIZE,
     code: Optional[Code] = None,
     parallel: int = 1,
@@ -1176,7 +1176,7 @@ def repair_all_entry(
     lemmas_all: Optional[int] = None,
     my_lemmas: Optional[int] = None,
     tool_mode: str = DEFAULT_TOOL_MODE,
-    strategy: Tuple[str, float] = DEFAULT_STRATEGY,
+    strategy: Tuple[str, float] = REPAIR_STRATEGY,
     window_size: int = DEFAULT_WINDOW_SIZE,
     code: Optional[Code] = None,
     parallel: int = 1,

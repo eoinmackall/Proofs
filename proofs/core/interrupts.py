@@ -198,9 +198,12 @@ def shutdown(ctx, threads: Sequence[threading.Thread], state: Any) -> None:
                 timeout=COMMIT_WAIT_SECONDS)
     try:
         if state.write_checkpoint():
+            # Save the pending batch first, so another interrupt or an
+            # append failure cannot lose the work that needs publication.
+            state.flush_interrupted_results()
             ctx.ui.log(
-                f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Re-run "
-                f"the same command to resume where this run stopped.",
+                f"   {os.path.basename(ctx.paths.checkpoint_file)} written. Resume with "
+                f"--resume {ctx.run_id}{' --independent' if ctx.run.independent else ''}.",
                 err=True,
             )
     except CitationCheckpointError as exc:

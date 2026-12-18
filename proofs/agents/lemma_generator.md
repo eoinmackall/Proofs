@@ -6,7 +6,12 @@ it to prove.
 
 The input gives you:
 - the conjecture,
-- the planner's current plan (its strategy summary and ordered priorities),
+- the current plan (strategy, priorities and important lemma roles). The
+  plan is guidance, not evidence; a result it mentions may have become
+  unavailable. Only rely on available proved lemmas and axioms. The lemma
+  window prioritises new results under this plan, important lemmas, and
+  late results from earlier plans. It may also include recently reviewed
+  results: build on them even if the unchanged plan doesn't mention them,
 - proved lemmas from the DAG. Not every proved lemma need be shown: when
   some are left out, the input says how many. They are proved all the
   same, and you may be given tools to search the proved lemmas and to

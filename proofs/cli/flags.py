@@ -46,8 +46,8 @@ _SETTINGS_HELP = {
         "Restarts in a row of a crashed loop before it is "
         "given up for the run",
     "run.replan_every":
-        "Lemmas committed under a plan before the next is "
-        "due (the operator's replan asks for one at any time)",
+        "New results from the active plan before review; -1 disables periodic reviews "
+        "(important lemma loss and operator requests still trigger reviews)",
     "run.checkpoint_interval":
         "Seconds to batch ordinary checkpoint changes across all workers; "
         "0 writes each change immediately. Plans, commits, citation checks "
@@ -263,16 +263,19 @@ def _strategy(text: str):
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
-def add_lemma_window_flags(parser: argparse.ArgumentParser) -> None:
+def add_lemma_window_flags(parser: argparse.ArgumentParser, *, planning: bool = False) -> None:
     """--strategy and the lemma window's sizes: taken by proofs run and by
     proofs repair, the two commands whose agents are shown the proved
     lemmas (loops/strategies.py)."""
     parser.add_argument(
-        "--strategy", type=_strategy, default=settings_mod.DEFAULT_STRATEGY,
+        "--strategy", type=_strategy,
+        default=settings_mod.DEFAULT_STRATEGY if planning else settings_mod.REPAIR_STRATEGY,
         metavar="NAME[,DIAL]",
         help=(
             "Which proved lemmas the agents are shown in full; the rest are "
-            "found with the search_lemmas tool. recent (default): the "
+            "found with the search_lemmas tool. "
+            + ("none (default): no supplements to progress and important lemmas. recent: the "
+               if planning else "none: no supplementary lemmas. recent (default): the ") +
             "--lemmas-all newest lemmas and your --my-lemmas newest, half "
             "of --window-size each by default. "
             "random,BETA: a sample weighted toward deep lemmas, BETA from 0 "
@@ -283,16 +286,14 @@ def add_lemma_window_flags(parser: argparse.ArgumentParser) -> None:
             "least. relevance: the lemmas a search finds for the agent's "
             "task (the lemma being proved; the conjecture, or the latest "
             "plan, for the planner). popular: the most cited lemmas. "
-            "Every other strategy shows --window-size lemmas. The "
-            "lemmas are chosen when the planner or the lemma generator "
-            "starts, and when a prover starts."
+            "The planner and generator choose their supplementary windows anew on each call."
         ),
     )
     parser.add_argument(
         "--window-size", type=_window_size, default=DEFAULT_WINDOW_SIZE,
         metavar="N",
         help=(
-            "How many lemmas the window shows (default: "
+            "Size of the supplementary lemma window (default: "
             f"{DEFAULT_WINDOW_SIZE}; -1 for all); recent shows at most half "
             "of it, rounded down, from each of --lemmas-all and --my-lemmas."
         ),
@@ -326,7 +327,7 @@ def add_settings_flags(parser: argparse.ArgumentParser,
             settings_mod.FLAGS[key], dest=settings_mod.flag_dest(key),
             type=int, default=None, metavar="N",
             help=f"{_SETTINGS_HELP[key]}"
-                 + ("" if key in settings_mod.BOUNDED or key in ("run.max_iterations", "run.citation_recheck_base")
+                 + ("" if key in settings_mod.BOUNDED or key in ("run.max_iterations", "run.citation_recheck_base", "run.replan_every")
                     else "; -1 for no limit")
                  + f" (default: {key} in the --settings file, "
                  f"{settings_mod.DEFAULTS[key]} built in)",
@@ -370,7 +371,11 @@ def command_line(command: str, args: argparse.Namespace, conjecture: str) -> lis
                  if verifiers > 1 else "verifiers one at a time")
     if command == "run":
         parts.append(f"mode {get('mode')}")
-        if get("fresh"):
+        if get('independent'):
+            parts.append('independent')
+        if get('plan'):
+            parts.append(f"plan {get('plan')}")
+        elif get("fresh"):
             parts.append("fresh run")
         elif get("resume"):
             parts.append(f"resuming {get('resume')}")

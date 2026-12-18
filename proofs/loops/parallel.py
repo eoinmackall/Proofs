@@ -1,13 +1,13 @@
 """The proof run (proofs run --parallel N, N=1 by default)
 
-N workers share one DAG, one version-2 checkpoint, and one possible-lemma
+N workers share one DAG, one version-3 checkpoint, and one possible-lemma
 buffer, and N is every model call the run makes at once: there is no
 planner or generator thread. Each worker, between lemmas, takes the most
 urgent task there is (ParallelState.next_task):
 
-  plan      re-plan the shared strategy — at the start, after
-            run.replan_every lemmas have been committed since the plan in
-            force was written, or when the operator asks
+  plan      review the run's strategy on startup without one, after
+            run.replan_every results from it, when an important lemma
+            becomes unavailable, or when the operator asks
   generate  restock the buffer with up to k fresh candidate lemmas
             (batch_size) — when the stock falls to one batch, or when
             workers have nothing to claim. A single worker therefore keeps
@@ -34,21 +34,28 @@ import re
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 from .. import llm
 from .. import tools as tools_mod
 from ..core import merkle, resolution, streams
 from ..core.audits import CitationCommitError
+from ..core.refresh import publish as publication
+from ..planning.decisions import decide, validate_write
+from ..planning.graph import PlanGraph
+from ..planning.records import Plan
+from ..planning.state import PlanningState, Review
+from ..planning.storage import DIR_NAME as PLANS_DIR, PlanStore
 from ..workspace import settings as settings_mod
 from ..core.checkpoint import (
-    CitationCheckpointError, _atomic_write_checkpoint_file, clean_rejected, discard_checkpoint,
+    CitationCheckpointError, RunError, _atomic_write_checkpoint_file, clean_rejected, discard_checkpoint,
     drop_rejection, load_checkpoint, note_rejection, report_checkpoint_stop,
 )
 from ..core.dag import (
     _committed_in_run, _committed_uncertified, _settled, _uncertified_message,
     describe_suspension,
-    commit_lemma_to_dag, load_file, new_lemma_id,
+    commit_lemma_to_dag, load_file, new_lemma_id, writer,
 )
 from ..core.interrupts import _commit_section, wait_for_workers
 from ..validity.steps import VERIFIER_AGENTS
@@ -58,14 +65,14 @@ from .mode import check_mode_toggle
 from . import strategies
 from .prompts import (
     REVISER_ACTIONS, _build_comments_block, _build_axiom_blocks, _fit_prompt,
-    agent_tools, candidate, planner_dag_view, rejected_block, replan_note,
+    agent_tools, candidate, planning_view, rejected_block, replan_note,
     reviser_system,
 )
 from ..core.cancel import Cancel
 from .citation_checks import recover_checks
 from .proof import run_proof_loop
 from .reasoning import (
-    Cancelled, _fail_context_length, _fail_terminal, extract, reason,
+    Cancelled, _fail_context_length, _fail_terminal, _served_model, extract, reason,
 )
 from .schemas import LEMMA_GENERATOR_SCHEMA, PLANNER_SCHEMA
 
@@ -363,8 +370,8 @@ class ParallelState:
                     the reservations, and the scheduler's own state — the
                     plan, the running plan and generate tasks, the waiting
                     workers; every worker with nothing to do waits on it
-      state_lock    the per-loop slots, own_commits, the operator note,
-                    the first pending checkpoint change
+      decision_lock serializes plan publication with operator replan, before cond
+      state_lock    the per-loop slots, the first pending checkpoint change
       rejected_lock the shared reject list
       run.dag_lock  the commits to the run's streams (Context.run)
       run.checkpoint_lock  the checkpoint's snapshot-then-replace
@@ -400,12 +407,14 @@ class ParallelState:
         # no finished task between them. Run-local, not checkpointed.
         self.progress: Dict[str, int] = {lid: 0 for lid in loop_ids}
         self.max_iterations = max_iterations
-        # The plan in force (under cond); own_commits when it was
-        # installed (_plan_due_locked); and whether the operator has asked
-        # for a new one.
-        self.plan: Optional[Dict[str, Any]] = None
-        self.own_commits_at_plan = 0
-        self.plan_stale = False
+        self.feedback = PlanningState()  # protected by cond
+        self.plan_store = PlanStore(Path(ctx.paths.conjecture_root), writer(ctx, PLANS_DIR),
+                                    ctx.run.independent, lambda msg: ctx.ui.log(f'warning: {msg}', err=True))
+        self.decision_lock = threading.Lock()
+        self.durable_origins: set[str] = set()  # last successful checkpoint, under checkpoint_lock
+        # A proof can already have been credited while its loop still has
+        # the candidate in flight. Retain a receipt only until the slot goes.
+        self.credited: set[str] = set()  # under cond
         # The running plan task's epoch and cancel event: the operator's
         # replan supersedes a plan being written (request_replan) by moving
         # the epoch on, and a plan from an older epoch is never installed.
@@ -422,14 +431,11 @@ class ParallelState:
         self.idle = 0
         self.not_before: Dict[str, float] = {}
         self.hold: Dict[str, Tuple[Any, ...]] = {}
-        # Lemmas this run has committed: what run.replan_every counts.
-        # Other runs' lemmas, pulled or refreshed in, never count.
-        self.own_commits = 0
         self.write_failed = threading.Event()
         self.rejected_lemmas: List[Dict[str, str]] = []
         self.rejected_lock = threading.Lock()
         # The operator's last 'replan' reason, for the next plan only
-        # (under state_lock; not checkpointed).
+        # (under cond; saved in the private checkpoint).
         self.operator_note = ""
         self.stop_event = threading.Event()
         self.resolution: Optional[str] = None
@@ -580,14 +586,7 @@ class ParallelState:
         return ("prove", claimed)
 
     def _plan_due_locked(self) -> bool:
-        """Whether a new plan is due: there is none, the operator asked for
-        one, or run.replan_every lemmas have been committed since the plan
-        in force was installed (never, at -1). Call with cond held."""
-        if self.plan is None or self.plan_stale:
-            return True
-        every = self.ctx.settings.replan_every
-        return (every >= 0
-                and self.own_commits_snapshot() - self.own_commits_at_plan >= every)
+        return self.feedback.due(self.ctx.settings.replan_every, self.ctx.run.dag)
 
     def _restock_locked(self, code: bool) -> int:
         """How many candidates a generate task should be asked for now, 0
@@ -614,7 +613,7 @@ class ParallelState:
         held."""
         if not self.generators or self.plan is None:
             return None
-        count = len(self.plan["priorities"])
+        count = len(self.plan.priorities)
         if count < 2:
             return None
         taken = set(self.generators.values())
@@ -654,7 +653,7 @@ class ParallelState:
         question the operator has moved past — so it is cancelled at its
         next model request and never installed, and the new plan may start
         on the next free worker. True when a plan was superseded."""
-        with self.cond:
+        with self.decision_lock, self.cond:
             superseded = self.planning
             if superseded:
                 self.plan_epoch += 1
@@ -664,10 +663,10 @@ class ParallelState:
                 self.planning = False
             self.not_before.pop("planner", None)
             self.hold.pop("planner", None)
-            with self.state_lock:
-                self.operator_note = note
-            self.plan_stale = True
+            self.operator_note = note
+            self.feedback.requested = True
             self.cond.notify_all()
+        self._checkpoint_changed()
         return superseded
 
     def end_generating(self, loop_id: str) -> None:
@@ -754,36 +753,79 @@ class ParallelState:
 
     # -- the plan ----------------------------------------------------------
 
-    def install_plan(self, plan: Dict[str, Any], epoch: int) -> bool:
-        """Install a plan written by the plan task of epoch. False when
-        the operator superseded the task, and the plan is dropped."""
-        with self.cond:
-            if epoch != self.plan_epoch:
-                return False
-            self.plan = {
-                "plan_summary": str(plan.get("plan_summary") or "").strip(),
-                # Plain strings, one gap per entry, the shape
-                # planner.md and PLANNER_SCHEMA ask for.
-                "priorities": [
-                    str(p).strip()
-                    for p in (plan.get("priorities") or [])
-                    if isinstance(p, str) and p.strip()
-                ],
-            }
-            self.own_commits_at_plan = self.own_commits_snapshot()
-            self.plan_stale = False
-            self.cond.notify_all()
-        self.write_checkpoint()
-        return True
+    @property
+    def plan(self) -> Plan | None:
+        return self.feedback.active
 
     def plan_snapshot(self) -> Optional[Dict[str, Any]]:
         with self.cond:
-            if self.plan is None:
-                return None
-            return {
-                "plan_summary": self.plan["plan_summary"],
-                "priorities": list(self.plan["priorities"]),
-            }
+            return self.plan.view() if self.plan else None
+
+    def publish_results(self, plan: Plan | None = None, model: str = '') -> None:
+        """Only at a review or clean shutdown. Don't clear work that arrived
+        while the batch was being appended, or any work on a failed write."""
+        with self.cond:
+            batch = self.feedback.unpublished.copy()
+        try:
+            self.plan_store.publish(batch, plan, model)
+        except OSError as e:
+            raise RunError(f'Could not publish planning progress: {e}') from e
+        with self.cond:
+            for lid in batch:
+                self.feedback.unpublished.pop(lid, None)
+
+    def flush_interrupted_results(self) -> None:
+        """Called after the interrupt checkpoint, once commits have drained.
+        On failure the saved pending associations remain recoverable."""
+        if self.write_failed.is_set() or self.ctx.run.commits_in_progress:
+            return
+        with self.cond:
+            if not self.feedback.unpublished:
+                return
+        try:
+            with _commit_section(self.ctx):
+                self.publish_results()
+                self.write_checkpoint()
+        except (RunError, streams.StreamError, CitationCheckpointError) as exc:
+            self.ctx.ui.log(f'{exc}. Resume to reconcile pending plan results.', err=True)
+
+    def install_plan(self, plan: Plan, epoch: int, review: Review, shown: set[str],
+                     write: bool, model: str) -> bool:
+        # Once we start appending, an operator request must follow this
+        # decision, not supersede it. No scheduler lock across the I/O.
+        with self.decision_lock, _commit_section(self.ctx):
+            with self.cond:
+                if epoch != self.plan_epoch or not self.running():
+                    return False
+            # A pull or another worker's citation check may have invalidated
+            # the proposal. Recheck under the normal publication locks, not
+            # against the model's (potentially much older) prompt snapshot.
+            with publication(self.ctx) as dag:
+                graph = self.plan_store.load()
+                if review.active and review.active.id not in graph.plans:
+                    raise RunError(f'Active plan {review.active.id} is missing; restore its plan stream.')
+                if write:
+                    validate_write(plan, graph, dag)
+                elif plan.id not in graph.plans:
+                    raise ValueError('the chosen plan is no longer available')
+                if not self.running():
+                    return False
+                self.publish_results(plan if write and plan.id not in graph.plans else None, model)
+                with self.cond:
+                    self.feedback.apply(plan, review, shown, dag)
+                    self.feedback.prune(dag)
+                    self.operator_note = ''
+            if not self.write_checkpoint():
+                raise RunError('Could not checkpoint the new plan')
+            with self.cond:
+                # Close the task before releasing decision_lock. Its finally
+                # block must not clear a new task started in the meantime.
+                if self.planning:
+                    self.plan_epoch += 1
+                    self.planning = False
+                    self.plan_cancel = None
+                self.cond.notify_all()
+        return True
 
     # -- per-loop slots -----------------------------------------------------
 
@@ -845,22 +887,27 @@ class ParallelState:
     def add_lemma(
         self, lemma_id: str, node: Dict[str, Any],
         verified_hash: Optional[str], verbose: bool = True,
-        checks: Sequence[Dict[str, Any]] = (),
+        checks: Sequence[Dict[str, Any]] = (), *, origin: str | None = None,
     ) -> str:
-        """Commit a lemma to the shared DAG (commit_lemma_to_dag, under the
-        DAG lock, so the loops commit one at a time). Then count it in
-        own_commits (what the next re-plan waits on), take the lemma off
-        the reject list, check whether the DAG now settles the conjecture
-        (check_dag), wake the scheduler, and checkpoint. Returns the id the
-        lemma was committed under."""
+        """Commit mathematical evidence first, then credit the generating plan."""
+        if origin:
+            # Recoverable even if the process stops after appending the proof
+            # but before the post-commit checkpoint. Usually already durable.
+            with self.ctx.run.checkpoint_lock:
+                if lemma_id not in self.durable_origins and (
+                    not self._write_checkpoint_locked() or lemma_id not in self.durable_origins
+                ):
+                    raise RunError(f'Could not checkpoint plan of {lemma_id}')
         try:
             committed = commit_lemma_to_dag(self.ctx, lemma_id, node, verified_hash, verbose, checks)
         except Exception as exc:
             if checks:
                 raise CitationCommitError(str(exc)) from exc
             raise
-        with self.state_lock:
-            self.own_commits += 1
+        with self.cond:
+            self.feedback.record(committed, origin)
+            if origin:
+                self.credited.add(committed)
         with self.rejected_lock:
             drop_rejection(self.rejected_lemmas, node["statement"])
         self.check_dag()
@@ -900,13 +947,15 @@ class ParallelState:
             dag = self.ctx.dag
             kind = _settled(self.ctx, dag, dag.suspension().suspended,
                             self.conjecture, self.verbose, announce=False)
+            with self.cond:
+                changed = dag is self.ctx.run.dag and self.feedback.observe(dag)
+                if changed:
+                    self.cond.notify_all()
+        if changed:
+            self._checkpoint_changed()
         if kind is not None:
             self.ctx.ui.log("Possible resolution; stopping the loops for the final DAG check.", self.verbose)
             self.set_resolution(kind)
-
-    def own_commits_snapshot(self) -> int:
-        with self.state_lock:
-            return self.own_commits
 
     # -- the shared reject list -----------------------------------------------
 
@@ -920,30 +969,6 @@ class ParallelState:
     def rejected_snapshot(self) -> List[Dict[str, str]]:
         with self.rejected_lock:
             return [dict(e) for e in self.rejected_lemmas]
-
-    def take_operator_note(self, epoch: int) -> str:
-        """The note for the plan task of epoch, taken: nothing for a task
-        already superseded, which must leave the note to the plan written
-        in its place."""
-        with self.cond:
-            if epoch != self.plan_epoch:
-                return ""
-            with self.state_lock:
-                note, self.operator_note = self.operator_note, ""
-                return note
-
-    def return_operator_note(self, note: str, epoch: int) -> None:
-        """The plan task of epoch took the note and wrote no plan: the note
-        waits for the next one, unless the operator has written a newer
-        one (or superseded the task, with a newer one)."""
-        if not note:
-            return
-        with self.cond:
-            if epoch != self.plan_epoch:
-                return
-            with self.state_lock:
-                if not self.operator_note:
-                    self.operator_note = note
 
     def superseded(self, epoch: int) -> bool:
         """Whether the operator's replan has superseded the plan task of
@@ -963,13 +988,22 @@ class ParallelState:
                 slot["iterations_used"] = int(entry.get("iterations_used") or 0)
         with self.rejected_lock:
             self.rejected_lemmas = clean_rejected(self.ctx, cp.get("rejected_lemmas"))
-        # The saved plan steers the run from the start; the next plan is
-        # due after run.replan_every commits in this run.
-        if cp.get("plan") is not None:
-            with self.cond:
-                self.plan = cp["plan"]
-                self.own_commits_at_plan = 0
-                self.plan_stale = False
+        graph = self.plan_store.load()
+        try:
+            self.feedback = PlanningState.restore(cp['planning'], graph)
+        except (ValueError, TypeError) as exc:
+            raise RunError(f'Cannot restore planning checkpoint: {exc}') from exc
+        self.operator_note = cp['planning'].get('operator_note', '')
+        self.credited = set(cp['planning'].get('credited', ()))
+        for lid, pid in cp['committed_origins'].items():
+            # Only the private receipt proves we processed this commit.
+            # A concurrent review could have published it without seeing it.
+            if lid not in self.credited:
+                self.feedback.record(lid, pid)
+                self.credited.add(lid)
+            if lid in graph.results.get(pid, ()):
+                self.feedback.unpublished.pop(lid, None)
+        self.feedback.prune(self.ctx.dag)
         # A claim survives only where its loop holds the lemma in flight;
         # any other claim (taken, but no round published) is released.
         held = {
@@ -1020,15 +1054,25 @@ class ParallelState:
         with self.cond, self.state_lock:
             self._dirty_since = None
             data = {
-                "version": 2,
+                "version": 3,
                 # Published in-flight records are replaced, never edited.
                 "loops": {lid: dict(slot) for lid, slot in self.loops.items()},
                 "rejected_lemmas": self.rejected_snapshot(),
-                "plan": self.plan_snapshot(),
+                'planning': {**self.feedback.checkpoint(self.ctx.run.independent),
+                             'operator_note': self.operator_note},
                 "buffer": self.buffer.checkpoint_entries(),
             }
+            origins = {e['lemma']['id'] for e in data['buffer'] if e['lemma'].get('origin_plan')}
+            for slot in data['loops'].values():
+                flight = slot['in_flight']
+                if flight and flight.get('origin_plan'):
+                    origins.add(flight['lemma_id'])
+            self.credited.intersection_update(origins)
+            data['planning']['credited'] = sorted(self.credited)
         saved = _atomic_write_checkpoint_file(self.ctx, data)
-        if not saved and self.ctx.settings.checkpoint_interval:
+        if saved:
+            self.durable_origins = origins
+        elif self.ctx.settings.checkpoint_interval:
             self._checkpoint_changed()  # retry after an interval, not every poll
         return saved
 
@@ -1115,35 +1159,46 @@ def _plan_round(
     """One plan task: write the shared strategy and install it. True when
     a plan was installed.
 
-    A plan is due at the start, when the operator asks, and after
-    run.replan_every commits under the plan in force
-    (ParallelState._plan_due_locked). The
-    buffer is left as it is: its lemmas were written from the old plan,
-    and the loops still take them. epoch is the task's: a plan the
-    operator superseded while it was being written is dropped
-    (install_plan). operator_note is the operator's note, taken for this
-    task (_run_plan)."""
+    See PlanningState.due for review triggers. The buffer is left as it
+    is: loops still take candidates generated under older plans. A review
+    superseded by the operator before publication consumes no feedback."""
     # Before anything the prompt is built from is read: a change from here
     # on shows up as a change, whether or not the prompt saw it.
     inputs = _steering_inputs(state)
-    dag = ctx.dag
+    graph = state.plan_store.load()
+    with state.cond:
+        dag = ctx.dag
+        changed = state.feedback.observe(dag)
+        state.feedback.prune(dag)
+        review = state.feedback.snapshot()
+        legacy = state.feedback.legacy
+        pending = state.feedback.unpublished.copy()
+    if changed:
+        state._checkpoint_changed()
+    if pending:
+        overlay = PlanGraph()
+        for lid, pid in pending.items():
+            overlay.results[pid].add(lid)
+        graph = graph.merged(overlay)
     susp = dag.suspension()
-    # Each plan is written from scratch: the previous plan is not shown, so
-    # the new one is written from the DAG alone.
+    if review.active and review.active.id not in graph.plans:
+        raise RunError(f'Active plan {review.active.id} is missing; restore its plan stream.')
+    plan = review.active.view() if review.active else legacy
+    current = (f'Current plan:\n{json.dumps(plan, indent=2)}\n\n' if plan else '')
+    notices = ''.join(f'Lemma {lid} is no longer available. Reassess the strategy in light '
+                      'of this change.\n' for lid in sorted(review.unavailable))
     rejected = rejected_block(ctx, state.rejected_snapshot())
-    # The window for this plan (strategies.py); the generator chooses its
-    # own on every call.
-    strategies.for_planner(ctx, dag, susp.suspended,
-                           strategies.plan_query(conjecture, state.plan_snapshot()))
+    strategies.for_planning(ctx, dag, susp.suspended, strategies.plan_query(conjecture, plan), review)
+    shown: set[str] = set()
 
     def build_plan() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
         return (
             f"Conjecture:\n{conjecture}\n\n"
-            f"Proved lemmas so far:\n{json.dumps(planner_dag_view(ctx, dag, susp.suspended), indent=2)}"
+            f"{current}{notices}Proved lemmas so far:\n{planning_view(ctx, dag, susp.suspended, shown)}"
             f"{plan_axiom_block}{comments_block}\n\n"
             f"{rejected}\n"
             + (f"\n{operator_note}\n" if operator_note else ""),
-            agent_tools(ctx, "planner", dag, susp.suspended),
+            agent_tools(ctx, "planner", dag, susp.suspended, plans=graph),
         )
     plan_user, plan_tools = _fit_prompt(
         ctx,
@@ -1152,14 +1207,18 @@ def _plan_round(
             "the conjecture": conjecture,
             "the axioms block": plan_axiom_block,
             "the comments": comments_block,
+            "the plan": current,
             "the rejected lemmas": rejected,
         },
     )
-    text, _status, _partial = reason(
-        ctx,
-        planner_sys, plan_user, "planner", verbose,
-        tools=plan_tools,
-    )
+    try:
+        text, _status, _partial = reason(
+            ctx, planner_sys, plan_user, 'planner', verbose, tools=plan_tools,
+        )
+    finally:
+        # The fallback builder captures this call's entire graph and DAG.
+        ctx.loop.fitted.pop('planner', None)
+        ctx.loop.window = None
     check_mode_toggle(ctx, verbose)
     if state.superseded(epoch):
         # The operator asked for a new plan while this call was on the
@@ -1203,37 +1262,39 @@ def _plan_round(
             "partial plan is discarded.",
             verbose,
         )
-    plan_res =(parse_json_or_none(text, expect=("plan_summary", "priorities"))
-                if text else None)
+    plan_res = parse_json_or_none(text, expect=('action',)) if text else None
     if plan_res is None and text:
         plan_res = extract(
             ctx,
-            "Extract the plan. plan_summary is a short string; "
-            "priorities is a list of strings, each one gap to close, "
-            "in the order the text gives them.",
+            'Extract the final action: keep_current_plan, select_plan with id, or '
+            'write_plan with the full strategy, parents and ordered priorities. '
+            'Never infer an action or ID not supplied.',
             text,
             PLANNER_SCHEMA,
             "planner",
             verbose,
         )
-    if not plan_res or not isinstance(plan_res, dict):
+    try:
+        chosen = decide(plan_res if isinstance(plan_res, dict) else {}, graph, review.active, dag)
+        installed = state.install_plan(chosen, epoch, review, shown,
+                                       plan_res['action'] == 'write_plan', _served_model(ctx, 'planner'))
+    except ValueError as exc:
         ctx.ui.log(
-            f"Parallel planner gave no usable plan; retrying in "
+            f"Parallel planner gave no usable plan ({exc}); retrying in "
             f"{STEERING_RETRY_DELAY}s.",
             verbose,
         )
         state.retry_later("planner", epoch)
         return False
-    if not state.install_plan(plan_res, epoch):
-        ctx.ui.log("The operator asked for a new plan while this one was "
-                   "being written; it is dropped.", verbose)
+    if not installed:
+        ctx.ui.log('Dropping the review: ' + ('superseded by the operator.' if state.superseded(epoch)
+                                            else 'the run is stopping.'), verbose)
         return False
     state.note_progress(ctx.loop.agent)
     every = ctx.settings.replan_every
     ctx.ui.log(
-        "Planner set the strategy"
-        + ("." if every < 0 else
-           f"; the next plan is due after {every} commit(s)."),
+        f'Active plan {chosen.id}: {chosen.title}'
+        + ('' if every < 0 else f' (review every {every} result(s) from this plan).'),
         verbose,
     )
     return True
@@ -1262,13 +1323,19 @@ def _generate_round(
     less."""
     # Before anything the prompt is built from is read (as for the plan).
     inputs = _steering_inputs(state)
-    plan = state.plan_snapshot() or {}
-    dag = ctx.dag
+    with state.cond:
+        dag = ctx.dag
+        state.feedback.prune(dag)
+        review = state.feedback.snapshot()
+    assert review.active is not None
+    plan = review.active.view()
     susp = dag.suspension()
+    plan['unavailable'] = [lid for lid in review.important
+                           if lid not in dag.lemmas or lid in susp.suspended]
     buffer_snapshot = state.buffer.snapshot()
     rejected = rejected_block(ctx, state.rejected_snapshot())
-    strategies.for_generator(ctx, dag, susp.suspended,
-                             strategies.plan_query(conjecture, plan))
+    strategies.for_planning(ctx, dag, susp.suspended, strategies.plan_query(conjecture, plan), review,
+                            generator=True)
     priorities = plan.get("priorities") or []
     focus_note = (
         f"\nAnother lemma generator is working from the same plan at the "
@@ -1283,7 +1350,7 @@ def _generate_round(
             f"Current plan (follow its priorities; these are the lemmas the "
             f"loops are working toward):\n{json.dumps(plan, indent=2)}\n\n"
             f"Proved lemmas so far (already in the DAG; never restate "
-            f"them):\n{json.dumps(planner_dag_view(ctx, dag, susp.suspended), indent=2)}"
+            f"them):\n{planning_view(ctx, dag, susp.suspended)}"
             f"{plan_axiom_block}\n\n"
             f"Possible lemmas currently in the buffer (claimed_by marks the "
             f"loop that has picked one up; never duplicate any of "
@@ -1306,11 +1373,13 @@ def _generate_round(
             "the rejected lemmas": rejected,
         },
     )
-    text, _status, _partial = reason(
-        ctx,
-        generator_sys, gen_user, "lemma_generator", verbose,
-        tools=gen_tools,
-    )
+    try:
+        text, _status, _partial = reason(
+            ctx, generator_sys, gen_user, 'lemma_generator', verbose, tools=gen_tools,
+        )
+    finally:
+        ctx.loop.fitted.pop('lemma_generator', None)
+        ctx.loop.window = None
     check_mode_toggle(ctx, verbose)
     if _status == "too_large":
         # As for the planner: hold the task until the prompt's inputs
@@ -1358,6 +1427,7 @@ def _generate_round(
     for raw in lemmas:
         cand = _clean_candidate(ctx, raw, conjecture)
         if cand is not None:
+            cand['origin_plan'] = review.active.id
             fresh.append(cand)
     added, duplicates = state.buffer.fill(
         fresh, taken=state.in_flight_statements(), owner=ctx.loop.agent,
@@ -1499,7 +1569,7 @@ def _parallel_manual_step(
         if choice.action == "quit":
             ctx.ui.log(
                 "\nStopped by the operator; the DAG and the checkpoint "
-                "are kept — re-run the same command to resume.",
+                f"are kept — use --resume {ctx.run_id}{' --independent' if ctx.run.independent else ''}.",
                 verbose,
             )
             state.request_stop()
@@ -1532,7 +1602,8 @@ def _parallel_manual_step(
             # one still unclaimed must not be picked up by a loop while the
             # verifiers run.
             buffered = own_id in {e["lemma"]["id"] for e in state.buffer.snapshot()}
-            if buffered and state.buffer.claim_id(loop_id, own_id) is None:
+            claimed = state.buffer.claim_id(loop_id, own_id) if buffered else None
+            if buffered and claimed is None:
                 ctx.ui.log(
                     f"  {own_id} is claimed by another loop, which is "
                     f"proving it; pick another, or let that loop finish.",
@@ -1551,7 +1622,7 @@ def _parallel_manual_step(
                 continue
             lid, node, vh = verified
             with _commit_section(ctx):
-                state.add_lemma(lid, node, vh, verbose)
+                state.add_lemma(lid, node, vh, verbose, origin=(claimed or {}).get('origin_plan'))
                 state.buffer.consume(lid)
             continue
         # 'prove': a buffer lemma, claimed atomically, or a written one.
@@ -1581,10 +1652,10 @@ def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str]
     included."""
     worker_cancel = ctx.loop.cancel
     ctx.loop.cancel = Cancel(worker_cancel, cancel)
-    operator_note = state.take_operator_note(epoch)
-    installed = False
+    with state.cond:
+        operator_note = state.operator_note
     try:
-        installed = _plan_round(
+        _plan_round(
             ctx, state, verbose, steering["planner_sys"], conjecture,
             steering["comments_block"], steering["plan_axiom_block"], epoch,
             operator_note)
@@ -1594,8 +1665,6 @@ def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str]
         ctx.ui.log("The operator asked for a new plan; the one being written "
                    "is dropped.", verbose)
     finally:
-        if not installed:
-            state.return_operator_note(operator_note, epoch)
         ctx.loop.cancel = worker_cancel
         state.end_planning(epoch)
 
@@ -1755,15 +1824,15 @@ def _parallel_worker(
             # run cancelled mid-lemma resumes it without
             # charging the budget again.
             state.begin_lemma(loop_id)
+        origin = (initial or fresh_target).get('origin_plan')
+
         def on_proof(
             lid: str, node: Dict[str, Any], verified_hash: Optional[str],
-            checks: Sequence[Dict[str, Any]] = (),
+            checks: Sequence[Dict[str, Any]] = (), *, origin=origin,
         ) -> str:
-            # All three verifier checks accepted this proof: add_lemma
-            # certifies it under the new id it is committed under, then
-            # writes it.
+            # The generating plan stays fixed across all proof rounds.
             with _commit_section(ctx):
-                return state.add_lemma(lid, node, verified_hash, verbose, checks)
+                return state.add_lemma(lid, node, verified_hash, verbose, checks, origin=origin)
         result = run_proof_loop(
             ctx,
             verbose=verbose,
@@ -1777,8 +1846,8 @@ def _parallel_worker(
             axiom_ids=axiom_ids,
             initial=initial,
             fresh_target=fresh_target,
-            on_round=lambda state_dict: state.set_in_flight(
-                loop_id, state_dict
+            on_round=lambda state_dict, origin=origin: state.set_in_flight(
+                loop_id, {**state_dict, 'origin_plan': origin}
             ),
             audit_citations=True,
             on_proof=on_proof,
@@ -1887,8 +1956,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         f"candidate(s) per generator call, {len(state.buffer)} buffer slots, "
         + (f"up to {ctx.settings.parallel_verifiers} verifier check(s) of a "
            f"proof at once, " if ctx.settings.parallel_verifiers > 1 else "")
-        + ("re-planning only when asked." if every < 0 else
-           f"re-planning every {every} commit(s)."),
+        + ("periodic reviews disabled." if every < 0 else
+           f"reviewing every {every} result(s) from the active plan."),
         verbose,
     )
     cp, unresumed = load_checkpoint(ctx, loop_ids, verbose)
@@ -1913,14 +1982,20 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                else f" of {ctx.settings.max_iterations} each")
             + f", {pending} lemma(s) in flight, {len(cp.get('buffer') or [])} "
             f"in the buffer"
-            + (", and the saved plan." if cp.get("plan") else ".")
+            + (f", and plan {state.plan.id}." if state.plan else ".")
             + (f" {dropped} buffered candidate(s) did not fit this run's "
                f"{len(state.buffer)} slots (a smaller window means smaller "
                f"batches) and were dropped." if dropped else ""),
             verbose,
         )
+    elif ctx.run.initial_plan:
+        state.feedback.active = state.plan_store.load().plans.get(ctx.run.initial_plan)
+        if state.plan is None:
+            raise RunError(f'No such plan: {ctx.run.initial_plan}')
+        ctx.ui.log(f'Active plan {state.plan.id}: {state.plan.title}', verbose)
     try:
-        state.write_checkpoint()
+        if not state.write_checkpoint():
+            raise RunError('Could not save initial planning state')
     except CitationCheckpointError as e:
         report_checkpoint_stop(ctx, e)
         ctx.run.failed = True
@@ -1956,7 +2031,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
                         axioms, verifier_sys, axiom_ids, steering,
                     )
                     return
-                except CitationCheckpointError as e:
+                except (RunError, CitationCheckpointError) as e:
                     state.stop_on_write_error(f'{lid}: {e}. Stopping; resume from checkpoint.')
                     return
                 except CitationCommitError as e:
@@ -2087,6 +2162,9 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     finally:
         ctx.run.parallel = None
     if ctx.run.sigint_count:
+        # SIGINT raced the last worker's exit or the final checkpoint.
+        if saved:
+            state.flush_interrupted_results()
         raise SystemExit(130)
     if saved and not state.write_failed.is_set():
         _finish_run(state)
@@ -2122,6 +2200,14 @@ def _finish_run(state: ParallelState) -> None:
     except (CitationCommitError, streams.StreamError, OSError) as e:
         state.stop_on_write_error(f'Could not finish the final DAG check: {e}. Resume from checkpoint.')
         return
+    if state.feedback.unpublished:
+        try:
+            with _commit_section(ctx):
+                state.publish_results()
+                published = True
+        except (RunError, streams.StreamError) as e:
+            state.stop_on_write_error(f'{e}. Resume from checkpoint.')
+            return
     if state.resolution is not None:
         # Nothing is written to the DAG: the settling lemma is the record,
         # and the resolution is recomputed from it (resolution.py).
@@ -2135,8 +2221,8 @@ def _finish_run(state: ParallelState) -> None:
         )
         return
     if published:
-        # A second write is needed only for newly marked receipts. If
-        # interrupted before it, resume reconciles them by check ID.
+        # Mark published receipts and plan results. If interrupted first,
+        # resume reconciles them by check ID and lemma ID respectively.
         with _commit_section(ctx):
             if not _save_final_checkpoint(state):
                 return
@@ -2145,7 +2231,7 @@ def _finish_run(state: ParallelState) -> None:
         f"\nRun finished without settling the conjecture: "
         f"the buffer still holds {len(buffer_snapshot)} candidate(s). "
         f"The checkpoint keeps every loop's budget position and in-flight "
-        f"round: re-run the same command to continue, or --fresh to "
-        f"restart. The DAG is kept either way.",
+        f"round: use --resume {ctx.run_id}{' --independent' if ctx.run.independent else ''} "
+        "to continue, or --fresh to restart. The DAG is kept either way.",
         verbose,
     )

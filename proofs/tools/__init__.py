@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol, Set
 
 from .base import NO_ROOM, Tool, ToolSet, cut_to_budget, restore_result
 from .lookup_lemmas import LookupLemmas
+from .plans import PlanTool
 from .run_code.tool import RunCode
 from .search_lemmas import SearchLemmas
 from .search_library import SearchLibrary
@@ -48,6 +49,8 @@ class Call:
     # leaves out (those the tools are for).
     window: Set[str] = field(default_factory=set)
     hidden: int = 0
+    # Already scoped to the run's visibility, frozen for this planner call.
+    plans: Any = None
 
 
 class ToolPlugin(Protocol):
@@ -84,3 +87,6 @@ register(LookupLemmas())
 register(SearchLemmas())
 register(SearchLibrary())
 register(RunCode())
+register(PlanTool('list_plans'))
+register(PlanTool('search_plans'))
+register(PlanTool('lookup_plan'))

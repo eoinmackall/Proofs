@@ -172,7 +172,8 @@ class Reader:
         self.extended = False
         self.header: Dict[str, Any] = {}
 
-    def records(self, previous: Optional["Reader"] = None, *, trusted: bool = False
+    def records(self, previous: Optional["Reader"] = None, *, trusted: bool = False,
+                on_bad_line: Optional[Callable[[StreamError], None]] = None
                 ) -> Iterator[Tuple[int, int, Dict[str, Any]]]:
         """Every record past what previous indexed, when the file is an
         append to it; else every record. trusted: the caller knows the
@@ -207,7 +208,15 @@ class Reader:
                     self.lines += 1
                     self.digest.update(raw)
                     self.terminated = raw.endswith(b'\n')
-                    obj = parse_line(self.path, self.lines, raw)
+                    try:
+                        obj = parse_line(self.path, self.lines, raw)
+                    except StreamError as exc:
+                        # Evidence readers always use the strict default. Only
+                        # optional, non-evidence streams can skip a bad line.
+                        if on_bad_line is None:
+                            raise
+                        on_bad_line(exc)
+                        continue
                     if obj is not None:
                         if obj.get('type') == HEADER and not self.header:
                             self.header = obj

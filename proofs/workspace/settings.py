@@ -40,9 +40,8 @@ every key, to start from (template()). The same file holds the code limits
                               the planner is shown
     run.max_loop_restarts     restarts in a row of a crashed
                               thread before it is given up for the run
-    run.replan_every          lemmas committed under a plan
-                              before the next is due; -1 re-plans only when
-                              the operator asks
+    run.replan_every          new results from the active plan before
+                              review; -1 disables periodic reviews
     run.checkpoint_interval   seconds from the first pending change to a
                               shared checkpoint; 0 writes every change
     run.citation_recheck_base probability base for direct citation rechecks
@@ -180,9 +179,10 @@ FIELDS: Dict[str, str] = {
 DEFAULT_WINDOW_SIZE = 30
 # The window's strategies; the two that take a dial (random's beta,
 # depth's jitter), a number from 0 to 1, after a comma: random,0.5.
-STRATEGIES = ("recent", "random", "depth", "breadth", "relevance", "popular")
+STRATEGIES = ("none", "recent", "random", "depth", "breadth", "relevance", "popular")
 DIALS = ("random", "depth")
-DEFAULT_STRATEGY: Tuple[str, float] = ("recent", 0.0)
+DEFAULT_STRATEGY: Tuple[str, float] = ("none", 0.0)
+REPAIR_STRATEGY: Tuple[str, float] = ("recent", 0.0)
 DEFAULT_TOOL_MODE = "auto"
 
 

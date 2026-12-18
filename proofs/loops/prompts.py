@@ -63,6 +63,7 @@ def agent_tools(
     role: str,
     dag: Any,
     suspended: Optional[Collection[str]] = None,
+    *, plans=None,
 ) -> Optional["tools_mod.ToolSet"]:
     """The tools an agent shown the lemma window is offered (tools/): today
     lookup_lemmas and search_lemmas, over the same lemmas the window chose
@@ -72,7 +73,7 @@ def agent_tools(
     shown, hidden = lemma_window(ctx, dag, suspended)
     return tools_mod.offered(ctx, tools_mod.Call(
         role=role, lemmas=dag.lemmas, suspended=set(suspended or ()),
-        dag=dag, window=set(shown), hidden=hidden,
+        dag=dag, window=set(shown), hidden=hidden, plans=plans,
     ))
 
 
@@ -181,6 +182,30 @@ def planner_dag_view(
     return _view(ctx, dag, suspended, with_axioms=True)
 
 
+def planning_view(ctx, dag, suspended, shown=None) -> str:
+    """Keep the same fitted window as the tools. On refit (including a
+    model fallback), remember only what the final prompt actually shows."""
+    ids, hidden = lemma_window(ctx, dag, suspended)
+    if shown is not None:
+        shown.clear()
+        shown.update(ids)
+    visible = set(ids)
+    view = {}
+    window = ctx.loop.window
+    for i, (label, part) in enumerate(zip(strategies.PLANNING_PARTS, window.parts)):
+        entries = [_entry(dag, lid, True) for lid in part if lid in visible]
+        if entries:
+            view[label] = entries
+        omitted = len(part) - len(entries) + (window.omitted[i] if window.omitted else 0)
+        if omitted:
+            view[label + '_omitted'] = omitted
+        visible.difference_update(part)
+    view['additional_lemmas'] = [_entry(dag, lid, True) for lid in ids if lid in visible]
+    if hidden:
+        view['note'] = _index_note(hidden)
+    return json.dumps(view, indent=2)
+
+
 def prover_context(
     ctx, dag: Any, suspended: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
@@ -284,9 +309,9 @@ def _fit_prompt(
 
     The window's own sizes are tried first, and a prompt that fits is
     returned exactly as built. One whose estimate leaves less than the
-    reply's reserve plus LOOKUP_ROOM is rebuilt with each of the window's
-    parts halved (50 -> 25 -> 12 -> ... -> 0), keeping the lemmas its
-    strategy preferred, under ctx.loop.window_override, which is per
+    reply's reserve plus LOOKUP_ROOM is rebuilt with the lowest-priority
+    remaining window parts halved (50 -> 25 -> 12 -> ... -> 0), keeping
+    the preferred lemmas, under ctx.loop.window_override, which is per
     thread, until one fits; the
     last build is kept when none does — reason() then closes the tools if
     the prompt leaves only the reserve, and returns "too_large", unsent,
@@ -320,13 +345,13 @@ def _fit_prompt(
             {"role": "user", "content": user},
         ], tools.specs() if native else None, cancel=ctx.loop.cancel)
 
-    def build_with(sizes: Tuple[int, ...]):
-        saved = ctx.loop.window_override
-        ctx.loop.window_override = sizes
+    def build_with(window, sizes: Tuple[int, ...]):
+        saved = ctx.loop.window, ctx.loop.window_override
+        ctx.loop.window, ctx.loop.window_override = window, sizes
         try:
             return build()
         finally:
-            ctx.loop.window_override = saved
+            ctx.loop.window, ctx.loop.window_override = saved
 
     # Cap the report even before sending a prompt to a remote tokenizer.
     # Prefer shrinking the searchable lemma window to cutting more work.
@@ -340,15 +365,35 @@ def _fit_prompt(
     def display(prompt: str) -> str:
         return prompt.replace(recovery, excerpt, 1) if excerpt != recovery else prompt
 
-    user_prompt, tools = build()
+    original = ctx.loop.window
+    if original is not None and original.planning:
+        window = original.bounded(ctx_budget * 4)
+        user_prompt, tools = build_with(window, window.sizes())
+    else:
+        user_prompt, tools = build()
+        window = ctx.loop.window  # lemma_window may have chosen one
     used = estimate(display(user_prompt), tools)
-    # The window build() was shown (lemma_window chooses one if none was).
-    configured = ctx.loop.window.sizes() if ctx.loop.window is not None else ()
-    sizes = configured
+    sizes = window.sizes() if window is not None else ()
+    configured = original.sizes() if original is not None else sizes
+    retried = False
     while used > limit and any(sizes):
-        sizes = tuple(n // 2 for n in sizes)
-        user_prompt, tools = build_with(sizes)
+        previous, before = sizes, used
+        sizes = window.smaller(sizes)
+        user_prompt, tools = build_with(window, sizes)
         used = estimate(display(user_prompt), tools)
+        if window.costs and not retried and used <= limit:
+            # If a category's first statement couldn't fit, use the measured
+            # difference to skip oversized entries and retry shorter ones.
+            # Don't shrink higher-priority statements that already fitted.
+            i = max(j for j, n in enumerate(previous) if n)
+            if i < len(strategies.PLANNING_PARTS) and not sizes[i]:
+                cost = window.costs[window.parts[i][0]]
+                room = cost * (limit - used) // (before - used)
+                window = original.bounded(ctx_budget * 4, retry=(i, room))
+                sizes = window.sizes()
+                user_prompt, tools = build_with(window, sizes)
+                used = estimate(display(user_prompt), tools)
+                retried = True
     if recovery:
         # Measure the report's contribution including the real fixed task,
         # corrections and framing. The compactor's tokenizer is irrelevant.

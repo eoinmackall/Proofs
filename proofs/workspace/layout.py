@@ -13,6 +13,7 @@ Layout:
       algebra_example/
         conjecture.md              <- required, the only mandatory file
         dags/<user_id>/<run_id>/000001.jsonl          <- committed: each run's lemma records (dag.py)
+        plans/<user_id>/<run_id>/000001.jsonl         <- committed: strategies and result IDs (planning/)
         certificates/<user_id>/<run_id>/000001.jsonl  <- committed: each run's acceptances (certificates.py)
         computations/<user_id>/<run_id>/000001.jsonl  <- committed: each run's code executions (computations.py)
         checkpoints/<user_id>/<run_id>/  <- gitignored: each run's checkpoint and lock (checkpoint.py)

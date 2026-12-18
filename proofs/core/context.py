@@ -94,6 +94,10 @@ class RunState:
 
     # "auto" or "manual"; the hotkey and the menu retarget it mid-run.
     mode: str = "auto"
+    # Run-local plan visibility and optional starting strategy (proofs run).
+    independent: bool = False
+    resuming: bool = False
+    initial_plan: Optional[str] = None
     # Set when the run stopped on something a re-run must fix first (a
     # spent quota, a mis-sized context window, a file that cannot be
     # written): proofs run then exits 1 once the checkpoint is saved.

@@ -34,8 +34,9 @@ With the default single worker, that comes to:
    lemmas proved so far, and the most recently rejected lemmas, and writes a
    strategy — a summary and an ordered list of priorities — working either
    toward a proof of the conjecture or — where it looks false — toward a
-   concrete counterexample to it. It plans at the start, again every
-   `run.replan_every` (5) commits, and whenever the operator asks.
+   concrete counterexample to it. It reviews the active plan every
+   `run.replan_every` (5) results from that plan, when an important lemma
+   becomes unavailable, or when the operator asks.
 2. **Lemma generator** (`lemma_generator.md`) turns the
    plan into candidate lemmas in a shared buffer. The code gives each
    candidate its permanent id as it is proposed (see
@@ -753,8 +754,8 @@ server options.
 | `--max-new-lemmas N` | `run.max_new_lemmas`, 3 | How many times the reviser may replace a loop's lemma with a new one, each replacement restarting the prover rounds; `0` never. Also taken by `proofs repair`. |
 | `--max-rejected-lemmas N` | `run.max_rejected_lemmas`, 4 | How many of the most recently rejected lemmas — ones that went through every prover round without being proved — the planning agents are shown, by statement only. `0` shows none. |
 | `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which does not take `--max-proof-attempts`). |
-| `--strategy NAME[,DIAL]` | `recent` | Which proved lemmas the agents see in full: `recent`, `random,BETA`, `depth,JITTER`, `breadth`, `relevance` or `popular`. See [The lemma window and tools](#the-lemma-window-and-tools). Also taken by `proofs repair`. |
-| `--window-size N` | 30 | How many lemmas the window shows; `recent` shows at most ⌊N/2⌋ from each of `--lemmas-all` and `--my-lemmas`. `-1` shows all. Also taken by `proofs repair`. |
+| `--strategy NAME[,DIAL]` | `none` for run; `recent` for repair | Supplement the planning window with `none`, `recent`, `random,BETA`, `depth,JITTER`, `breadth`, `relevance` or `popular`. See [The lemma window and tools](#the-lemma-window-and-tools). Also taken by `proofs repair`. |
+| `--window-size N` | 30 | Supplementary lemma window size; `recent` shows at most ⌊N/2⌋ from each of `--lemmas-all` and `--my-lemmas`. `-1` shows all. Also taken by `proofs repair`. |
 | `--lemmas-all N` | ⌊`--window-size`/2⌋ | `--strategy recent`: how many of the most recently proved lemmas (anyone's) the agents see. `-1` shows all. Also taken by `proofs repair`. |
 | `--my-lemmas N` | ⌊`--window-size`/2⌋ | `--strategy recent`: how many of your own most recently proved lemmas the agents also see, overlap with `--lemmas-all` shown once. `-1` shows all. Also taken by `proofs repair`. |
 | `--tool-mode {auto,json}` | `auto` | How agents call tools such as `search_lemmas`. `auto` uses the server's native tool calling and falls back to a JSON protocol the first time the server refuses it (llama-server needs `--jinja` for native calls); `json` uses the protocol from the start. Also taken by `proofs repair`. |
@@ -765,6 +766,9 @@ server options.
 | `--checkpoint-interval N` | `run.checkpoint_interval`, 60 | Seconds to batch ordinary checkpoint changes across all workers. `0` writes every change immediately. |
 | `--fresh` | off | Start a new run, with an empty checkpoint, instead of continuing your most recent one. The DAG is kept. See [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming). |
 | `--resume RUN_ID` | off | Continue the given run from its checkpoint. |
+| `--plan HASH` | off | Start a new run using a shared plan's full SHA-256 hash. Not with `--fresh`, `--resume` or `--independent`. |
+| `--independent` | off | Start a new run with access only to its own plans, or use with `--resume RUN_ID` to continue an independent run. The proof DAG is still shared. |
+| `--make-dependent` | off | With `--resume RUN_ID`, permanently allow an independent run to read shared plans. |
 | `--parallel N` | 1 | Run N workers around one shared DAG; each plans, generates candidate lemmas or proves, as the run needs, so the run never makes more than N model calls at once (N × V with `--parallel-verifiers V`). `--mode manual`, when set, takes the place of one of the workers (loop-0). See [Workers and the buffer](#workers-and-the-buffer). |
 | `--parallel-verifiers V` | 1 | Run up to V of a proof's verifier checks at once (3, or 4 for a proof resting on a computation): the first rejection ends the check without waiting for the rest, and an acceptance still needs them all. Verifiers that run code share the run's script slots, waiting for a turn. `proofs verify` and `proofs repair` take it too, with `--parallel N` for how many lemmas they work on at once: see [Verify, repair, prune and status](#verify-repair-prune-and-status). |
 | `--ctx-budget N` | 65536 | The most one call may take, prompt plus generation, in tokens: each loop's share of the server (a run with `--parallel N` holds up to N × this), and how long a model may think before its trace is compacted. Never sent to the server; each call's `max_tokens` is sized from it. The server's own window (llama.cpp's `-c` per slot, vLLM's `--max-model-len`, SGLang's `--context-length`), where the probe reads it, caps it. Where nothing is read, budgeting above the server's window is caught at once from the server's 400, which names its real limit and the `--ctx-budget` to re-run with. A model in `llm.models` takes a `ctx_budget` field instead (it was `num_ctx`). |
@@ -775,29 +779,33 @@ server options.
 
 ### The lemma window and tools
 
-Agents are not shown every proved lemma. `--strategy` chooses which ones
-they see in full (`proofs/loops/strategies.py`), never a suspended one. A
-lemma's *depth* is the longest citation chain beneath it (0 for a lemma
+The planner and generator see usable **unreviewed results from the current plan**
+first, then full statements of important lemmas, then late results from previous
+plans. The planner works through each queue oldest first. The generator sees
+newest first and, if space permits, keeps the last five results from the
+active plan in view even after a keep decision. `--strategy` selects extras
+at the lowest priority. Important IDs and roles remain in the plan even if
+statements don't fit. An oversized statement can be skipped without excluding
+shorter ones behind it. Unseen results stay pending for a later review.
+
+A lemma's *depth* is the longest citation chain beneath it (0 for a lemma
 citing nothing); a *sink* is a lemma no unsuspended lemma cites — nobody has
 built on it yet.
 
 | Strategy | Shows |
 |---|---|
-| `recent` (default) | the `--lemmas-all` most recently proved lemmas (anyone's) and the `--my-lemmas` most recently proved of your own, half of `--window-size` (rounded down) each unless given, overlap shown once; recency is the `proved_at` stamp a lemma gets when it is committed or re-proved |
+| `none` (run default) | no supplementary lemmas; a fresh planner can search and look up proved lemmas even with an empty window |
+| `recent` | the `--lemmas-all` most recently proved lemmas (anyone's) and the `--my-lemmas` most recently proved of your own, half of `--window-size` (rounded down) each unless given, overlap shown once; recency is the `proved_at` stamp a lemma gets when it is committed or re-proved |
 | `random,BETA` | a sample weighted by depth, weight (depth + 1)^(β/(1−β)): β = 0 (the default) is uniform, β = 1 the deepest lemmas |
 | `depth,JITTER` | sinks by depth, the same weights with the dial reversed: jitter 0 (the default) is the deepest sinks, jitter 1 any sink, uniformly |
 | `breadth` | sinks whose ancestries (every lemma they rest on) overlap least, estimated with MinHash sketches: from the deepest sink, each next the one least like all those chosen; at most half of them sinks citing nothing |
 | `relevance` | what the search index finds for the agent's task: the lemma being proved (prover, reviser), the latest plan (planner), the conjecture before the first plan |
 | `popular` | the lemmas the most unsuspended lemmas cite |
 
-Every other strategy shows `--window-size` lemmas; ties go to the
-more recent. The lemmas are chosen when the planner starts. The lemma
-generator chooses again on every call, since plans are written only every
-few commits. Each loop's prover chooses again when it starts, as a
-repair's does, and its reviser is shown the same lemmas. Every lemma shown carries the ids
-of the lemmas it cites. The prompt therefore holds a bounded number of
-statements however large the DAG grows: of every other proved lemma it says
-only how many there are, and nothing of how the shown ones were chosen.
+The other strategies select up to `--window-size` extras; ties go to the
+more recent. The planner and generator each choose afresh. Every lemma shown
+carries the IDs of the lemmas it cites. The window reports how many other
+usable lemmas are available without listing them all.
 
 Agents reach those through two tools, offered whenever the window leaves
 lemmas out:
@@ -824,8 +832,8 @@ is sent.
 A third, `search_library`, searches the conjecture's [library](#the-library)
 rather than the DAG, and is offered whenever the library has an index.
 
-Each tool is a plug-in in its own package under `proofs/tools/`
-(`lookup_lemmas/`, `search_lemmas/`, `search_library/`, `run_code/`), listed in a registry in
+Tools are plug-ins under `proofs/tools/`
+(`lookup_lemmas/`, `search_lemmas/`, `search_library/`, `plans/`, `run_code/`), listed in a registry in
 `proofs/tools/__init__.py`; for every agent call each one decides whether
 to offer itself. A tool is a name, a JSON Schema for its arguments, a
 handler, a hint (what the prompt tells the model about it) and its own
@@ -1143,6 +1151,7 @@ in the same file and a merge is only ever additions.
 | `.proofs`, the proofs block of `.gitignore` | `proofs init` | yes |
 | `conjecture.md`, `axioms.toml`, `axioms.lock` | the conjecture's maintainer (`proofs axioms lock`/`update` writes the lock) | yes |
 | `dags/<user_id>/<run_id>/*.jsonl` | that run: its lemmas, and a repair's reproofs | yes |
+| `plans/<user_id>/<run_id>/*.jsonl` | that run: strategies and batches of result associations | yes |
 | `certificates/<user_id>/<run_id>/*.jsonl` | that run (`run`, `verify`, `repair`): its acceptances | yes |
 | `computations/<user_id>/<run_id>/*.jsonl`, `code/<user_id>/<run_id>/` | that run: its code executions, and the scripts its lemmas rest on | yes |
 | `refutations/<user_id>--<run_id>--<hex>--<verifier>--<time>.json` | a stored-proof check (`verify`, `repair`, or a citation recheck); deleted when answered or pruned | yes |
@@ -1156,8 +1165,9 @@ a timer. A change made while every worker is in a model call is picked up
 when the first call returns. A second run in the same checkout, a pull, or
 `proofs prune` can add, change or remove lemmas and evidence. The workers
 see a complete new snapshot together; a call already in progress keeps the
-snapshot it was shown. Only the DAG and its evidence are shared, not
-plans, candidate buffers, budgets or checkpoints. Proofs never fetches
+snapshot it was shown. [Plan history](#the-planner-and-the-generator) is
+shared separately at planning boundaries. Active plan choices, candidate
+buffers, budgets and checkpoints are local. Proofs never fetches
 changes from a remote itself.
 
 A refresh checks file metadata, not every lemma. For a growing stream it
@@ -1569,12 +1579,11 @@ drawn once, so two loops never commit under one.
 
 - **Planner** (`proofs/agents/planner.md`) sets direction, not
   lemmas: a strategy summary and an ordered list of priorities — which gaps
-  in the DAG to close next, and why. A plan is written at the start,
-  whenever the operator asks, and once `run.replan_every` (5) lemmas have
-  been committed since the plan in force was installed. Each plan is written from scratch, from the DAG and the reject
-  list, never from the plan before it. The buffer is left as it is: its lemmas were written from
-  the old plan, and the loops still take them; no new batch is written while
-  a new plan is on its way.
+  in the DAG to close next, and why. It reads the current strategy and new
+  results, then either keeps it (`keep_current_plan`), adopts a previous
+  one (`select_plan`), or writes a new one (`write_plan`). A new root has
+  no parents; updates, branches and combinations name the hashes of the
+  immediate strategies they build on. Plans are suggestions, not proof evidence.
 - **Generator** (`proofs/agents/lemma_generator.md`) turns the
   plan into concrete candidate lemmas, k at most per call. It sees the
   conjecture, the plan, the lemma window of the DAG — chosen afresh on every
@@ -1582,6 +1591,44 @@ drawn once, so two loops never commit under one.
   looking up the rest) — the buffer's current contents, and the reject
   list, so it never restates a lemma the loops already have, hold, or
   failed.
+
+**What triggers a review?** Start without a plan, request one at the manual
+menu, lose an important lemma (suspension or removal), or commit
+`run.replan_every` (default 5) results from the active plan in this run.
+`-1` disables the last trigger only. Candidates keep their originating plan,
+even across revisions, replans and restarts. Buffered work, generators already
+running and in-flight proofs continue. Late commits from another plan don't
+advance the active plan's counter. A successful review acknowledges only the
+results included in its prompt. Results completed during reasoning count
+toward the next review. Omitted statements don't repeatedly trigger reviews:
+they stay pending unless pruned, and suspended ones can be shown again if
+reinstated. Selecting a historical plan with unavailable important lemmas
+requests reassessment rather than forbidding the strategy.
+
+**What is shared?** Commit `plans/` alongside `dags/`. The planner can use
+`list_plans` (recent or by ancestry), `search_plans` and `lookup_plan`.
+Plan IDs hash the strategy and its parents, not timestamps, authors or results.
+If Bob adopts Alice's plan, his results are appended to **Bob's** plan stream,
+grouped by plan ID at review or clean shutdown, including a controlled Ctrl-C
+once commits have finished. Lookup combines accessible streams. Corrupt or
+unsupported external plan records are skipped with a warning; damage to the
+run's own stream or a missing active plan requires repair. These exceptions
+apply only to planning notes, never evidence. No result association changes
+a lemma, proof hash or certificate.
+`comments.md` stays local, but a published strategy can reflect private
+suggestions; review plan streams before sharing them.
+
+```bash
+proofs run example --plan FULL_HASH  # new run; use the full hash logged on adoption
+proofs run example --independent     # new run; only its own plan history is visible
+proofs run example --resume RUN_ID --independent
+proofs run example --resume RUN_ID --make-dependent  # irreversible for this run
+```
+
+Independent runs still share all proved mathematics and publish their own
+plans. Ordinary runs can consult those plans but don't automatically adopt
+them. If auto-resume finds an independent checkpoint, explicitly resume it
+with one of the flags above or use `--fresh` for a separate ordinary run.
 
 Planning is kept rare on purpose: a plan steers many lemmas, and the
 generator, which sees the current DAG on every call, keeps a slightly old
@@ -1607,9 +1654,9 @@ loop-0 is the whole run). The menu shows the shared buffer — each lemma
 marked with the loop that has claimed it — and from it you can prove a
 lemma yourself (the verifiers
 check it before it goes into the shared DAG), send one through the proving
-pipeline, write your own, or reject the buffer and send the planner back
-(the menu returns once the new plan is in; a plan another worker was
-writing at that moment is dropped for yours, which carries your notes). Loop-0 still takes plan and
+pipeline, write your own, or request a review with a note. This supersedes
+any review still reasoning; one already publishing finishes first. The
+buffer survives either way. Loop-0 still takes plan and
 generate tasks like any other worker, between its lemmas. The hotkey and the
 menu's `a` still hand loop-0 between manual and automatic mid-run; the other
 loops are always automatic. Quitting from
@@ -1619,24 +1666,23 @@ next time.
 
 ### Checkpointing and resuming
 
-A run writes a **version-2** checkpoint in its run's directory:
+A run writes a **version-3**, Git-ignored checkpoint in its run's directory:
 one slot per loop, each holding that loop's iteration budget and its lemma
 in flight (or none) at the step it reached, plus the shared reject list,
-the steering plan and the buffer — the waiting candidates and which loop
+the active plan ID, visibility, review counter, pending review request,
+unreviewed and unpublished results, and
+the buffer — the waiting candidates, their originating plans and which loop
 has claimed each. Workers update one shared snapshot in memory. The first
 pending change starts a `run.checkpoint_interval` timer (default 60 seconds);
 later changes do not reset it. When it expires, the main thread writes the
 whole run atomically, even if all workers are waiting for model replies.
-An idle run does not rewrite the file. A version-1 checkpoint, left by the
-serial run of earlier versions, is ignored and replaced on the next write.
+An idle run does not rewrite the file. Version-2 checkpoints are read on
+upgrade: the old strategy provides local context for the first review and
+is not automatically committed. No workspace migration is needed.
 
-Re-run the same command with the same `--parallel N` to resume: every
-loop's budget continues rather than resets, the saved plan steers the run
-from the start (the planner waits for the DAG to move before it plans
-again), the buffer comes back with its claims, and a loop that was
-mid-lemma resumes at the step it was on. The checkpoint records how many
-loops wrote it, and a run with a different loop count does not load it (it
-starts fresh from the DAG instead; the lemmas are kept either way). The
+Resume with the same `--parallel N` to keep loop budgets, claims and
+in-flight steps. Changing the worker count resets loop slots but preserves
+run-level planning state. The
 rest of [Cancelling a run (Ctrl-C) and resuming](#cancelling-a-run-ctrl-c-and-resuming)
 holds unchanged.
 
@@ -1680,6 +1726,12 @@ proofs/
     config.py          # the user's global config (~/.config/proofs/config): user.id, user.name, user.email
     settings.py        # the run's settings: defaults, the --settings file, flags (run.*, tools.*, llm.*)
     layout.py          # the workspace (init, root discovery, the .gitignore block), per-conjecture directories, prompt resolution
+  planning/            # immutable strategy DAG and local planning state
+    records.py         # versioned plan content and hashes
+    graph.py           # plan search, traversal and result associations
+    storage.py         # run-owned append-only streams
+    state.py           # review snapshots and pending results
+    decisions.py       # validation of write, keep and select
   loops/               # everything that calls a model
     reasoning.py       # reason() and extract(): one model call, the context-wall rescue
     models.py          # the models a command talks to: routing built, probed, attached
@@ -1709,6 +1761,7 @@ proofs/
   tools/
     __init__.py        # the registry: which tools an agent call is offered
     base.py            # Tool, ToolSet and the two tool-calling protocols
+    plans/             # list_plans, search_plans and lookup_plan (planner only)
     lookup_lemmas/     # reading a proved lemma by id
     search_lemmas/     # finding proved lemmas by words or citations; index.py, the search index
     search_library/    # searching the library's passages (never offered to verifiers)
@@ -1755,6 +1808,7 @@ conjectures/
   algebra_example/
     conjecture.md          # required: the statement
     dags/<user_id>/<run_id>/000001.jsonl          # committed: each run's lemmas and reproofs
+    plans/<user_id>/<run_id>/000001.jsonl         # committed: strategies and result IDs
     certificates/<user_id>/<run_id>/000001.jsonl  # committed: each run's acceptances
     checkpoints/<user_id>/<run_id>/  # gitignored: each run's checkpoint and lock
     refutations/           # committed: one file per rejection by verify or repair (created on first write)
@@ -1954,7 +2008,7 @@ its final workspace refresh. A single Ctrl-C can interrupt that refresh or
 the wait for a workspace lock without losing the saved progress.
 
 The checkpoint records what a cancelled run would otherwise lose:
-where the iteration budget stood, the latest plan, the
+where the iteration budget stood, the active plan ID and pending feedback, the
 planner's reject list (`rejected_lemmas`: the statements of the last
 `run.max_rejected_lemmas` lemmas that spent every prover round unproved),
 and the lemma in flight — its prover round, the step it reached (`prove`,
@@ -1972,7 +2026,8 @@ repeat model calls or restore an earlier budget or buffer. It still loads
 committed lemmas from the DAG. Use `--checkpoint-interval 0` to write each
 update immediately instead.
 
-Re-run the same command to pick up where the run stopped. With no flag,
+Use `--resume RUN_ID` to pick up where the run stopped (add `--independent`
+for an independent run). With no flag,
 `proofs run` continues your most recent run on the conjecture — unless
 another process is running it, in which case a new run starts beside it;
 `--fresh` starts a new run, and `--resume RUN_ID` continues a given one.
@@ -1990,13 +2045,13 @@ script gone from the scratch directory) sends the round back to the prover
 at no cost to its budget. With a clean Ctrl-C there is no need to wait for
 the timer: the interrupted call itself is lost, not the last published step.
 
-A bad checkpoint degrades instead of crashing: an unreadable one, one of
-another version, or one written with a different `--parallel N` is ignored
-and the run starts fresh from the DAG (the checkpoint is replaced on its
-first write); a malformed in-flight record restarts only that loop; an
-in-flight lemma already in the DAG drops only the in-flight part; and a
-loop whose budget is spent stops at once — raise `--max-iterations` and
-re-run to continue.
+If the latest checkpoint is unreadable, has invalid planning state or is
+an unsupported version, automatic resume warns and starts a **different run**.
+It never overwrites the damaged checkpoint. Explicit `--resume` reports the
+problem instead. Changing `--parallel N` resets loop slots but keeps the
+planning state. A malformed in-flight record restarts only its loop; a
+lemma already committed is not proved again. Raise `--max-iterations` to
+continue a loop that has spent its budget.
 
 ### Settings
 
@@ -2040,7 +2095,7 @@ which do not take `-1`. Unlimited tool rounds are still bounded by the context w
 | `run.max_rejected_lemmas` | 4 | `--max-rejected-lemmas` | Rejected lemmas the planning agents are shown. |
 | `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Restarts in a row of a crashed thread before it is given up. |
 | `run.citation_recheck_base` | 2 | `--citation-recheck-base` | Direct citation check probability `p^(-d)`; `1` always, `-1` off. |
-| `run.replan_every` | 5 | `--replan-every` | Lemmas committed under a plan before the next is due. `-1` re-plans only when the operator asks. |
+| `run.replan_every` | 5 | `--replan-every` | New results from the active plan before review. `-1` disables periodic reviews, not operator requests or loss of important lemmas. |
 | `run.checkpoint_interval` | 60 | `--checkpoint-interval` | Seconds from the first pending change to a shared checkpoint. `0` writes every change immediately. |
 | `tools.max_rounds` | 8 | `--max-tool-rounds` | Tool rounds one agent call may spend before it must answer. |
 | `tools.code_rounds` | 8 | `--max-code-rounds` | The same, for a call offered `run_code`. |
@@ -2201,11 +2256,9 @@ mistaken or stale. The note telling it how is added to its prompt only when
 there is a `comments.md` (and the note on the axioms only when it is
 shown axioms).
 
-The file is gitignored: each user keeps their own `comments.md`, and
-comments are never committed or shared. A clone you pull therefore carries
-no one else's notes, and yours never reach anyone else's run — the file is
-per user the way the streams are, but by absence of sharing rather than
-by a `<user_id>` in the name. The planner is the only agent that sees it
+The file is gitignored: each user keeps their own `comments.md`. **Published
+plans can reflect these suggestions**, so don't include secrets and review
+`plans/` before sharing it. The planner is the only agent that sees the file
 (the prover, verifiers and reviser are deliberately left to judge the
 mathematics on its own), and a conjecture directory without a `comments.md`
 runs with no comments section in the planner's prompt, the same way the
