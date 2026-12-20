@@ -9,10 +9,10 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .. import tools as tools_mod
-from ..core.dag import _verified_hash
+from ..core.dag import Dag, _verified_hash
 from ..tools.run_code import computations, files
 from ..validity import verdicts
 from ..validity.citations import check_citations, scan_citations
@@ -133,7 +133,8 @@ def _run_proof_loop(ctx, **kwargs) -> Dict[str, Any]:
     directory (tools/run_code/files.py): the one the resumed round saved,
     or a new one. The directory goes when the lemma settles — proved, out
     of attempts, or given up — and stays for a loop that stopped or was
-    interrupted, whose checkpoint resumes in it."""
+    interrupted, whose checkpoint resumes in it. When on_proof takes a
+    verified proof for later publication, it takes its directory too."""
     if ctx.code.runner is None:
         return _proof_loop(ctx, **kwargs)
     name = str((kwargs.get("initial") or {}).get("code_dir") or "")
@@ -145,7 +146,8 @@ def _run_proof_loop(ctx, **kwargs) -> Dict[str, Any]:
         result = _proof_loop(ctx, **kwargs)
     finally:
         ctx.loop.code_dir = prev
-    if not result.get("stopped"):
+    retained = result['proved'] and result['committed_id'] is None
+    if not result.get("stopped") and not retained:
         shutil.rmtree(code_dir, ignore_errors=True)
     return result
 
@@ -391,6 +393,7 @@ def _proof_loop(
     should_stop=None,
     audit_citations: bool = False,
     never_cite=None,
+    objections_for: Callable[[Dag, str], str] | None = None,
     opening: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Steps 2-5 of the proof loop: prover -> verifiers -> reviser, shared
@@ -418,8 +421,8 @@ def _proof_loop(
     is offered (prompts.reviser_system). The reviser is not called
     after the last prover round, where nothing it decided would be tried.
     In proofs run the id is a candidate's, which nothing cites; in proofs
-    repair it is the repaired lemma's, and on_proof commits a proof of the
-    stored statement as a reproof under it and a proof of any other
+    repair it is the repaired lemma's, and the caller publishes a proof of
+    the stored statement as a reproof under it and a proof of any other
     statement as a new lemma under a new id (a statement never changes
     under an id).
 
@@ -450,7 +453,8 @@ def _proof_loop(
     is called with the lemma's DAG node when a proof survives all three
     verifier checks, and with the node's hash as the verifiers checked it
     (_verified_hash), which the caller hands to commit_lemma_to_dag (the
-    caller certifies and commits it under the lemma's id and returns it).
+    caller returns the committed id, or None to take ownership of the proof
+    and its scratch directory until publication).
     The reject list is the caller's too: the engine only reports, in
     "exhausted", whether the lemma it ended on spent every prover round.
 
@@ -468,6 +472,10 @@ def _proof_loop(
     repaired lemma and everything above it, which a live refresh can bring
     back from suspension (another process re-verifies the lemma) and which
     its new proof would close a citation cycle through.
+
+    `objections_for` lets a repair supply the verifier prompt block for
+    this candidate's hash on the round's snapshot. A repeat that fails
+    these checks goes to the reviser like any other rejected attempt.
 
     `opening`, when given (proofs repair, on a lemma whose stored proof
     cites lemmas the repair replaced), runs a reviser round before the
@@ -490,7 +498,7 @@ def _proof_loop(
     rejected proof, a report of no proof, or an overflow). A lemma given up
     early (run.max_model_errors unusable replies in a row, or a prompt too
     large to send) or stopped is not. committed_id is the id the
-    proof was committed under (None when not proved); the caller's on_proof
+    proof was committed under (None when uncommitted); the caller's on_proof
     decides it. lemma_id is the id the loop started with, and the caller
     frees its buffer slot by it. The caller records the final target when
     exhausted and clears its in-flight state; the engine leaves no other
@@ -1250,10 +1258,13 @@ def _proof_loop(
         # own agent; one reject ends the counting and carries its
         # reasoning to the reviser; only a proof that survives all three
         # is accepted.
+        objections = (objections_for(dag, verified_hash)
+                      if objections_for is not None and verified_hash is not None else "")
         verifier_user = (
             f"Cited results (statements of exactly the lemmas and "
             f"axioms the proof declares it used):\n"
             f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axiom_ids, axioms), indent=2)}\n\n"
+            f"{objections}"
             f"{check_comments_block(ctx, lemma_id)}"
             f"Target lemma:\n{json.dumps(target, indent=2)}\n\n"
             f"Proposed proof:\n{result}"
@@ -1472,7 +1483,8 @@ def _proof_loop(
                 committed_id = on_proof(lemma_id, proof_node, verified_hash, in_flight_state['checks'])
             else:
                 committed_id = on_proof(lemma_id, proof_node, verified_hash)
-            ctx.status(event=f"committed {committed_id}")
+            if committed_id is not None:
+                ctx.status(event=f"committed {committed_id}")
             proved = True
             break
 

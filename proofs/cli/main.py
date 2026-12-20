@@ -4,7 +4,8 @@
     proofs init [DIR]                 make DIR (default: .) a proofs workspace
     proofs new NAME                   lay out a blank conjecture, conjectures/NAME/
     proofs run DIR                    run the proof loop on DIR
-    proofs verify DIR --lemma ID      verify one lemma [--full] [--uncertified]
+    proofs verify DIR --lemma ID      verify one lemma [--full [--repair]]
+    proofs verify DIR --uncertified   verify lemmas missing a certificate
     proofs repair DIR --lemma ID      repair one lemma [--all [--dangling]]
     proofs prune DIR                  remove refuted lemmas [--with-dependents]
     proofs migrate [DIR]              convert an older workspace to the current format
@@ -44,7 +45,8 @@ point, where the command's own docstring says what it does:
     that is already in the DAG: a rejection writes a refutation file
     (refutations.py), an acceptance a certificate (certificates.py), and
     the lemma's stale refutations give their justifications to the
-    verifiers either way.
+    verifiers either way. --full --repair (loops/audit.py) also repairs
+    rejections and follows the target's updated citations.
   * repair (loops/repair.py) is addressed to one refutation file by its
     path. It re-verifies the lemma with the refutation's justification as
     input, deleting the file when the proof is accepted; a rejected proof
@@ -103,7 +105,7 @@ from . import flags
 from .. import llm
 from ..core import migrate, prune, startup, status, streams
 from ..export import command as export_command
-from ..loops import repair, verify
+from ..loops import audit, repair, verify
 from ..loops.reasoning import _context_length_message, terminal_message
 from ..axioms import AxiomsError
 from ..axioms import command as axioms_cmd
@@ -144,9 +146,30 @@ def _add_backend_flags(sp: argparse.ArgumentParser, help_for: str) -> None:
 
 
 # The settings keys proofs verify takes a flag for: its verifiers' tool
-# use and model calls (proofs repair adds its re-proof's prover rounds).
+# use and model calls. Repair and verify --full --repair add prover rounds.
 _VERIFY_SETTINGS = tuple(k for k in settings_mod.KEYS
                          if k.startswith(("tools.", "llm.")))
+_REPROOF_SETTINGS = ("run.max_proof_attempts", "run.max_model_errors",
+                     "run.max_new_lemmas", "run.split_after_overflows")
+_REPROOF_OPTIONS = ("lemmas_all", "my_lemmas", "strategy", "tool_mode", "window_size")
+
+
+def _add_reproof_flags(parser: argparse.ArgumentParser, *, optional: bool = False) -> None:
+    group = (parser.add_argument_group("Re-proving lemmas (requires --full --repair)")
+             if optional else parser)
+    flags.add_lemma_window_flags(group)
+    flags.add_tool_flags(group)
+    flags.add_settings_flags(group, _REPROOF_SETTINGS)
+    if optional:
+        # Distinguish explicit flags from the repair defaults for validation.
+        parser.set_defaults(**dict.fromkeys(_REPROOF_OPTIONS))
+
+
+def _reproof_options(args: argparse.Namespace) -> dict:
+    """Pass explicit overrides; both entry points use the repair defaults."""
+    return {name: getattr(args, name) for name in _REPROOF_OPTIONS
+            if getattr(args, name) is not None}
+
 
 _DIR_HELP = (
     "The conjecture directory: a NAME under the workspace root's "
@@ -195,8 +218,8 @@ def _add_parallel_flags(sp: argparse.ArgumentParser, walk: str) -> None:
         dest="parallel_lemmas",
         help=(
             f"Work on up to N lemmas at once ({walk}). A lemma starts only "
-            f"once every lemma it cites in the walk is settled, and none is "
-            f"worked on twice, so the result does not depend on N. Up to "
+            f"once every lemma it cites in the walk is settled. Two workers "
+            f"never work on the same lemma at once. Up to "
             f"N x V verifier calls may be in flight with "
             f"--parallel-verifiers V. Default: 1, one after another, cited "
             f"lemmas first."
@@ -436,10 +459,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --lemma: also verify everything the lemma cites, cited "
              "lemmas first.",
     )
+    p.add_argument(
+        "--repair", action="store_true",
+        help="With --lemma ID --full: reconsider rejected proofs, then try to "
+             "re-prove them and re-work affected dependents. Writes new proofs; "
+             "checks any new dependencies before declaring success.",
+    )
     _add_backend_flags(p, help_for="the verification")
     _add_parallel_flags(p, "with --full or --uncertified")
     _add_comments_flag(
-        p, "the verifiers of the --lemma lemma only (not the lemmas --full adds), "
+        p, "the agents checking or repairing the --lemma lemma only (not the lemmas --full adds), "
            "or of every lemma with --uncertified")
     p.add_argument(
         "--run-code",
@@ -454,6 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     flags.add_settings_file_flag(p)
     flags.add_settings_flags(p, _VERIFY_SETTINGS)
     code_setup.add_code_flags(p)
+    _add_reproof_flags(p, optional=True)
     p.set_defaults(func=_cmd_verify, parser=p)
 
     p = sub.add_parser(
@@ -512,12 +542,9 @@ def build_parser() -> argparse.ArgumentParser:
            "re-verify it, and the prover, reviser and verifiers of a "
            "re-proof; not the lemmas above it the repair re-checks. With "
            "--all, to those of every lemma")
-    flags.add_lemma_window_flags(p)
-    flags.add_tool_flags(p)
+    _add_reproof_flags(p)
     flags.add_settings_file_flag(p)
-    flags.add_settings_flags(p, ("run.max_proof_attempts", "run.max_model_errors",
-                                 "run.max_new_lemmas", "run.split_after_overflows")
-                             + _VERIFY_SETTINGS)
+    flags.add_settings_flags(p, _VERIFY_SETTINGS)
     code_setup.add_code_flags(p)
     p.set_defaults(func=_cmd_repair, parser=p)
 
@@ -777,6 +804,13 @@ def _cmd_run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.repair and (not args.full or args.uncertified):
+        parser.error("--repair requires --lemma ID --full")
+    if not args.repair:
+        settings = tuple(settings_mod.flag_dest(k) for k in _REPROOF_SETTINGS)
+        for name in _REPROOF_OPTIONS + settings:
+            if getattr(args, name) is not None:
+                parser.error(f"--{name.replace('_', '-')} requires --full --repair")
     if args.full and args.uncertified:
         parser.error("--full goes with --lemma; --uncertified already walks "
                      "from the roots up")
@@ -807,13 +841,13 @@ def _cmd_verify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         ui=ui,
         comments=args.comments,
     )
-    if args.uncertified:
+    if args.repair:
+        rc = audit.audit_entry(lemma_id=args.lemma.strip(), **_reproof_options(args), **common)
+    elif args.uncertified:
         rc = verify.verify_uncertified_entry(**common)
     else:
         rc = verify.verify_entry(lemma_id=args.lemma.strip(), full=args.full,
                                  **common)
-    # Both return the exit code: 0 accepted, 1 rejected (its refutation
-    # written), 3 no verdict (the server failed; nothing written).
     sys.exit(rc)
 
 
@@ -834,11 +868,7 @@ def _cmd_repair(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         verifiers=args.parallel_verifiers,
         settings_flags=settings_mod.flag_values(args),
         settings_file=args.settings,
-        lemmas_all=args.lemmas_all,
-        my_lemmas=args.my_lemmas,
-        tool_mode=args.tool_mode,
-        strategy=args.strategy,
-        window_size=args.window_size,
+        **_reproof_options(args),
         root=str(root),
         user_id=args.user_id,
         model_flags=flags.model_flags(args),

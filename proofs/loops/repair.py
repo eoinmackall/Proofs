@@ -15,18 +15,20 @@ needs a revised statement in turn.
 from __future__ import annotations
 
 import argparse
+import shutil
 import signal
 import threading
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .. import llm
 from ..core import merkle, refutations, resolution
 from ..core.context import Code, Context
 from ..core.refresh import walk_blocked
 from ..core.dag import (
-    LemmaChanged, RecordMissing, ReproofRefused, _dependency_order, commit_lemma_to_dag,
+    Dag, LemmaChanged, RecordMissing, ReproofRefused, _dependency_order, commit_lemma_to_dag,
     commit_reproof, dependents, describe_suspension, load_file, new_lemma_id,
     suspension_kinds,
 )
@@ -37,7 +39,7 @@ from ..validity import verdicts
 from ..workspace.settings import (
     DEFAULT_TOOL_MODE, DEFAULT_WINDOW_SIZE, REPAIR_STRATEGY,
 )
-from .prompts import REVISER_ACTIONS, _build_axiom_blocks, reviser_system
+from .prompts import REVISER_ACTIONS, _build_axiom_blocks, refutations_block, reviser_system
 from .reasoning import VERIFIER_ROLES
 from .proof import run_proof_loop
 from .schedule import DagScheduler, run_workers
@@ -80,11 +82,37 @@ def _dangling_review(dag: Any, lemma_id: str) -> str:
     )
 
 
-class _Repairer:
-    """The steps of a repair, over one verify session: the re-verification
+def execution_refutations(dag, lid: str) -> list[Path]:
+    """Current objections only a re-execution of the stored scripts can answer."""
+    h = dag.hashes.get(lid) or ""
+    return [path for path, ref in dag.refutations_for(lid)
+            if verdicts.is_execution_refutation(ref) and refutations.is_counting(ref, h)]
+
+
+@dataclass
+class RepairProof:
+    """Verified but not yet published. Keep the exact inputs to the guarded
+    commit, including only the objections this repair actually addressed."""
+
+    lid: str
+    original: Dag
+    node: dict[str, Any]
+    verified_hash: str | None
+    objections: list[tuple[Path, dict[str, Any]]]
+    reworked: bool
+    code_dir: Path | None
+    why: str = ''  # for the citers if a pending proof restates lid
+
+    def discard_scripts(self) -> None:
+        if self.code_dir is not None:
+            shutil.rmtree(self.code_dir, ignore_errors=True)
+
+
+class Repairer:
+    """The steps shared by repair and verify --full --repair: re-verification
     of a refuted lemma with its objection on the table, the re-proof of a
     rejected one, and the re-work of a lemma above one the repair could
-    prove only under a revised statement. The walk (_repair_walk) decides which lemma gets
+    prove only under a revised statement. The walk decides which lemma gets
     which, and when; every step takes the context of the thread running
     it (a worker's, with --parallel N), and holds only what the steps
     share."""
@@ -107,6 +135,8 @@ class _Repairer:
         self._prompts = self._load_prompts(ctx)
         self._proof_inputs: Optional[Dict[str, Any]] = None
         self._inputs_lock = threading.Lock()
+        # Only a full audit can discover a dependency still under review.
+        self.defer: Callable[[RepairProof], bool] | None = None
         # Under _failures_lock: each failed re-proof's report (its summary
         # and attempt notes), for the walk to log once it is over
         # (_repair_walk) — under the live block, its few lines would keep
@@ -114,12 +144,14 @@ class _Repairer:
         self._failures: List[List[str]] = []
         self._failures_lock = threading.Lock()
 
-    def take_failures(self) -> List[List[str]]:
-        """The failed re-proofs' reports so far, in the order they failed;
-        cleared."""
+    def report_failures(self, ctx) -> None:
+        """Print reports after the walk, when the live block is down."""
         with self._failures_lock:
-            out, self._failures = self._failures, []
-        return out
+            reports, self._failures = self._failures, []
+        for report in reports:
+            ctx.ui.log("", self.verbose)
+            for line in report:
+                ctx.ui.log(line, self.verbose)
 
     def _load_prompts(self, ctx) -> Dict[str, str]:
         prover_sys = load_file(ctx.paths.prompt_paths["prover.md"])
@@ -179,6 +211,7 @@ class _Repairer:
         objections: List[Tuple[Path, Dict[str, Any]]],
         replaced: Optional[Dict[str, Tuple[str, str]]] = None,
         own: Optional[str] = None,
+        prior: RepairProof | None = None,
     ) -> Tuple[str, Optional[str]]:
         """The repair's re-proof of the stored lemma lid: the engine's
         prover -> verifier -> reviser rounds, the reviser with all of its
@@ -207,7 +240,11 @@ class _Repairer:
         and nothing records the new lemma as replacing it — only this walk
         knows, and re-works the lemmas citing lid against it.
 
+        In an audit, prior can be a verified but unpublished proof whose
+        own citation was restated. Re-work that proof, not the stored one.
+
         Returns ("reproved", lid); ("restated", the new lemma's id);
+        ("pending", None) if the audit took the proof for later publication;
         ("failed", None) (lid keeps its stored proof, suspended as it was:
         its refutation counting, or what it cites); or ("changed", None)
         (the lemma changed from outside before the commit: nothing
@@ -228,8 +265,10 @@ class _Repairer:
         if refusal is not None:
             ctx.ui.log(f"Not re-proving: {refusal}", verbose)
             return "failed", None
+        if prior is not None:
+            node = prior.node
         try:
-            stored_proof = dag.proof(lid)
+            previous_proof = node['proof'] if prior else dag.proof(lid)
         except RecordMissing:
             # A prune or a pull took the version away since the refresh.
             ctx.ui.log(f"{lid} changed from outside during the walk; not "
@@ -242,9 +281,7 @@ class _Repairer:
         # or not: another process can re-verify the lemma while it is
         # being re-proved, lifting the suspension of what stands on it,
         # and a proof citing one of those would close a cycle.
-        # commit_reproof checks again under the lock. Everything it cites
-        # in the walk is settled before it starts (_repair_walk), so
-        # nothing it could cite is about to change under it.
+        # commit_reproof checks again under the lock.
         initial: Optional[Dict[str, Any]] = None
         fresh_target: Optional[Dict[str, Any]] = None
         opening: Optional[Dict[str, Any]] = None
@@ -256,7 +293,7 @@ class _Repairer:
                 # The stored proof and the rejection's justification are
                 # what the prover is shown first, as after any rejected
                 # proof the reviser has not yet answered.
-                "prev_attempt": stored_proof,
+                "prev_attempt": previous_proof,
                 "prev_kind": "proof",
                 "prev_statement": statement,
                 "review": justification or "",
@@ -271,7 +308,7 @@ class _Repairer:
             if own:
                 review += "\n\n" + own
             opening = {
-                "proof": stored_proof,
+                "proof": previous_proof,
                 "review": review,
                 # The reviser is shown in full what the proof cites still
                 # and what replaced the rest.
@@ -279,50 +316,44 @@ class _Repairer:
                           if str(c) not in replaced] + new_ids,
             }
 
-        def on_proof(
-            _proof_lid: str, proof_node: Dict[str, Any],
-            verified_hash: Optional[str],
-        ) -> str:
-            with _commit_section(ctx):
-                if _same_statement(proof_node.get("statement"), statement):
-                    commit_reproof(ctx, lid, proof_node, verified_hash, verbose,
-                                   original=dag, objections=objections)
-                    return lid
-                # A revised or new statement: a new lemma, lid as it was.
-                new_id = new_lemma_id(ctx)
-                commit_lemma_to_dag(ctx, new_id, proof_node, verified_hash,
-                                    verbose, restates=lid, original=dag)
-                return new_id
+        def objections_for(snapshot: Dag, h: str) -> str:
+            # A repeated argument gets its objections back, not a different
+            # proof (even a paraphrase). Use the verifier round's snapshot,
+            # without expanding the set this repair may dismiss at commit.
+            matching = [(path, ref) for path, ref in snapshot.refutations_for(lid)
+                        if refutations.is_counting(ref, h)]
+            return refutations_block(matching, h)
 
-        try:
-            result = run_proof_loop(
-                ctx,
-                verbose=verbose,
-                conjecture=self.conjecture_text,
-                prover_sys=inputs["prover_sys"],
-                reviser_sys=inputs["reviser_sys"],
-                axiom_block=inputs["axiom_block"],
-                reviser_axiom_block=inputs["reviser_axiom_block"],
-                axioms=inputs["axioms"],
-                verifier_sys=self.verifier_sys,
-                axiom_ids=inputs["axiom_ids"],
-                initial=initial,
-                fresh_target=fresh_target,
-                on_round=lambda state: None,
-                on_proof=on_proof,
-                get_dag=ctx.refresh,
-                toggle_hotkey=lambda: None,
-                never_cite=lambda d: dependents(d, [lid]) | {lid},
-                opening=opening,
-            )
-        except LemmaChanged as e:
-            ctx.ui.log(f"{e}; skipped.", verbose)
-            return "changed", None
-        except ReproofRefused as e:
-            ctx.ui.log(f"{e}.", verbose)
-            return "failed", None
-        if not result["proved"]:
-            # Logged after the walk (take_failures); the caller's own line
+        proof: RepairProof | None = None
+
+        def on_proof(_proof_lid: str, proof_node: dict[str, Any], verified_hash: str | None) -> None:
+            nonlocal proof
+            proof = RepairProof(lid, dag, proof_node, verified_hash, objections,
+                                replaced is not None, ctx.loop.code_dir)
+
+        result = run_proof_loop(
+            ctx,
+            verbose=verbose,
+            conjecture=self.conjecture_text,
+            prover_sys=inputs["prover_sys"],
+            reviser_sys=inputs["reviser_sys"],
+            axiom_block=inputs["axiom_block"],
+            reviser_axiom_block=inputs["reviser_axiom_block"],
+            axioms=inputs["axioms"],
+            verifier_sys=self.verifier_sys,
+            axiom_ids=inputs["axiom_ids"],
+            initial=initial,
+            fresh_target=fresh_target,
+            on_round=lambda state: None,
+            on_proof=on_proof,
+            get_dag=ctx.refresh,
+            toggle_hotkey=lambda: None,
+            never_cite=lambda d: dependents(d, [lid]) | {lid},
+            objections_for=objections_for,
+            opening=opening,
+        )
+        if proof is None:
+            # Logged after the walk (report_failures); the caller's own line
             # says the repair failed as it happens.
             report = [
                 f"{lid} could not be re-proved in {result['rounds']} prover "
@@ -339,14 +370,39 @@ class _Repairer:
             with self._failures_lock:
                 self._failures.append(report)
             return "failed", None
-        committed = str(result.get("committed_id") or lid)
+        if self.defer is not None and self.defer(proof):
+            return 'pending', None
+        return self.publish(ctx, proof)
+
+    def publish(self, ctx, proof: RepairProof) -> tuple[str, str | None]:
+        """The same locked validation and publication, immediate or deferred."""
+        lid, dag, node = proof.lid, proof.original, proof.node
+        verbose = self.verbose
+        try:
+            with _commit_section(ctx):
+                if _same_statement(node['statement'], dag.lemmas[lid]['statement']):
+                    commit_reproof(ctx, lid, node, proof.verified_hash, verbose,
+                                   original=dag, objections=proof.objections)
+                    committed = lid
+                else:
+                    committed = new_lemma_id(ctx)
+                    commit_lemma_to_dag(ctx, committed, node, proof.verified_hash,
+                                        verbose, restates=lid, original=dag)
+        except LemmaChanged as e:
+            ctx.ui.log(f"{e}; skipped.", verbose)
+            return "changed", None
+        except ReproofRefused as e:
+            ctx.ui.log(f"{e}.", verbose)
+            return "failed", None
+        finally:
+            proof.discard_scripts()
+        ctx.status(event=f"committed {committed}")
         if committed != lid:
             ctx.ui.log(
                 f"{lid} could not be proved as it stands; a revised statement "
                 f"was proved and committed as the new lemma {committed}. "
                 f"{lid} stays as it was"
-                + (", its refutations counting." if replaced is None
-                   else ", suspended."),
+                + (", suspended." if proof.reworked else ", its refutations counting."),
                 verbose,
             )
             return "restated", committed
@@ -371,7 +427,8 @@ class _Repairer:
 
         Returns (outcome, new id, why): outcome "accepted" (the
         re-verification accepted it), "reproved", "restated" (a revised
-        statement was proved, as the new lemma new id), "failed" (it could
+        statement was proved, as the new lemma new id), "pending" (the
+        audit will publish it once its citations settle), "failed" (it could
         not be re-proved, or its hash could not be computed), "refused" (a
         fork), "no_verdict" (a verifier gave none: nothing was written for
         it) or "changed" (it changed from outside during the walk: skipped,
@@ -480,6 +537,20 @@ class _Repairer:
         )
         return self.reprove(ctx, lid, None, list(objections),
                             replaced=replaced, own=own)
+
+    def rework_dependent(
+        self, ctx, lid: str, replaced: dict[str, tuple[str, str]],
+    ) -> tuple[str, str | None, str]:
+        """A citer with no objection of its own. As in repair(), explain a
+        restatement to the next citer if the climb must continue."""
+        outcome, new_id = self.rework(ctx, lid, replaced)
+        why = ""
+        if outcome in ("restated", "pending"):
+            why = (f"its proof cites {', '.join(sorted(replaced))}, which no "
+                   f"longer {'stands' if len(replaced) == 1 else 'stand'}, and "
+                   f"it could not be proved as it stands with what was "
+                   f"proved in {'its' if len(replaced) == 1 else 'their'} place.")
+        return outcome, new_id, why
 
     def repair_reworked(
         self, ctx, lid: str, replaced: Dict[str, Tuple[str, str]],
@@ -601,7 +672,7 @@ def _citers_closure(dag: Any, start: Set[str], exempt: Set[str]) -> Set[str]:
 
 
 def _repair_walk(
-    ctx, repairer: _Repairer, seeds: Set[str], *, parallel: int,
+    ctx, repairer: Repairer, seeds: Set[str], *, parallel: int,
     verbose: bool, by_execution: Set[str], counts: Counter,
     exempt: Set[str] = frozenset(),
     restated: Optional[Dict[str, str]] = None,
@@ -610,9 +681,9 @@ def _repair_walk(
     it, as one walk (loops/schedule.py): the work set is seeds and all
     their transitive dependents, each lemma handed out once, and only when
     every lemma it cites in the set is settled — up to parallel
-    (--parallel) at once. A seed is repaired (_Repairer.repair). A lemma
+    (--parallel) at once. A seed is repaired (Repairer.repair). A lemma
     that cites one this walk proved only under a revised statement is
-    re-worked (_Repairer.rework) against the new lemmas instead — a seed
+    re-worked (Repairer.rework) against the new lemmas instead — a seed
     among them, its own refutation on the table too; any other lemma above
     keeps its certificate, which covers the statements it cites, and no
     statement changes under an id. So a lemma citing two refuted ones is
@@ -714,7 +785,7 @@ def _repair_walk(
 
     def work(wctx, lid: str) -> None:
         seed = lid in seeds
-        dag = wctx.dag      # before walk_blocked: see _Repairer.repair
+        dag = wctx.dag      # before walk_blocked: see Repairer.repair
         current = dag.lemmas.get(lid)
         if current is None or walk_blocked(wctx, dag, lid):
             # Changed from outside during the walk: skipped, and what
@@ -760,7 +831,6 @@ def _repair_walk(
                 counts["dep_current"] += 1
                 settled_ok.add(lid)
                 return
-        why = ""
         if seed and not mine:
             if total > 1:
                 wctx.ui.log(f"\n[{n:,}/{total:,}] Repairing {lid}", verbose)
@@ -776,13 +846,7 @@ def _repair_walk(
                 wctx, lid, mine, lid in by_execution)
             key = outcome
         else:
-            outcome, new_id = repairer.rework(wctx, lid, mine)
-            if outcome == "restated":
-                why = (f"its proof cites {', '.join(sorted(mine))}, which no "
-                       f"longer {'stands' if len(mine) == 1 else 'stand'}, and "
-                       f"it could not be proved as it stands with what was "
-                       f"proved in {'its' if len(mine) == 1 else 'their'} "
-                       f"place.")
+            outcome, new_id, why = repairer.rework_dependent(wctx, lid, mine)
             key = {"reproved": "dep_reproved", "restated": "dep_restated",
                    "failed": "dep_failed", "changed": "dep_changed"}[outcome]
         after = wctx.dag
@@ -882,13 +946,7 @@ def _repair_walk(
                 )
     finally:
         counts["unreached_deps"] = len(work_set) - total - reached[0]
-        # After the walk, with the live block down: logged under it, a
-        # report's notes would push its summary out of the few lines the
-        # block shows.
-        for report in repairer.take_failures():
-            ctx.ui.log("", verbose)
-            for line in report:
-                ctx.ui.log(line, verbose)
+        repairer.report_failures(ctx)
 
 
 def _incomplete_walk(counts: Counter) -> bool:
@@ -917,7 +975,7 @@ def _dependents_line(counts: Counter) -> str:
     return ("Of the lemmas above: " + "; ".join(parts) + ".") if parts else ""
 
 
-def _guarded(ctx, verbose: bool, body) -> int:
+def guarded_repair(ctx, verbose: bool, body) -> int:
     """Run body() with the repair's Ctrl-C handling: a KeyboardInterrupt,
     except while a re-proof is committed and certified, which waits for
     both. (With --parallel N the workers' own handling takes over while
@@ -930,8 +988,8 @@ def _guarded(ctx, verbose: bool, body) -> int:
         return body()
     except KeyboardInterrupt:
         ctx.ui.log(
-            "\nInterrupted; the lemmas already repaired stand, and the "
-            "rest keep the proofs they had, suspended.",
+            "\nInterrupted; completed checks and repairs stand. "
+            "Unresolved refutations remain on file.",
             verbose,
         )
         return 130
@@ -940,7 +998,7 @@ def _guarded(ctx, verbose: bool, body) -> int:
         ctx.run.deferred_interrupt = None
 
 
-def _session(
+def repair_session(
     ctx, *, root: Path, user_id: str, model_flags: "llm.Flags",
     verbose: bool, parser: argparse.ArgumentParser, lemmas_all: Optional[int],
     my_lemmas: Optional[int], tool_mode: str, strategy: Tuple[str, float],
@@ -1053,7 +1111,7 @@ def repair_entry(
     re-proof's rounds — and the first rejection ends the check.
     """
     ctx = Context(user=user_id, code=code if code is not None else Code())
-    _session(
+    repair_session(
         ctx, root=Path(root), user_id=user_id, model_flags=model_flags,
         verbose=verbose,
         parser=parser, lemmas_all=lemmas_all, my_lemmas=my_lemmas,
@@ -1079,11 +1137,7 @@ def repair_entry(
     # reproduce, a fact no reading can answer. The re-verification re-runs
     # the lemma's scripts too, so only a re-execution that reproduces
     # dismisses it. A dangling lemma is re-proved without one.
-    h = dag.hashes.get(lemma_id) or ""
-    by_execution = [
-        path for path, ref in dag.refutations_for(lemma_id)
-        if verdicts.is_execution_refutation(ref) and refutations.is_counting(ref, h)
-    ]
+    by_execution = execution_refutations(dag, lemma_id)
     if by_execution and not dangling and ctx.code.runner is None:
         parser.error(
             f"{lemma_id} has a refutation written by a re-execution of its "
@@ -1110,7 +1164,7 @@ def repair_entry(
             f"certificate and lifts the suspension.",
             verbose,
         )
-    repairer = _Repairer(ctx, verbose, parser)
+    repairer = Repairer(ctx, verbose, parser)
     counts: Counter = Counter()
     restated: Dict[str, str] = {}
 
@@ -1163,7 +1217,7 @@ def repair_entry(
             return 1
         return EXIT_NO_VERDICT if _incomplete_walk(counts) else 0
 
-    return _guarded(ctx, verbose, body)
+    return guarded_repair(ctx, verbose, body)
 
 
 def repair_all_entry(
@@ -1229,7 +1283,7 @@ def repair_all_entry(
     once, as in proofs repair.
     """
     ctx = Context(user=user_id, code=code if code is not None else Code())
-    _session(
+    repair_session(
         ctx, root=Path(root), user_id=user_id, model_flags=model_flags,
         verbose=verbose,
         parser=parser, lemmas_all=lemmas_all, my_lemmas=my_lemmas,
@@ -1268,7 +1322,7 @@ def repair_all_entry(
     total = len(seeds)
     what = ("refuted or dangling lemma(s)" if dangling and kinds["dangling"]
             else "refuted lemma(s)")
-    repairer = _Repairer(ctx, verbose, parser)
+    repairer = Repairer(ctx, verbose, parser)
     counts: Counter = Counter()
     if dangling and kinds["dangling"]:
         ctx.ui.log(
@@ -1329,4 +1383,4 @@ def repair_all_entry(
             return 1
         return EXIT_NO_VERDICT if _incomplete_walk(counts) else 0
 
-    return _guarded(ctx, verbose, body)
+    return guarded_repair(ctx, verbose, body)

@@ -35,25 +35,16 @@ def _review_one(ctx, dag: Dag, check: Check, checkpoint: Callable[[], None],
     lid = check["lemma_id"]
     on_file = dag.refutations_for(lid)
     objections = {path.name: ref for path, ref in on_file}
-    if objections != check.get("objections", {}):
-        check["verdicts"] = []  # agents must have read the same objections
-    check["objections"] = objections
+    # Only reuse verdicts from agents that read the same objections.
+    prior = check["verdicts"] if objections == check.get("objections", {}) else []
     steps = set(verifier_steps(dag.lemmas[lid]))
-    # A verifier's call that fails over (--with-fallback) restarts the
-    # check on the fallback: the verdicts the verifiers' own model gave no
-    # longer match the model in use, and are dropped by the filter below,
-    # so their verifiers run again there. The pins go when the check does.
+    # Keep this attempt's verdicts local until flush. Otherwise a later
+    # checkpoint would include an inconclusive check's partial verdicts.
+    kept = [v for v in prior if v["decision"] == "accept"
+            and v["hash"] == check["hash"]
+            and _same_model(ctx, VERIFIER_ROLE, v["model"], v["requested"])]
     with pinned(ctx, {}):
         while True:
-            kept = [v for v in check["verdicts"] if v["decision"] == "accept"
-                    and v["hash"] == check["hash"]
-                    and _same_model(ctx, VERIFIER_ROLE, v["model"], v["requested"])]
-            check["verdicts"] = kept
-
-            # Each verdict is recorded in a commit section of its own (no
-            # Ctrl-C half-way through), and the check's verdicts saved
-            # together, in one checkpoint write, when review_stored ends
-            # (flush, in a section of its own as well).
             def progress(agent: str, decision: str, why: str,
                          kept: list = kept) -> None:
                 with _commit_section(ctx):
@@ -66,17 +57,19 @@ def _review_one(ctx, dag: Dag, check: Check, checkpoint: Callable[[], None],
                     elif steps <= {v["agent"] for v in kept}:
                         check.update(outcome="accepted", model=model)
 
-            def flush() -> None:
+            def flush(kept: list = kept) -> None:
                 with _commit_section(ctx):
+                    check.update(verdicts=kept, objections=objections)
                     checkpoint()
 
             try:
                 return review_stored(
                     ctx, dag, dag.axioms, lid, conjecture, verifier_sys, verbose, on_file,
                     accepted=[v["agent"] for v in kept], on_verdict=progress,
-                    on_flush=flush, should_stop=interrupted,
+                    on_flush=flush, citation_recheck=True, should_stop=interrupted,
                 )
             except VerifierFailover as e:
+                kept = []  # rerun every step on the fallback model
                 ctx.ui.log(
                     f"  A verifier's model cannot serve the check of {lid} "
                     f"({e.why}); running it again on the fallback, "
@@ -90,7 +83,7 @@ def run_checks(ctx, state: dict[str, Any], save: Callable[[dict[str, Any]], None
                node: Mapping[str, Any], parent_hash: Optional[str], conjecture: str,
                verifier_sys: Mapping[str, str], verbose: bool,
                should_stop: Optional[Callable[[], bool]]) -> bool:
-    """Return True to commit, False to pause without losing this stage.
+    """Return True to commit, False only if the run asked us to stop.
     Sample against one snapshot, check the latest suspension before each
     review (a refresh: another process may have refuted or pruned a
     citation while the parent was verified). No DAG lock is held across a
@@ -149,10 +142,12 @@ def run_checks(ctx, state: dict[str, Any], save: Callable[[dict[str, Any]], None
         if outcome == "rejected":
             break  # including a rejection received while the run was stopping
         if outcome == "no_verdict":
+            if should_stop and should_stop():
+                return False  # interrupted, not skipped: resume the unfinished steps
             if suspended(ctx.dag):
                 break
-            ctx.ui.log(f"Citation {lid} is still pending ({why}); resume this run to retry.")
-            return False
+            ctx.ui.log(f"Skipping inconclusive recheck of citation {lid} "
+                       f"(no certificate or refutation written): {why}", verbose)
         i += 1
     return True
 

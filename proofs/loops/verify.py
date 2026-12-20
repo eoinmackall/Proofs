@@ -25,7 +25,7 @@ from ..validity import verdicts
 from ..validity.steps import VERIFIER_AGENTS, role_of, verifier_steps
 from ..workspace import layout as workspace
 from ..workspace import settings as settings_mod
-from .prompts import check_comments_block, computations_block, verifier_context
+from .prompts import check_comments_block, computations_block, refutations_block, verifier_context
 from . import models as models_mod
 from .reasoning import (
     VERIFIER_ROLE, VERIFIER_ROLES, _recorded_model, _wait_for_server, pinned,
@@ -452,16 +452,17 @@ def review_stored(
     accepted: Collection[str] = (),
     on_verdict: Optional[Callable[[str, str, str], None]] = None,
     on_flush: Optional[Callable[[], None]] = None,
+    citation_recheck: bool = False,
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> Tuple[str, Optional[str]]:
     """Read one stored proof on a fixed snapshot. No evidence is written or
     dismissed here. A citation audit can checkpoint each completed agent and
     supply its already-accepted agents on resume. Never re-executes scripts.
 
-    on_flush, when given, saves what on_verdict recorded, once, when the
-    check ends however it ends (before this returns or raises): one
-    checkpoint write per check, not one per verdict. Without it,
-    on_verdict saves each verdict itself."""
+    on_flush saves the batch of verdicts once on completion or interruption,
+    including exceptions. In citation_recheck mode we retry outages and
+    leave the reporting of an inconclusive check to the caller, without
+    flushing that attempt. should_stop only requests interruption."""
     node = dag.lemmas[lemma_id]
     h = dag.hash(lemma_id)
     cited_lemmas = [str(c) for c in node.get("cited_lemmas", [])]
@@ -469,35 +470,11 @@ def review_stored(
     statement = str(node.get("statement") or "")
     proof = dag.proof(lemma_id)
 
-    notes = [
-        {
-            "verifier": str(ref.get("verifier") or ""),
-            "model": str(ref.get("model") or ""),
-            "date": str(ref.get("date") or ""),
-            "verdict": str(ref.get("verdict") or ""),
-            "hash": str(ref.get("hash") or ""),
-            "hash_matches_current": refutations.is_counting(ref, h),
-            "justification": str(ref.get("justification") or ""),
-        }
-        for _path, ref in on_file
-    ]
-    refutation_block = ""
-    if notes:
-        refutation_block = (
-            "Known refutations (rejections of this lemma on record, oldest "
-            "first; each carries the verifier's justification. A hash that "
-            "no longer matches the lemma's is an objection to an earlier "
-            "version of it, kept so the objection is not lost when the "
-            "lemma changes; one that still matches is an objection to the "
-            "proof as it stands):\n"
-            f"{json.dumps(notes, indent=2)}\n\n"
-        )
-
     verifier_user = (
         "Cited results (statements of exactly the lemmas and axioms "
         "the proof declares it used):\n"
         f"{json.dumps(verifier_context(dag, cited_lemmas, cited_axioms, axioms), indent=2)}\n\n"
-        f"{refutation_block}"
+        f"{refutations_block(on_file, h)}"
         f"{check_comments_block(ctx, lemma_id)}"
         "Target lemma:\n"
         f"{json.dumps({'id': lemma_id, 'statement': statement}, indent=2)}\n\n"
@@ -508,19 +485,18 @@ def review_stored(
     ctx.status(lemma=lemma_id, attempt="")
     prompts = {agent: verifier_prompt(ctx, verifier_sys, agent) for agent in steps}
 
+    def interrupted() -> bool:
+        return should_stop is not None and should_stop()
+
     def run_step(step_ctx, agent: str) -> Tuple[str, str]:
-        """One verifier. A citation recheck (should_stop given) waits out an
-        unreachable server and retries, as the proof loop's verifiers do: an
-        outage is not a missing verdict, and must not pause a long run. It
-        gives up only when should_stop fires during the wait, and the
-        UNAVAILABLE it then returns counts as no verdict. proofs verify
-        (no should_stop) reports an outage at once, as before."""
+        """A citation recheck waits out an unreachable server and retries
+        unless interrupted. proofs verify reports an outage at once."""
         role = role_of(agent)
         while True:
             decision, justification = _run_verifier(
                 step_ctx, role, prompts[agent], verifier_user, verbose,
             )
-            if decision != verdicts.UNAVAILABLE or should_stop is None:
+            if decision != verdicts.UNAVAILABLE or not citation_recheck:
                 return decision, justification
             step_ctx.ui.log(
                 f"Verifier {steps.index(agent) + 1}/{len(steps)} ({role}): "
@@ -529,7 +505,7 @@ def review_stored(
             )
             if not _wait_for_server(
                 step_ctx, role,
-                lambda: stopping(step_ctx) or should_stop(), verbose,
+                lambda: stopping(step_ctx) or interrupted(), verbose,
             ):
                 return decision, justification
 
@@ -574,8 +550,11 @@ def review_stored(
                 if kind == verdicts.NOTHING and missing is None:
                     missing = (step, role, justification)
                     results.drain()
-                elif should_stop and should_stop() and completed < len(remaining):
+                elif completed < len(remaining) and interrupted():
                     results.drain()
+            # Only after draining: a concurrent rejection still needs saving.
+            if missing is not None and citation_recheck and not interrupted():
+                unsaved = False
         finally:
             if unsaved:
                 on_flush()
@@ -584,12 +563,13 @@ def review_stored(
     if missing is not None:
         step, role, justification = missing
         ctx.status(event=f"verifier {step}/{len(steps)} gave no verdict")
-        ctx.ui.log(
-            f"No verdict on {lemma_id} from {role}; no refutation is "
-            f"written and nothing is certified. Re-run once the server "
-            f"is answering.",
-            verbose,
-        )
+        if not citation_recheck:  # proofs run logs the reason beside the skipped citation
+            ctx.ui.log(
+                f"No verdict on {lemma_id} from {role}; no refutation is "
+                f"written and nothing is certified. Re-run once the server "
+                f"is answering.",
+                verbose,
+            )
         return "no_verdict", justification
     return "accepted", None
 

@@ -514,7 +514,8 @@ retrying a call that cannot succeed.
 
 Each model the command uses — the routes of the roles it calls (`proofs
 library update` the librarian's, `proofs verify` the verifiers', `proofs repair`
-those and the prover's and reviser's, `proofs run` every role's), the
+and `proofs verify --full --repair` those and the prover's and reviser's,
+`proofs run` every role's), the
 stages' routes and the fallback — is probed once at startup, before any
 work, and any one that fails its check (above), or whose key variable is
 unset, stops the command there. A model only other roles use is neither
@@ -585,6 +586,7 @@ One command, twelve subcommands:
 | `proofs library remove DIR NAME...` | `DIR`, source names | Takes sources whose file has been deleted out of the library (a deleted file's source otherwise stays). |
 | `proofs library status DIR` | `DIR` | The index's size, and what has changed in `references/` since it was built. |
 | `proofs verify DIR --lemma ID [--full]` | a conjecture, a lemma id | Verifies the lemma; with `--full`, what it cites too, cited lemmas first. With `--tools ... --run-code`, re-executes the lemma's [computations](#code-tools-sage-python) first, after asking. |
+| `proofs verify DIR --lemma ID --full --repair` | a conjecture, a lemma id | Checks the entire proof, reconsidering rejections and writing new proofs if needed. Checks new dependencies too. |
 | `proofs verify DIR --uncertified` | a conjecture | Verifies every [suspended](#suspension) lemma that lacks only a certificate, cited lemmas first. |
 | `proofs repair DIR --lemma ID` | a conjecture, a lemma id | Repairs the lemma: re-verifies it, and re-proves it if rejected; re-proves it straight away if its proof cites a lemma or axiom that is not there. |
 | `proofs repair DIR --all [--dangling]` | a conjecture | Repairs every refuted lemma, cited lemmas first, each at most once; with `--dangling`, also re-proves every lemma citing what is not there. |
@@ -753,7 +755,7 @@ server options.
 | `--max-model-errors N` | `run.max_model_errors`, 3 | Unusable prover replies in a row (unreadable, empty, bad citations or script references) one round may have before the lemma is given up for the pass. Each is sent back to the prover, with what was wrong, to correct; none counts as a round. Also taken by `proofs repair`. |
 | `--max-new-lemmas N` | `run.max_new_lemmas`, 3 | How many times the reviser may replace a loop's lemma with a new one, each replacement restarting the prover rounds; `0` never. Also taken by `proofs repair`. |
 | `--max-rejected-lemmas N` | `run.max_rejected_lemmas`, 4 | How many of the most recently rejected lemmas — ones that went through every prover round without being proved — the planning agents are shown, by statement only. `0` shows none. |
-| `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which does not take `--max-proof-attempts`). |
+| `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which takes `--max-proof-attempts` only with `--full --repair`). |
 | `--strategy NAME[,DIAL]` | `none` for run; `recent` for repair | Supplement the planning window with `none`, `recent`, `random,BETA`, `depth,JITTER`, `breadth`, `relevance` or `popular`. See [The lemma window and tools](#the-lemma-window-and-tools). Also taken by `proofs repair`. |
 | `--window-size N` | 30 | Supplementary lemma window size; `recent` shows at most ⌊N/2⌋ from each of `--lemmas-all` and `--my-lemmas`. `-1` shows all. Also taken by `proofs repair`. |
 | `--lemmas-all N` | ⌊`--window-size`/2⌋ | `--strategy recent`: how many of the most recently proved lemmas (anyone's) the agents see. `-1` shows all. Also taken by `proofs repair`. |
@@ -1294,11 +1296,17 @@ refutes the **cited** lemma. The new proof is still certified and committed,
 but suspension propagates to it and all other dependents. If any direct citation
 has already become suspended, remaining checks are skipped. Completed outcomes
 are published with the commit; recovery reconciles any completed checks
-left in the checkpoint before deciding whether the run is settled. A missing verdict pauses the run: resume to
-retry the missing step, without rerolling the selection. The checkpoint keeps
-check IDs and finished steps; matching IDs on certificates and refutations
-prevent counting a check twice after an interruption. Counts are derived in
-memory from certificate records, including compacted counts. A full check of
+left in the checkpoint before deciding whether the run is settled.
+
+If a verifier gives no verdict (for example, it runs out of tokens), the run
+logs the reason and continues with the next citation. The inconclusive check
+writes no certificate or refutation and leaves existing certificates intact.
+The attempt leaves the checkpoint unchanged, so resuming before the new
+proof is committed may repeat the check. An unreachable server is still
+retried. The checkpoint keeps the original selection and progress on
+interrupted checks; matching IDs on certificates and refutations prevent
+counting a check twice after an interruption. Counts are derived in memory
+from certificate records, including compacted counts. A full check of
 a settling proof's dependencies remains an explicit `proofs verify DIR --lemma ID --full`.
 
 ### Refutations
@@ -1356,6 +1364,35 @@ first three kinds hold, as far as the proofs allow.
   lemma was accepted, 1 means one was rejected, and 3 means a verifier gave
   no verdict (the server failed). Nothing is written in that last case, so
   an outage never suspends anything.
+- **`proofs verify DIR --lemma ID --full --repair`** checks the same proof but
+  **can write new proofs**. For a final audit, name the lemma that settles
+  the conjecture. For example, with your usual model settings:
+
+  ```bash
+  proofs verify parity --lemma alice/3f9a2c1b4d5e6f70/7d1e90 --full --repair \
+      --parallel 4 --parallel-verifiers 3 --max-proof-attempts 5
+  ```
+
+  On a rejection, the verifiers reconsider the stored proof with the
+  objection in front of them. An acceptance dismisses the objection without
+  rewriting the proof. A second rejection starts the same re-proof loop as
+  `proofs repair`, with the same prover limits and lemma-window flags. If
+  only a revised statement can be proved, the audit re-works the affected
+  proofs **within the target's dependencies**, not unrelated lemmas that
+  also cite the old one. It checks any newly introduced dependencies before
+  continuing up that branch. If a repair cites another branch still under
+  review, the audit holds the verified proof until that branch settles.
+  A new proof of the same cited statement needs no repeat check of the
+  repair; a revised statement sends it back for re-work. Unchanged checks
+  are reused across scheduling passes, not across command invocations.
+
+  Exit 0 requires the **original target** and every proof it finally relies
+  on to have passed in this run and still stand. A revised statement of
+  the target is not success. An unsuccessful repair or a missing citation
+  blocks that branch; independent branches continue (exit 1). A missing
+  verdict on a stored proof stops the audit without treating it as a
+  rejection (exit 3); an outside change that invalidates the audit also
+  gives exit 3. Completed checks and repairs stay on disk.
 - **`proofs verify DIR --uncertified`** brings back, from the roots up, the
   suspended lemmas only a verification stands between and the DAG. It
   walks the uncertified lemmas in dependency order and verifies each one;
@@ -1372,8 +1409,13 @@ first three kinds hold, as far as the proofs allow.
   refutations are dismissed and the repair stops.
   Otherwise the lemma is re-proved through the same prover, verifier and
   reviser loop as `proofs run`, the prover first shown the stored proof and
-  the rejection. The reviser may keep the statement, revise it, or replace
-  it with a new lemma, but a statement never changes under an id: a proof
+  the rejection. In both `repair` and `verify --full --repair`, verifiers
+  checking a proposed proof see only objections matching its hash. Repeating
+  a rejected argument brings its objections back; changing the argument
+  leaves them behind.
+
+  The reviser may keep the statement, revise it, or replace it with a
+  new lemma, but a statement never changes under an id: a proof
   of the lemma's own statement is committed as a reproof under its id, in
   the repair's own run stream, and leaves every dependent's certificate
   valid; a proof of any other statement is committed as an ordinary new
@@ -1436,11 +1478,11 @@ first three kinds hold, as far as the proofs allow.
   and the lemmas above them in a repair); `--parallel-verifiers V` runs up
   to V of one lemma's verifier checks at once, so up to N × V verifier
   calls may be in flight. A lemma starts only once every lemma it cites in
-  the walk is settled, and none is worked on twice or by two workers at
-  once, so N changes how long a walk takes, not what it does. A stop — a
-  rejection under `--full`, a missing verdict — starts nothing new and lets
-  the lemmas in flight finish; Ctrl-C abandons them (a commit in progress
-  finishes first). With N > 1 each worker has a row on the
+  the walk is settled. Two workers never work on the same lemma at once.
+  A stop — a rejection under `--full` without `--repair`, a missing
+  verdict — starts nothing new and lets the lemmas in flight finish;
+  Ctrl-C abandons them (a commit in progress finishes first). With N > 1
+  each worker has a row on the
   [status board](#the-status-board) (`--ui plain`: its log lines are
   prefixed with its name, `[worker-2]`), and `--run-code` still asks about
   one lemma's scripts at a time, with the board off while they are shown.
@@ -1746,6 +1788,7 @@ proofs/
     manual.py          # manual mode: the menu, the operator's own proof
     mode.py            # the auto/manual toggle
     verify.py, repair.py  # proofs verify, proofs repair
+    audit.py              # proofs verify --full --repair
   validity/            # the rules of verification: plain data in, decisions out
     steps.py           # what verification consists of
     verdicts.py        # reading a verdict, what it records, the re-execution policy
@@ -2081,7 +2124,8 @@ The same file holds the [code limits](#limits) (`code.*`) and the
 is refused. An API key is never read from it (name an environment variable
 with `api_key_env`), so a settings file holds no secret of its own. `proofs run`
 takes them all; `proofs verify` takes the `tools.*` and `llm.*` ones, and
-`proofs repair` those, `--max-proof-attempts`, `--max-model-errors` and `--max-new-lemmas`.
+`proofs repair` and `proofs verify --full --repair` those, `--max-proof-attempts`,
+`--max-model-errors`, `--max-new-lemmas` and `--split-after-overflows`.
 The integer settings take `-1` for no limit unless noted below, except for
 `run.max_rejected_lemmas`, `run.checkpoint_interval` and `llm.connect_timeout`,
 which do not take `-1`. Unlimited tool rounds are still bounded by the context window.

@@ -4,10 +4,10 @@ A walk over part of the DAG — verify --full's citation closure, verify
 --uncertified's suspended lemmas, a repair's refuted lemmas and everything
 above them — is one work set, each lemma of which is handed out once
 (DagScheduler), and only when every lemma it cites in the set is settled.
-So no lemma is ever worked on twice or by two workers at once, however
-many paths lead up to it, and a lemma is checked against the final
-statements of what it cites, never against one a sibling is about to
-revise. Within a lemma, --parallel-verifiers fans its verifier checks out
+So no lemma is handed out twice per pass or to two workers at once,
+however many paths lead up to it. If a repair changes what a proof cites,
+verify --full --repair can supply a new schedule after all workers drain.
+Within a lemma, --parallel-verifiers fans its verifier checks out
 (verifiers.fan_out) as before: up to N x V verifier calls in flight.
 
 The order is the work set's dependency order (core.dag._dependency_order),
@@ -136,6 +136,7 @@ def run_workers(
     ctx, sched: DagScheduler, work: Callable[[Any, str], None],
     workers: int, verbose: bool, *, dependents_of_changed: bool = False,
     known_blocked: frozenset = frozenset(),
+    next_pass: Callable[[], DagScheduler | None] | None = None,
 ) -> Set[str]:
     """work(wctx, lid) for every lemma sched hands out, on up to `workers`
     threads; returns once every worker is out of lemmas, with the walk's
@@ -164,6 +165,11 @@ def run_workers(
     caller logs what the walk came to — its counts, an interrupt notice —
     which the block would cut to a line each.
 
+    next_pass (verify --full --repair) may supply another fixed schedule
+    after all workers have drained and the DAG is refreshed. Keep one live
+    block and track outside changes across the entire walk, including the
+    lemmas that were already settled in an earlier pass.
+
     dependents_of_changed (verify --uncertified, repair): a lemma standing
     on one an outside change moved is skipped too (refresh.walk_blocked),
     and nothing is published resting on a lemma that became unusable
@@ -180,9 +186,9 @@ def run_workers(
                for c in (start.lemmas.get(lid) or {}).get("cited_lemmas") or ()
                if str(c) not in start.lemmas}
     ctx.run.walk_known_blocked = frozenset(known_blocked) | missing
-    workers = max(1, min(workers, len(sched)))
-    if workers > 1:
-        ctx.ui.log(f"Working on up to {workers} lemma(s) at once.", verbose)
+    limit = workers if next_pass is not None else min(workers, len(sched))
+    if limit > 1:
+        ctx.ui.log(f"Working on up to {limit} lemma(s) at once.", verbose)
     # The live block's scroll keys need a listener, which a walk has none
     # of (proofs run's hotkey listener reads them there): one for the walk,
     # as ctx.run.hotkey, so a forced exit restores the terminal from it.
@@ -197,12 +203,18 @@ def run_workers(
             own_keys = None
     ctx.ui.start()
     try:
-        if workers == 1:
-            _run_serial(ctx, sched, work)
-        else:
-            _run_parallel(ctx, sched, work, workers)
-        ctx.refresh()
-        return set(ctx.run.walk_changed)
+        while True:
+            count = max(1, min(workers, len(sched)))
+            if count == 1:
+                _run_serial(ctx, sched, work)
+            else:
+                _run_parallel(ctx, sched, work, count)
+            ctx.refresh()
+            following = next_pass() if next_pass is not None else None
+            if following is None:
+                return set(ctx.run.walk_changed)
+            sched = following
+            ctx.run.fixed_walk.update(sched.order)
     finally:
         ctx.ui.close()
         if own_keys is not None:

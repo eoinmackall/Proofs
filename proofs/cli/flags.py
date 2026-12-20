@@ -351,6 +351,8 @@ def command_line(command: str, args: argparse.Namespace, conjecture: str) -> lis
         else:
             parts.append(f"lemma {get('lemma', '').strip()}"
                          + (" and everything it cites" if get("full") else ""))
+            if get("repair"):
+                parts.append("repairing rejected proofs")
     elif command == "repair":
         if get("all"):
             parts.append("every refuted lemma"

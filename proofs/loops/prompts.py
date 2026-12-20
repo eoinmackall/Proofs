@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 from .. import tools as tools_mod
-from ..core import resolution
+from ..core import refutations, resolution
 from ..core.dag import load_file, new_lemma_id
 from ..tools.run_code import computations
 from . import strategies
@@ -246,6 +246,33 @@ def verifier_context(
         if axiom is not None:
             statements[aid] = {"statement": str(axiom.get("statement", ""))}
     return {"cited_results": statements}
+
+
+def refutations_block(on_file: Sequence[Tuple[Path, Dict[str, Any]]], h: str) -> str:
+    """The objections a verifier is shown, relative to the proof it is checking."""
+    if not on_file:
+        return ""
+    notes = [
+        {
+            "verifier": str(ref.get("verifier") or ""),
+            "model": str(ref.get("model") or ""),
+            "date": str(ref.get("date") or ""),
+            "verdict": str(ref.get("verdict") or ""),
+            "hash": str(ref.get("hash") or ""),
+            "hash_matches_current": refutations.is_counting(ref, h),
+            "justification": str(ref.get("justification") or ""),
+        }
+        for _path, ref in on_file
+    ]
+    return (
+        "Known refutations (rejections of this lemma on record, oldest "
+        "first; each carries the verifier's justification. A hash that "
+        "no longer matches the lemma's is an objection to an earlier "
+        "version of it, kept so the objection is not lost when the "
+        "lemma changes; one that still matches is an objection to the "
+        "proof as it stands):\n"
+        f"{json.dumps(notes, indent=2)}\n\n"
+    )
 
 
 def computations_block(
