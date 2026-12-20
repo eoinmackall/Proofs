@@ -11,8 +11,8 @@
     {
       file: "inv.html",
       title: "Involution",
-      stats: "563 lemmas · 634 citations · 2 contributors",
-      size: "3.1 MB",
+      stats: "633 lemmas · 772 citations · 2 contributors",
+      size: "3.5 MB",
       repo: "https://github.com/eoinmackall/Central_Simple_Algebras"
     },
     {

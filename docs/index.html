@@ -67,20 +67,17 @@
       Example graphs: export with
         proofs export NAME -o docs/examples -n NAME --format html
       and list each file in docs/examples/dags.json ({file, title, stats, size, repo}).
-      Overwriting an existing file updates the viewer in place; Prev/Next appear once
-      the manifest lists more than one graph.
+      After re-exporting, refresh stats and size in the manifest, the file:// fallback
+      in assets/showcase.js, and the first graph below. Count non-axiom nodes as
+      lemmas and all edges as citations.
     -->
-    <section id="example" class="home-section" aria-labelledby="example-title">
-      <h2 id="example-title" class="home-section-title">Real examples</h2>
-      <p class="home-section-lead">
-        Load the graph and select a node to read a lemma’s statement and its proof.
-      </p>
+    <section id="example" class="home-section" aria-label="Real examples">
 
       <div class="showcase-panel" aria-label="Example proof graph">
         <div class="showcase-bar">
           <div class="showcase-title">
             <span id="dag-viewer-title">Involution</span>
-            <span id="dag-viewer-stats" class="showcase-stats">563 lemmas · 634 citations · 2 contributors</span>
+            <span id="dag-viewer-stats" class="showcase-stats">633 lemmas · 772 citations · 2 contributors</span>
           </div>
           <div class="showcase-controls">
             <div class="dag-nav-group" role="group" aria-label="Switch example graph">
@@ -95,7 +92,7 @@
         <div class="dag-frame-wrap">
           <div id="dag-poster" class="dag-poster">
             <button id="dag-load" class="btn btn-primary" type="button">Load Interactive Graph</button>
-            <span id="dag-size" class="dag-poster-note">3.1 MB · math rendered with KaTeX</span>
+            <span id="dag-size" class="dag-poster-note">3.5 MB · math rendered with KaTeX</span>
           </div>
         </div>
 

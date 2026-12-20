@@ -821,20 +821,6 @@ body.home-page {
   max-width: 1100px;
 }
 
-.home-section-title {
-  text-align: center;
-  border-bottom: none;
-  margin: 0 0 0.5rem;
-  padding: 0;
-}
-
-.home-section-lead {
-  text-align: center;
-  color: var(--text-muted);
-  max-width: 85ch;
-  margin: 0 auto 1.25rem;
-}
-
 .home-section .showcase-panel {
   margin: 0;
 }
@@ -1076,6 +1062,64 @@ body.home-page {
 
 .tab-panel[hidden] {
   display: none;
+}
+
+.tabs-boxed {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.tabs-boxed .tab-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1.15rem;
+  background: var(--bg-abyss);
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.tabs-boxed .tab-list {
+  gap: 0.5rem;
+  margin-bottom: 0;
+  padding: 0;
+  border: none;
+}
+
+.tabs-boxed .tab-btn {
+  min-width: 4.5rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--accent-bright);
+  border-radius: var(--radius-sm);
+  font-size: inherit;
+}
+
+.tabs-boxed .tab-btn[aria-selected="false"] {
+  background: var(--bg-elevated);
+  color: var(--accent-text);
+}
+
+.tabs-boxed .tab-btn[aria-selected="false"]:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-text);
+}
+
+.tabs-boxed .tab-panel {
+  padding: 1rem 1.15rem;
+}
+
+.tabs-boxed .tab-panel > :last-child {
+  margin-bottom: 0;
+}
+
+/* Scroll long commands inside the space reserved for text, clear of Copy. */
+.tabs-boxed pre code {
+  display: block;
+  overflow-x: auto;
 }
 
 /* Callouts ----------------------------------------------------------------- */
