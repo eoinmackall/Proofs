@@ -42,6 +42,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") setOpen(false);
     });
+    document.getElementById("doc-search")?.addEventListener("focus", () => setOpen(false));
     document.querySelectorAll(".sidebar a").forEach((a) => {
       a.addEventListener("click", () => setOpen(false));
     });
@@ -49,8 +50,10 @@
 
   /* Instant Cross-Page Search --------------------------------------------- */
   function currentFile() {
+    // The deployed site drops ".html" from URLs (html_handling in wrangler.jsonc).
     const last = location.pathname.split("/").pop();
-    return last && last.endsWith(".html") ? last : "index.html";
+    if (!last) return "index.html";
+    return last.endsWith(".html") ? last : `${last}.html`;
   }
 
   // One entry per heading: its title, link, and the text up to the next heading.
@@ -78,6 +81,40 @@
     });
   }
 
+  // Browsers block fetch() between file:// pages, so when the docs are opened from
+  // disk each page is loaded in a hidden iframe and posts its own entries back.
+  const FRAME_NAME = "proofs-docs-index";
+  const fromDisk = location.protocol === "file:";
+
+  function answerIndexRequest() {
+    if (!fromDisk || window.parent === window || window.name !== FRAME_NAME) return;
+    const page = PAGES.find((p) => p.file === currentFile());
+    if (page) window.parent.postMessage({ proofsIndex: entriesFrom(document, page) }, "*");
+  }
+
+  function entriesViaFrame(page) {
+    return new Promise((resolve, reject) => {
+      const frame = document.createElement("iframe");
+      const timer = setTimeout(() => finish(reject, new Error("timed out")), 5000);
+      function finish(settle, value) {
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        frame.remove();
+        settle(value);
+      }
+      function onMessage(e) {
+        if (e.source === frame.contentWindow && e.data && Array.isArray(e.data.proofsIndex)) {
+          finish(resolve, e.data.proofsIndex);
+        }
+      }
+      window.addEventListener("message", onMessage);
+      frame.name = FRAME_NAME;
+      frame.hidden = true;
+      frame.src = page.file;
+      document.body.appendChild(frame);
+    });
+  }
+
   let indexPromise = null;
   function buildIndex() {
     if (indexPromise) return indexPromise;
@@ -86,12 +123,13 @@
       PAGES.map(async (page) => {
         if (page.file === here) return entriesFrom(document, page);
         try {
+          if (fromDisk) return await entriesViaFrame(page);
           const res = await fetch(page.file);
           if (!res.ok) throw new Error(res.status);
           const doc = new DOMParser().parseFromString(await res.text(), "text/html");
           return entriesFrom(doc, page);
         } catch {
-          // file:// or offline: still offer the page itself by name
+          // offline: still offer the page itself by name
           return [{ title: page.section, page: page.file, section: page.section,
                     titleLc: page.section.toLowerCase(), textLc: "" }];
         }
@@ -154,11 +192,11 @@
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         const first = panel.querySelector(".search-item");
-        if (first) location.href = first.getAttribute("href");
+        if (first) first.click();
       }
     });
     document.addEventListener("click", (e) => {
-      if (!panel.contains(e.target) && e.target !== input) {
+      if (e.target !== input) {
         panel.hidden = true;
       }
     });
@@ -318,6 +356,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    answerIndexRequest();
     initThemeToggle();
     initSidebar();
     initSearch();

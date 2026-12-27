@@ -26,6 +26,11 @@
       <a href="reference.html">Reference</a>
     </nav>
     <div class="topbar-spacer"></div>
+    <div class="search-wrap topbar-search">
+      <input id="doc-search" class="search-input" type="search" placeholder="Search docs…" autocomplete="off" aria-label="Search documentation">
+      <span class="search-kbd">/</span>
+      <div id="search-results" class="search-results" hidden></div>
+    </div>
     <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch theme" title="Switch theme">
       <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
       <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -38,17 +43,11 @@
 
   <div class="shell">
     <aside class="sidebar" aria-label="Documentation">
-      <div class="search-wrap">
-        <input id="doc-search" class="search-input" type="search" placeholder="Search docs…" autocomplete="off" aria-label="Search documentation">
-        <span class="search-kbd">/</span>
-        <div id="search-results" class="search-results" hidden></div>
-      </div>
-
       <div class="nav-group">
         <div class="nav-group-label">Getting Started</div>
         <ul class="nav-list">
-          <li><a class="nav-link" href="#quickstart">Quickstart</a></li>
           <li><a class="nav-link" href="#installation">Installation</a></li>
+          <li><a class="nav-link" href="#quickstart">Quickstart</a></li>
           <li><a class="nav-link" href="#workspaces">Workspaces</a></li>
           <li><a class="nav-link" href="#backends">Backends &amp; Routing</a></li>
         </ul>
@@ -219,12 +218,12 @@ proofs new primes</code></pre>
         
         <h2 id="backends">Backends &amp; Routing</h2>
         <p>
-          In the Quickstart, all <a href="structure.html#pipeline">agents</a> use the same model. A backend tells Proofs which API to use. A route assigns a model to an agent role, so you can use one model to write proofs and another to check them, for example.
+          In the Quickstart, all <a href="structure.html#agents">agents</a> use the same model. A backend tells Proofs which API to use. A route assigns a model to an agent role, so you can use one model to write proofs and another to check them, for example.
         </p>
 
         <h3>1. Save your model settings</h3>
         <p>
-          To avoid retyping the model flags, you can save your settings asa JSON file, e.g. <code>~/my-proofs/run_settings.json</code>. Use <code>llm.models</code> to name each model and <code>llm.routes</code> to set a default and any exceptions.
+          To avoid retyping the model flags, you can save your settings as a JSON file, e.g. <code>~/my-proofs/run_settings.json</code>. Use <code>llm.models</code> to name each model and <code>llm.routes</code> to set a default and any exceptions.
         </p>
         <div class="tabs tabs-boxed" data-tabs>
           <div class="tab-header">
@@ -329,14 +328,14 @@ proofs run primes --settings run_settings.json --max-iterations 1</code></pre>
             <span class="pager-title">Home</span>
           </a>
           <a class="pager-link next" href="structure.html">
-            <span class="pager-dir">Next →</spthe run>
+            <span class="pager-dir">Next →</span>
             <span class="pager-title">Structure</span>
           </a>
         </nav>
 
         <footer class="site-footer">
           <span>Proofs · GPL-3.0-or-later</span>
-          <a href="https://github.com/eoinmackall/proofs" target="_blank" rel="noopener noreferrer">github.com/eoinmackall/proofs<the run>
+          <a href="https://github.com/eoinmackall/proofs" target="_blank" rel="noopener noreferrer">github.com/eoinmackall/proofs</a>
         </footer>
       </main>
     </div>

@@ -26,6 +26,11 @@
       <a href="reference.html">Reference</a>
     </nav>
     <div class="topbar-spacer"></div>
+    <div class="search-wrap topbar-search">
+      <input id="doc-search" class="search-input" type="search" placeholder="Search docs…" autocomplete="off" aria-label="Search documentation">
+      <span class="search-kbd">/</span>
+      <div id="search-results" class="search-results" hidden></div>
+    </div>
     <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch theme" title="Switch theme">
       <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
       <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -38,17 +43,11 @@
 
   <div class="shell">
     <aside class="sidebar" aria-label="Documentation">
-      <div class="search-wrap">
-        <input id="doc-search" class="search-input" type="search" placeholder="Search docs…" autocomplete="off" aria-label="Search documentation">
-        <span class="search-kbd">/</span>
-        <div id="search-results" class="search-results" hidden></div>
-      </div>
-
       <div class="nav-group">
         <div class="nav-group-label">Getting Started</div>
         <ul class="nav-list">
-          <li><a class="nav-link" href="getting-started.html#quickstart">Quickstart</a></li>
           <li><a class="nav-link" href="getting-started.html#installation">Installation</a></li>
+          <li><a class="nav-link" href="getting-started.html#quickstart">Quickstart</a></li>
           <li><a class="nav-link" href="getting-started.html#workspaces">Workspaces</a></li>
           <li><a class="nav-link" href="getting-started.html#backends">Backends &amp; Routing</a></li>
         </ul>
@@ -60,6 +59,7 @@
           <li>
             <a class="nav-link active" href="structure.html">Structure</a>
             <ul class="nav-sub">
+              <li><a href="#agents">The Agents</a></li>
               <li><a href="#pipeline">The Pipeline</a></li>
               <li><a href="#byom">Bring Your Own Model</a></li>
               <li><a href="#workers">Workers</a></li>
@@ -86,159 +86,224 @@
         <div class="eyebrow">Documentation</div>
         <h1>Structure</h1>
         <p>
-          Agents work together to resolve a conjecture set in a project's <code>conjecture.md</code> file. Their work is stored in the form of a directed acyclic graph whose nodes represent validated lemmas and whose edges represent dependencies. An outer orchestration loop sets a plan, and generates candidate lemmas; an inner proving loop produces a proof for the candidate lemma, verifies that the proof is correct, and provides feedback if there is an error.
+          Agents work together to resolve a conjecture set in a project's <code>conjecture.md</code> file. The data they generate is represented as a directed acyclic graph whose nodes are validated lemmas and whose edges indicate dependencies. An outer orchestration loop sets a plan, and proposes candidate lemmas; an inner proving loop produces proofs for candidate lemmas, verifies that if a proof is correct, and provides feedback if there is an error.
         </p>
 
-        <h2 id="pipeline">The Agents</h2>
+        <h2 id="agents">The Agents</h2>
         <p>
-          Various agents coordinate to resolve a conjecture. Here an <em>agent</em> is an LLM with inference influenced by a particular, leading system prompt. There are five primary agents:
+          Here an <em>agent</em> is an LLM whose inference is influenced by an explicit, leading system prompt. There are five primary agents:
         </p>
         <ol>
           <li>
-            <strong>Planner (<code>planner.md</code>):</strong> reads the conjecture, a <a href="miscellaneous.html#lemma-window">selection of usable lemmas</a>, and recent unsuccessful attempts. It writes a strategy toward a proof or a counterexample: a summary and an ordered list of priorities.
+            <strong>Planner (<code>planner.md</code>):</strong> the planner ingests the conjecture, and a <a href="miscellaneous.html#lemma-window">selection of proved lemmas</a>. The planner develops a strategy toward a proof or a counterexample. 
           </li>
           <li>
-            <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> turns the plan into candidate lemmas in a shared buffer.
+            <strong>Lemma generator (<code>lemma_generator.md</code>):</strong> develops concrete candidate lemmas from the current plan. These lemmas supply a queue, shared by all available proof loops.
           </li> 
           <li>
-            <strong>Prover (<code>prover.md</code>):</strong> investigates the candidate lemma, which may be true or false. It sets <code>status</code> to <code>Proved</code> and gives a proof as its <code>result</code>, or sets it to <code>Other</code> and gives the result of its investigation. Either way it lists the lemmas (<code>cited_lemmas</code>), axioms (<code>cited_axioms</code>), and optional computations (<code>code_runs</code>) that the result relies on. A result marked <code>Other</code> skips the verifiers and goes straight to the reviser. A reply Proofs cannot use (not the JSON asked for, an empty result, citations of lemmas or axioms that do not exist or may not be built on, scripts that did not run cleanly) goes back to the prover with what was wrong, to correct; it does not count as a round.
-          </li>
+            <strong>Prover (<code>prover.md</code>):</strong> investigates a specific candidate lemma. The prover may suggest a proof for a lemma; if it doesn't, the prover's work is passed to the reviser.
+            </li>
           <li>
             <strong>Verifiers:</strong> an LLM reviews the proof with three (or more) different prompts:
             <ul>
               <li><code>verifier_1.md</code>: checks for overall soundness of the argument.</li>
               <li><code>verifier_2.md</code>: checks definitions, citation fidelity, and exact match to the target conclusion.</li>
               <li><code>verifier_3.md</code>: checks algebraic manipulations, inequalities, edge cases, and case completeness.</li>
-              <li><code>coding_verifier.md</code> (4th check): added when a proof relies on computer computations/scripts.</li>
+              <li><code>coding_verifier.md</code>: verifies the output of a given program; this verifier is ran only when a proof relies on computer computations/scripts.</li>
             </ul>
           </li>
           <li>
-            <strong>Reviser (<code>reviser.md</code>):</strong> reviews a rejected proof, the partial work of a prover that ran out of context, or an investigation reported not proved by the prover, and chooses one of three actions:
+            <strong>Reviser (<code>reviser.md</code>):</strong> reviews incomplete prover work, or a proof that was rejected by the verifiers. The reviser's job is to address insufficienies; it can choose between three paths:
             <ul>
-              <li><code>keep</code> — keep the statement and tell the prover how to close each gap the verifier or the prover identified. The prover's next attempt is shown its previous attempt, the verifier's rejection (if a verifier ran), and the reviser's <em>feedback</em>.</li>
-              <li><code>revise_statement</code> — if concrete evidence shows the statement is false or badly posed, correct it. The prover is shown the same as for <code>keep</code>, with the attempt marked as one at the earlier statement.</li>
-              <li><code>new_lemma</code> — replace the target with a different lemma the reviser chooses, under the same ID, with a fresh round budget; the prover is shown only the new statement and the feedback. This can happen at most <code>run.max_new_lemmas</code> times per lemma. (In <code>proofs repair</code>, where the ID is a stored lemma’s that others may cite, a proof of a revised or new statement is committed under a new ID instead; see <a href="verification.html">Verification</a>.)</li>
+              <li><code>keep</code> — the prover will keep working on the candidate lemma, and the reviser tells the prover how to resolve any remaining work.</li>
+              <li><code>revise_statement</code> — the reviser edits the candidate lemma statement, for example if concrete evidence shows the statement is false as stated.</li>
+              <li><code>new_lemma</code> — the reviser may replace the candidate lemma with a different (sub)lemma, for example if something significant has been proved but not the entire lemma statement.</li>
             </ul>
           </li>
         </ol>
 
-        <h2 id="the Pipeline">The Pipeline</h2>
-          <p>
-            Calling Proofs with <code>--parallel N</code> spawns N worker threads. Each agent call fills the role of a single worker thread. In the first iteration, the planner sets the plan, lemma generators fill the buffer with candidates, and proof loops (Prover, Verifier(s), and Reviser) then operate on the candidate lemmas. A load-balancing strategy is implemented to determine when to plan and when to generate lemmas, in order to maximize the throughput of the proof-loops. 
-          </p>
+        <h2 id="pipeline">The Pipeline</h2>
+        <p>
+          Conceptually, <strong>Proofs</strong> operates through the following pipeline. 
+        </p>
 
-        <pre class="ascii-diagram">
-                              +-----------------------+
-                              |     Planner Agent     |<--------------------------------+
-                              +-----------------------+                                 |
-                                          |                                             |
-                                          v                                             |
-                              +-----------------------+                                 |
-                              |    Lemma Generator    |                                 |
-                              +-----------------------+                                 |
-                                          |                                             |
-            +-------------------+---------+-----------------------------+               |
-            |                   |                                       |               |
-            v                   v                                       v               |
-    +---------------+   +---------------+                       +---------------+       |
-    | Proving Agent |   | Proving Agent |      ... *N ...       | Proving Agent |       |
-    +---------------+   +---------------+                       +---------------+       |
-            |                   |                                       |               |
-            v                   v                                       v               |
-    +---------------+   +---------------+                       +---------------+       |
-    |  Verifier(s)  |   |  Verifier(s)  |      ... *N ...       |  Verifier(s)  |       ^
-    +---------------+   +---------------+                       +---------------+       |
-            |                   |                                       |               |
-            v                   v                                       v               |
-    +---------------+   +---------------+                       +---------------+       |
-    |   Revisers    |   |   Revisers    |      ... *N ...       |   Revisers    |       |
-    +---------------+   +---------------+                       +---------------+       |
-            |                   |                                       |               |
-            +-------------------+---------+-----------------------------+               |
-                                          |                                             |
-                                          v                                             |
-                              +-----------------------+                                 |
-                              |          DAG          |---------------------------------+
-                              +-----------------------+
+        <svg class="pipeline-diagram" viewBox="0 0 820 560" role="img" aria-labelledby="pipeline-title pipeline-desc">
+          <title id="pipeline-title">The proof pipeline and its feedback loops</title>
+          <desc id="pipeline-desc">The planner guides the lemma generator, which supplies candidates to N parallel proof loops. Each loop has a prover, verifiers and a reviser that gives the prover feedback. Accepted proofs enter the shared DAG, which informs the planner’s next steps.</desc>
+          <defs>
+            <marker id="pipeline-arrow" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+              <polygon points="0,0 8,4 0,8" fill="currentColor"/>
+            </marker>
+            <g id="proof-loop" class="pipeline-diagram">
+              <g marker-end="url(#pipeline-arrow)">
+                <path d="M0 174V237"/>
+                <path d="M0 290V317"/>
+                <path d="M0 370V397"/>
+                <path d="M78 424H98V264H79"/>
+              </g>
+              <path d="M0 450V470"/>
+              <rect x="-78" y="238" width="156" height="52" rx="9" color="var(--ok)"/>
+              <rect x="-78" y="318" width="156" height="52" rx="9" class="verifier"/>
+              <rect x="-78" y="398" width="156" height="52" rx="9" class="reviser"/>
+              <text y="264">Proving Agent</text>
+              <text y="344">Verifier(s)</text>
+              <text y="424">Revisers</text>
+            </g>
+          </defs>
 
-        </pre>
+          <g marker-end="url(#pipeline-arrow)">
+            <path d="M384 70V95"/>
+            <path d="M384 470V493"/>
+            <path d="M478 521H800V42H483"/>
+          </g>
+          <path d="M384 150V174 M98 174H590 M98 470H590"/>
+          <use href="#proof-loop" x="98"/>
+          <use href="#proof-loop" x="320"/>
+          <use href="#proof-loop" x="590"/>
+          <g class="annotations">
+            <text x="465" y="344">⋯ ×N ⋯</text>
+            <text transform="translate(782 282) rotate(-90)">Outer Feedback Loop</text>
+          </g>
+
+          <rect x="286" y="14" width="196" height="56" rx="9" color="var(--accent-text)"/>
+          <rect x="290" y="96" width="188" height="54" rx="9" color="var(--highlight-text)"/>
+          <rect x="290" y="494" width="188" height="54" rx="9" color="var(--accent-text)"/>
+          <g font-size="16">
+            <text x="384" y="42">Planner Agent</text>
+            <text x="384" y="123">Lemma Generator</text>
+          </g>
+          <text x="384" y="521" font-size="1.15em">DAG</text>
+        </svg>
 
         <p>
-        As lemmas are validated by the verifier agents, they are incorporated into the proof DAG (directed acyclic graph). A subset of the DAG is then passed back to some of the agents on future loop iterations.
+          That is to say, proof generation depends on the existence of candidate lemmas and candidate lemmas are generated to advance an active plan. As candidate lemmas pass from a proving agent through the verification pipeline, lemmas that are accepted by the verifiers are <strong>committed</strong> to the proof DAG.
+        </p>
+        <p>Context flows according to this pipeline: the plan is read only by the generator; proving agents receive candidate lemmas and are allowed access to search the stored proof DAG; verifiers see only the proposed proof of a proving agent and the lemmas that agent has cited; revisers see both proposed proofs and verifier rejection justifications; finally, the planner adjusts its plan according to the lemmas that get proved under its plan. 
         </p>
 
         <h3 id="settling">Settling a Conjecture</h3>
-        <p>
-          A useful lemma need not settle the original question. Even if the planner says “we’re done,” Proofs looks for an accepted proof of the actual target. It computes the answer from the current graph:
+        <p> 
+          To attempt the conjecture directly, the generator sets the candidate’s <code>settles</code> field to one of two values. Proofs then supplies the statement:
         </p>
         <ul>
-          <li>A candidate can request <code>"settles": "conjecture"</code>. Proofs pins its statement to the text in <code>conjecture.md</code>. The reviser may revise or replace it like any other statement, but what it then proves is an ordinary lemma: only a proof of the pinned text settles the conjecture. For <code>conjecture_negation</code>, the pinned text asks for an explicit counterexample and proof that it is one. You can request either target as a statement in manual mode.</li>
-          <li>The candidate gets the same review as any other. The run stops as settled if someone’s usable lemma states the pinned text (apart from whitespace normalization) and its dependencies are usable all the way down.</li>
-          <li>If the target changes or its only proof relies on a now-refuted lemma, the question is open again. If the graph supports <em>both</em> outcomes, Proofs warns rather than choosing one.</li>
+          <li><code>conjecture</code> — the text of <code>conjecture.md</code>.</li>
+          <li><code>conjecture_negation</code> — the same text preceded by a request to exhibit an explicit counterexample and prove that it is one.</li>
         </ul>
-
+        <p>
+          The run stops when a lemma from any contributor matches one of these statements, and all of its transitive dependents have valid certificates.
+        </p>
+        
         <h3 id="checkpointing">Checkpointing &amp; Resuming</h3>
         <p>
-          You can stop a long run without losing the lemmas it has already added. Those belong to the conjecture. Work <em>in progress</em> belongs to the run: its local <code>checkpoints/&lt;user_id&gt;/&lt;run_id&gt;/</code> holds the active plan ID, unreviewed results, the stage reached on each unfinished lemma, any completed verifier verdicts, and the prover's latest output for each unfinished lemma (<code>last_result</code>), for you to read. The run ID is the 16-digit hex string in the startup banner.
+          Press <code>Ctrl+C</code> once to stop a run. Proofs will finish any commit in progress and save unfinished work in a local checkpoint file. Accepted lemmas are stored in the conjecture’s proof graph on disk, even if you start a new run.
         </p>
         <ul>
-          <li><strong>Pause and continue:</strong> Press Ctrl-C once to finish commits, save the checkpoint and publish pending plan results. Use <code>--resume RUN_ID</code> to continue (add <code>--independent</code> for an independent run). Repeating <code>--plan HASH</code> or <code>--independent</code> without a run ID starts a new run. The iteration count continues too: if you stopped at <code>--max-iterations 1</code>, raise the limit to do more work.</li>
-          <li><strong>Checkpoint frequency:</strong> All workers share one timer. The first pending change starts it; 60 seconds later Proofs saves the latest state. Startup, new plans, lemma commits, citation rechecks and controlled shutdown flush immediately. A hard crash can cost work since the last save, but does not roll back the graph. Set <code>--checkpoint-interval 0</code> to write every update immediately.</li>
-          <li><strong>Choose a run:</strong> By default Proofs resumes your latest checkpoint for this conjecture. If another process holds its lock, a new run starts alongside it. An unreadable or unsupported checkpoint is preserved: automatic resume warns and starts another run, while explicit resume reports an error. Use <code>--resume RUN_ID</code> to select a particular checkpoint, or <code>--fresh</code> for a new plan and budget. Neither clears the shared graph.</li>
-          <li><strong>Switch models:</strong> A saved result keeps the name of the model that wrote it. A completed verifier step can be reused only if the proof hash and verifying model still match; otherwise that step runs again.</li>
+          <li><strong>Continue the latest run:</strong> By default, <code>proofs run</code> resumes your latest checkpoint for this conjecture. If that run is still active, Proofs starts another alongside it.</li>
+          <li><strong>Choose a run:</strong> Pass <code>--resume RUN_ID</code> with the 16-digit hexadecimal ID from the startup banner.</li>
+          <li><strong>Start a new run:</strong> Use <code>--fresh</code> for a new plan or <code>--plan HASH</code> to start from an existing plan. You can also pass the <code>--independent</code> flag to start a run that can consult only its own plans.</li>
         </ul>
+        <details>
+          <summary>What does a checkpoint save?</summary>
+          <p>
+            The checkpoint file is stored under <code>checkpoints/<wbr>&lt;user_id&gt;/<wbr>&lt;run_id&gt;/<wbr>checkpoint.json</code> in the conjecture directory. Checkpoints record the active plan ID, pending results, candidate queue, unsuccessful attempts and each worker’s current step. For an unfinished proof, you can read the prover’s latest output in <code>last_result</code>.
+          </p>
+          <p>
+            Proofs saves changes 60 seconds after the first pending update by default. It saves immediately at startup, on a new plan, on lemma commits and citation recheck decisions, and on a clean stop. A crash can lose work since the last save. Use <code>--checkpoint-interval 0</code> to save every update immediately.
+          </p>
+        </details>
 
         <h2 id="byom">Bring Your Own Model</h2>
         <p>
-          You don’t need a team of servers to run a team of agents. One local or hosted model can take each role in turn; the planner and the prover behave differently because they receive different instructions and evidence. Use separate models when there is a reason to, for example to reserve an expensive model for proof writing and review.
+          Proofs aims to support both local LLM inference and hosted LLM inference by default. You can use one LLM for all inference done in Proofs, or you can route agent roles to different LLMs. To start a run with a single default LLM, use the <code>--host</code> and <code>--model</code> CLI flags, e.g.
         </p>
-        <ul>
-          <li><strong>Set a default:</strong> <code>--host</code> and <code>--model</code> select the model for every role not routed elsewhere. To reuse that choice or assign a role to another model, set the routes in a settings file passed with <code>--settings</code>. See <a href="getting-started.html#backends">Backends &amp; Routing</a> for a working example.</li>
-          <li><strong>Separate author from reviewer:</strong> A lemma records the model that wrote the proof; a certificate or refutation records the model that reviewed it. The verifier prompts must all go to the same model so that each certificate names one reviewer model. Collaborators can check it again with their own.</li>
-          <li><strong>Allow a substitute:</strong> <code>--with-fallback</code> lets a call try a different configured model if its usual endpoint exhausts quota or retries. This is a choice for that call, not a permanent change of reviewer.</li>
-        </ul>
+        <pre><code>proofs run . --host http://127.0.0.1:8000/v1 --model Qwen3.8-27b</code></pre>
+        <p>
+
+          For more intricate routing, you can declare LLM hosts and models inside a JSON file and assign individual inference providers to specific agent roles there. To use these settings for a run, pass the file location with the <code>--settings</code> flag. See <a href="getting-started.html#backends">Backends &amp; Routing</a> for examples.
+        </p>
+        <p>
+          At the moment, all verifiers must use the same model. The <code>verifier_*</code> route sets the inference provider for every verifier call made by Proofs, including the coding verifier when in use. The lemma records which model wrote the proof, and a <a href="verification.html#certificates">certificate</a> records which model verified it.
+        </p>
+        <p>
+          For each entry in <code>llm.models</code>, you can set limits for requests per minute (<code>rpm</code>), tokens per minute (<code>tpm</code>) and simultaneous calls (<code>max_concurrency</code>). All inference using that LLM entry will share these limits. If you hit your provider’s rate limit, Proofs waits and retries. If you run out of API credits or reach your provider’s spending limit, the run stops by default.
+        </p>
 
         <div class="callout">
-          <div class="callout-title">Steering a Conjecture</div>
+          <div class="callout-title">Choosing a Fallback Model</div>
           <p>
-            For a hint like “try the contrapositive,” use <a href="miscellaneous.html#comments"><code>comments.md</code></a>. The agents’ instructions themselves live in <code>proofs/agents/</code> and apply to every conjecture.
+            If you’d like to use another model when an inference provider is unavailable or your API credits are exhausted, pass <code>--with-fallback</code>. Proofs will retry the call using the model assigned to the <code>fallback</code> route, or the <code>default</code> route if no fallback has been specified.
           </p>
         </div>
-
+ 
         <h2 id="workers">Workers (<code>--parallel N</code>)</h2>
         <p>
-          A run starts with one worker, which plans, generates and proves in turn: the easiest way to follow one argument. It keeps one candidate in reserve, so a generator call that comes back empty does not hold up proving. If your endpoint can serve several requests at once, <code>--parallel N</code> lets N workers pursue different lemmas on the same conjecture. An acceptance by one worker becomes available to the others. Planning and generation count toward the same cap of <code>N</code> simultaneous calls; a free worker takes the first task that’s due:
+          A <strong>worker</strong> runs the agents needed for its current task. By default, one worker plans, generates candidates and proves lemmas in turn. With <code>--parallel N</code>, up to <code>N</code> workers can pursue different lemmas at once. They share the plan, candidate queue and proof graph.
         </p>
+        <p>
+          To give four workers two iterations each, run this command in the Quickstart workspace with your <a href="getting-started.html#backends">settings file</a>:
+        </p>
+<pre><code>proofs run parity --fresh \
+  --settings run_settings.json \
+  --parallel 4 --max-iterations 2</code></pre>
+        <p>
+          That allows up to eight iterations, each of which can involve several model calls. Planning and generation use the same workers but don’t count as iterations.
+        </p>
+        <p>
+          By default, each worker runs a proof’s verifier checks one at a time. Use <code class="nb">--parallel-verifiers V</code> to run up to <code>V</code> checks per proof at once, for up to <code>N × V</code> simultaneous model calls across the run.
+        </p>
+
+        <h3 id="scheduling">How Workers Choose Tasks</h3>
+        <p>Between lemmas, a free worker takes the first available task in this order:</p>
         <ol>
-          <li><strong>Plan</strong> (<code>planner.md</code>): reviews the active strategy and progress. It can keep, select or write a plan. Review is due without a plan, on operator request, when an important result becomes unavailable, or every <code>run.replan_every</code> (default <code>5</code>) new results originating from this plan. Existing work continues under its original plan.</li>
-          <li><strong>Generate</strong> (<code>lemma_generator.md</code>): restocks the shared buffer with up to <code>k</code> fresh candidate lemmas, reserving slots before calling the model so concurrent generators never overflow the buffer.</li>
-          <li><strong>Prove</strong>: claims the oldest unclaimed lemma under lock and runs the proof engine described above.</li>
+          <li><strong>Plan.</strong> One worker calls the planner if there’s no plan or a review is due. By default, the planner reviews the strategy after five new results from the active plan (<code>run.replan_every</code>). You can also request a review, and losing an important lemma triggers one automatically. Queued candidates and proofs in progress keep their original plan.</li>
+          <li><strong>Generate.</strong> When the queue runs low, a worker asks the generator for another batch. It reserves space first so several workers can generate candidates without overfilling the queue.</li>
+          <li><strong>Prove.</strong> In automatic mode, a worker normally claims the oldest available candidate. Two workers can’t claim the same candidate at once.</li>
         </ol>
 
-        <p>With a <a href="getting-started.html#backends">default model route</a> configured, try two iterations per worker. Otherwise append your <code>--host</code> and <code>--model</code> flags.</p>
-<pre><code>proofs run parity --parallel 4 --max-iterations 2</code></pre>
-
-        <h3>The <code>N+2k</code> Buffer &amp; Coding Loops</h3>
-        <ul>
-          <li>The buffer has room for the <code>N</code> lemmas being worked on and two batches of waiting candidates. For example, at a 64K context budget with four workers, a batch has four lemmas: twelve slots in total. Batch size <code>k</code> adjusts with the context budget and never exceeds <code>N</code>. A worker’s claim on a slot prevents another worker proving the same candidate.</li>
-          <li>Model concurrency and code execution have separate limits. With <code>--parallel 4</code>, <code>--tools python</code>, and <a href="miscellaneous.html#sandbox-limits"><code>code.loops</code></a> 1, only one worker can run scripts. That <strong>coding loop</strong> takes candidates marked <code>"computation": true</code>; the other three can still work on ordinary arguments.</li>
-          <li>Each worker has its own iteration budget. They share the list of rejected lemmas so the next planning step can avoid an approach another worker already tried.</li>
-        </ul>
+        <h3 id="buffer">The Candidate Buffer</h3>
+        <p>
+          The queue has <code>N + 2k</code> slots: one per worker for a claimed candidate, plus room for two batches of up to <code>k</code> candidates each. The batch size depends on the generator’s <a href="getting-started.html#context-wall">context budget</a> and never exceeds the worker count. With four workers and a 65,536-token budget, <code>k = 4</code>, so the buffer holds up to twelve candidates.
+        </p>
+        <p>
+          If you <a href="miscellaneous.html#declaring-tools">enable code tools</a>, only workers allowed to run scripts (<strong>coding loops</strong>) can claim candidates marked <code>"computation": true</code>. They take those candidates first. For example, add <code class="nb">--tools python</code> and <a href="miscellaneous.html#sandbox-limits"><code class="nb">--code-loops 1</code></a> to the four-worker command above. One worker can run Python while the other three work on proofs that don’t need scripts.
+        </p>
 
         <h2 id="manual-mode">Manual Mode</h2>
         <p>
-          Use <code>--mode manual</code> when you have a route in mind and don’t want the next step chosen for you. You take over selection, not verification. For instance, if candidate 2 is the odd-square lemma, <code>2p</code> asks the prover to write its proof; <code>2</code> means you will supply the proof yourself. If a verifier rejects your proof, you see the objection and return to the menu; nothing is added.
+          Add <code>--mode manual</code> to choose the next lemma and who writes its proof. With multiple workers, only <code>loop-0</code> waits for your selection. The others keep working, and the menu shows which candidates they’ve claimed.
         </p>
         <p>
-          In a terminal, press <code>h</code> during a model call to switch modes at the next selection. At the menu, type <code>a</code> to return to automatic selection. Use <code>--hotkey ''</code> to disable the listener. With <code>--parallel 3 --mode manual</code>, only worker 0 pauses for you; the others keep working.
+          Enter a candidate’s number to supply your own proof. Append <code>p</code> to ask the prover instead. For example, if the odd-square lemma is candidate 2, here are your choices:
         </p>
-        <ul>
-          <li><code>1</code>–<code>9</code>: prove that candidate yourself—paste or type your proof (bracketed-paste supported; <code>Alt+Enter</code> or <code>Ctrl+J</code> for newlines, <code>Enter</code> submits) and supply citations as comma-separated IDs or prover JSON. Your proof goes through the exact same three verifiers before entering the DAG.</li>
-          <li><code>1p</code>–<code>9p</code>: ask the prover to tackle that candidate.</li>
-          <li><code>w</code> / <code>wp</code>: write your own lemma statement and either prove it yourself (<code>w</code>) or hand it to the prover (<code>wp</code>).</li>
-          <li><code>r</code>: reject the candidates and send the planner back with optional notes.</li>
-          <li><code>q</code>: save the checkpoint cleanly and exit.</li>
-        </ul>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Input</th><th scope="col">Action</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>2</code></td><td>Submit your own proof of the odd-square lemma.</td></tr>
+              <tr><td><code>2p</code></td><td>Ask the prover to prove the odd-square lemma.</td></tr>
+              <tr><td><code>w</code></td><td>Write a new lemma statement and supply its proof.</td></tr>
+              <tr><td><code>wp</code></td><td>Write a new lemma statement for the prover to tackle.</td></tr>
+              <tr><td><code>r</code></td><td>Request a plan review with an optional note. The candidates stay in the queue.</td></tr>
+              <tr><td><code>a</code></td><td>Return to automatic selection.</td></tr>
+              <tr><td><code>q</code></td><td>Save the checkpoint and stop <strong>all</strong> workers.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          To <a href="#settling">attempt the conjecture directly</a>, enter <code>w</code> or <code>wp</code>, then type <code>conjecture</code> or <code>conjecture_negation</code> at the statement prompt.
+        </p>
+        <p>
+          In a terminal, press <code>h</code> during a model call to switch modes at the next selection. Pass <code>--hotkey ''</code> to disable this shortcut.
+        </p>
+
+        <h3 id="submitting-a-proof">Submitting Your Own Proof</h3>
+        <ol>
+          <li>Paste or type the proof. In a terminal, use <code>Alt+Enter</code> or <code>Ctrl+J</code> for a new line and <code>Enter</code> to submit.</li>
+          <li>Enter the IDs of cited lemmas and axioms, separated by commas. Leave the line blank for none. You can also paste the prover’s JSON, including its citations, at the proof prompt.</li>
+          <li>The same three verifiers review your argument. If all three accept, Proofs adds the lemma to the graph. If one rejects it, you see the objection and return to the menu without adding the lemma.</li>
+        </ol>
 
         <nav class="pager" aria-label="Pagination">
           <a class="pager-link" href="getting-started.html">
