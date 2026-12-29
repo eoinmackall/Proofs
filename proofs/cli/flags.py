@@ -386,6 +386,8 @@ def command_line(command: str, args: argparse.Namespace, conjecture: str) -> lis
                      + (" (unsandboxed)" if get("unsandboxed_code") else ""))
     if get("run_code"):
         parts.append("re-running recorded code")
+    if get("comments_file"):
+        parts.append(f"comments {get('comments_file')}")
     if get("comments"):
         parts.append("with comments")
     return parts

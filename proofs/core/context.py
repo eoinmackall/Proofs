@@ -49,7 +49,7 @@ class Paths:
     conjecture_root: str = ""
     conjecture_file: str = ""
     checkpoint_file: str = ""
-    comments_file: str = ""
+    comments_file: Optional[Path] = None  # run --comments, never inferred from DIR
     prompt_paths: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -59,7 +59,6 @@ class Paths:
             conjecture_root=str(paths.root),
             conjecture_file=str(paths.conjecture),
             checkpoint_file=checkpoint_file,
-            comments_file=str(paths.comments),
             prompt_paths={name: str(p) for name, p in paths.prompts.items()},
         )
 

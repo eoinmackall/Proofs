@@ -234,7 +234,7 @@ class RunTests(PlanningCase):
             return json.dumps({'action': 'keep_current_plan'}), '', None
 
         with ThreadPoolExecutor(1) as pool, patch.object(parallel, 'reason', side_effect=respond):
-            task = pool.submit(parallel._plan_round, self.ctx, state, False, 'review', 'C', '', '', 0, '')
+            task = pool.submit(parallel._plan_round, self.ctx, state, False, 'review', 'C', '', 0)
             self.assertTrue(ready.wait(5))
             lid = 'alice/123/abcdef'
             state.buffer.fill([{'id': lid, 'statement': '1 = 1', 'origin_plan': self.p.id}])

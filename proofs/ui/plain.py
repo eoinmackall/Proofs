@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import threading
 from typing import Iterator
 
 from .status import Board
@@ -22,12 +23,19 @@ class PlainUI:
 
     def __init__(self) -> None:
         self.board = Board()
+        self._output = threading.Lock()
+        self._held: list[tuple[str, bool]] = []
+        self._reader: int | None = None
 
     def log(self, message: str, verbose: bool = True, err: bool = False) -> None:
         """One message: to stdout, or to stderr with err (warnings and the
         interrupt notices). verbose False drops it."""
         if verbose:
-            print(message, file=sys.stderr if err else sys.stdout)
+            with self._output:
+                if self._reader is not None and self._reader != threading.get_ident():
+                    self._held.append((message, err))
+                else:
+                    print(message, file=sys.stderr if err else sys.stdout)
 
     def header(self, **fields: object) -> None:
         """The run-wide line a live renderer draws above the board
@@ -43,7 +51,15 @@ class PlainUI:
         """Begin drawing (a live renderer); nothing to do here."""
 
     def close(self) -> None:
-        """Stop drawing, restoring the terminal; nothing to do here."""
+        """Flush output even when shutting down during a menu read."""
+        self._flush_held()
+
+    def _flush_held(self) -> None:
+        with self._output:
+            for message, err in self._held:
+                print(message, file=sys.stderr if err else sys.stdout)
+            self._held.clear()
+            self._reader = None
 
     def status(self, agent: str, **fields: str) -> None:
         """Update agent's row on the board (ui.status)."""
@@ -69,6 +85,13 @@ class PlainUI:
 
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:
-        """Around anything that reads the terminal (the manual menu, a
-        pasted proof, a y/N): a live renderer stops drawing for it."""
-        yield
+        """Hold workers' lines while the operator types, without blocking the workers."""
+        with self._output:
+            outer = self._reader is None
+            if outer:
+                self._reader = threading.get_ident()
+        try:
+            yield
+        finally:
+            if outer:
+                self._flush_held()

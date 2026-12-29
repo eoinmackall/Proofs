@@ -50,7 +50,8 @@ With the default single worker, that comes to:
      [Proving a lemma yourself](#proving-a-lemma-yourself)). Type `Np` to
      send a lemma through the ordinary proving pipeline instead. You can
      also write your own lemma (`w` to prove it yourself, `wp` to have it
-     proved) or send the planner back. Nothing enters the DAG without
+     proved), send the planner a message (`m`), or request reconsideration
+     (`r`). Nothing enters the DAG without
      passing the verifiers.
 4. **Prover** (`prover.md`) investigates the chosen lemma, which may be
    true or false, citing only lemmas already in the DAG and the axioms. It
@@ -578,7 +579,7 @@ One command, twelve subcommands:
 | --- | --- | --- |
 | `proofs config KEY [VALUE]` | a config key, an optional value | Gets or sets the user's config, git-style: `user.id`, `user.name`, `user.email`. |
 | `proofs init [DIR]` | a directory (default `.`) | Makes `DIR` a proofs workspace: creates `DIR/conjectures/`, writes the `.proofs` marker (`format = 3`), and writes or updates the proofs block of `DIR/.gitignore` (between `# >>> proofs >>>` and `# <<< proofs <<<`; lines outside it are never touched). Safe to re-run; refuses a `DIR` inside another workspace. |
-| `proofs new NAME` | a directory name | Lays out a blank conjecture, `conjectures/NAME/` under the workspace root: an empty `references/` directory, an empty `conjecture.md` and `comments.md`, and an `axioms.toml` holding only a comment on its format. Refuses a `NAME` that already exists. |
+| `proofs new NAME` | a directory name | Lays out a blank conjecture, `conjectures/NAME/` under the workspace root: an empty `references/` directory, an empty `conjecture.md`, and an `axioms.toml` holding only a comment on its format. Refuses a `NAME` that already exists. |
 | `proofs run DIR` | `DIR`, then the loop's options | Runs the proof loop on the conjecture. |
 | `proofs axioms lock\|update DIR` | `DIR` (`update`: `--yes`) | The maintainer's tool: pins `axioms.toml` in `axioms.lock`. `lock` takes new axioms only; `update` also edited and removed ones, after listing the lemmas they affect. See [Axioms](#axioms). |
 | `proofs library update\|build DIR` | `DIR`, then `--no-context` or the backend flags | Index `DIR`'s `references/` for `search_library`: what is new or changed (`update`), or everything from an empty index (`build`). See [The library](#the-library). |
@@ -775,7 +776,9 @@ server options.
 | `--parallel-verifiers V` | 1 | Run up to V of a proof's verifier checks at once (3, or 4 for a proof resting on a computation): the first rejection ends the check without waiting for the rest, and an acceptance still needs them all. Verifiers that run code share the run's script slots, waiting for a turn. `proofs verify` and `proofs repair` take it too, with `--parallel N` for how many lemmas they work on at once: see [Verify, repair, prune and status](#verify-repair-prune-and-status). |
 | `--ctx-budget N` | 65536 | The most one call may take, prompt plus generation, in tokens: each loop's share of the server (a run with `--parallel N` holds up to N × this), and how long a model may think before its trace is compacted. Never sent to the server; each call's `max_tokens` is sized from it. The server's own window (llama.cpp's `-c` per slot, vLLM's `--max-model-len`, SGLang's `--context-length`), where the probe reads it, caps it. Where nothing is read, budgeting above the server's window is caught at once from the server's 400, which names its real limit and the `--ctx-budget` to re-run with. A model in `llm.models` takes a `ctx_budget` field instead (it was `num_ctx`). |
 | `--mode {auto,manual}` | `auto` | Automated selection vs. manual menu at the planning step. |
-| `--hotkey KEY` | `h` | Keystroke that toggles auto/manual mid-run (pass `''` to disable). |
+| `--hotkey KEY` | `h` | Toggle auto/manual mid-run (pass `''` to disable both shortcuts). |
+| `--menu-hotkey KEY` | `m` | Open the menu once without changing mode (`''` disables just this shortcut). |
+| `--comments FILE` | none | [Suggestions for the planner](#comments-private-hints-to-the-planner), reread from a UTF-8 file at every planning step. |
 | `--verbose / --no-verbose` | on | Console logging. |
 | `--ui {auto,live,plain}` | `auto` | `live` keeps a compact [status board](#the-status-board) on the terminal's alternate screen: the last few log lines and a row per agent; `plain` prints every log line instead, with no board; `--no-verbose` prints neither. `auto` is live on a terminal (with `--verbose` and `rich` installed), plain otherwise. |
 
@@ -1098,8 +1101,15 @@ direction, without restarting:
 
 - Press the hotkey (`h`) during any agent call and the mode flips at the
   next planning step.
-- At the menu itself, type `a` (the line-oriented input is what the menu
-  already owns, so the hotkey is paused while it is up).
+- Press `m` to open the menu **once**, even during an agent call. The
+  workers keep running. This works before the first plan is ready, too.
+  Pressing `m` doesn't change your mode.
+- At the menu, `b` (back), Enter or Ctrl-D dismisses a one-time visit
+  without changing the run. In persistent manual mode you are still asked
+  to pick; use `a` to resume automation.
+- Type `m` and Enter to [send a one-time message](#comments-private-hints-to-the-planner),
+  `c` to withdraw pending feedback, or `r` to reject the shortlist and
+  ask for a review. Global shortcuts are paused while you type.
 - Ctrl-C stops the run from anywhere — the menu included — writing the
   checkpoint first; see [Cancelling a run](#cancelling-a-run-ctrl-c-and-resuming).
   At the menu, `q` does the same thing.
@@ -1133,7 +1143,7 @@ supply the proof:
    check the prover's, seeing the same things: the statements of what you
    cite and nothing else. If all three accept, the lemma is committed to your
    run's stream under a new id and certified. If one rejects,
-   its objection is shown and the menu comes back. Nothing is written.
+   its objection is shown. Nothing is written.
 
 ## Sharing a conjecture
 
@@ -1494,8 +1504,8 @@ first three kinds hold, as far as the proofs allow.
   the lemmas `--full` adds or a repair re-checks above it. With
   `--uncertified` or `--all` it goes to every lemma. The agents are told it
   points them at what to check and is not evidence; certificates and
-  refutations do not record it. It is separate from `comments.md`, which
-  only the planner sees.
+  refutations do not record it. Unlike `proofs run --comments FILE`,
+  these commands take text, not a file path.
 - **`proofs status DIR --lemma ID`** lists, for the lemma and everything it
   cites, each lemma's current hash, the stream file of its current version,
   its valid certificates with how many times each was issued, and whether
@@ -1657,8 +1667,8 @@ unsupported external plan records are skipped with a warning; damage to the
 run's own stream or a missing active plan requires repair. These exceptions
 apply only to planning notes, never evidence. No result association changes
 a lemma, proof hash or certificate.
-`comments.md` stays local, but a published strategy can reflect private
-suggestions; review plan streams before sharing them.
+A published strategy can reflect private suggestions from `--comments` or
+menu messages; review plan streams before sharing them.
 
 ```bash
 proofs run example --plan FULL_HASH  # new run; use the full hash logged on adoption
@@ -1696,15 +1706,16 @@ loop-0 is the whole run). The menu shows the shared buffer — each lemma
 marked with the loop that has claimed it — and from it you can prove a
 lemma yourself (the verifiers
 check it before it goes into the shared DAG), send one through the proving
-pipeline, write your own, or request a review with a note. This supersedes
-any review still reasoning; one already publishing finishes first. The
-buffer survives either way. Loop-0 still takes plan and
-generate tasks like any other worker, between its lemmas. The hotkey and the
-menu's `a` still hand loop-0 between manual and automatic mid-run; the other
-loops are always automatic. Quitting from
-the menu stops the whole run, not just
-loop-0 — the other loops' in-flight lemmas go into the checkpoint and resume
-next time.
+pipeline, write your own, or request a review. Loop-0 still takes plan and
+generate tasks like any other worker between its lemmas. Use `h` to toggle
+this mode, or `a` at the menu to resume automation.
+
+The `m` shortcut opens the same menu for one action without waiting for
+loop-0. After that action you stay in the mode you were in, unless you
+explicitly change it. Proofs and verification go to an available worker,
+not an extra model slot. A candidate another worker has already claimed or
+finished is no longer selectable. In either menu, `q` stops the whole run;
+in-flight lemmas go into the checkpoint and resume next time.
 
 ### Checkpointing and resuming
 
@@ -1859,7 +1870,7 @@ conjectures/
     library/               # gitignored: the library's index (index.sqlite) and its CONTENTS.md
     axioms.toml            # committed: the results proofs may cite without proving
     axioms.lock            # committed with it: what proofs axioms lock/update pinned
-    comments.md            # optional, gitignored: this user's private notes for the planner
+    comments.md            # gitignored; only used if you pass its path with --comments
     flake.nix, flake.lock  # optional, committed: the maintainer's code tools
     tools.lock             # committed with them: the tools and versions runs may use
     scratch/<user_id>/<run_id>/  # gitignored: the scripts of a run's live proof loops, one directory per agent
@@ -1985,8 +1996,8 @@ Only the statement, the proof, the cited statements and
 the computations go into the [Merkle hash](#certificates-and-the-merkle-hash).
 
 Prompt files are read only from the package (`proofs/agents/`); a
-conjecture cannot replace one. To steer a single conjecture, use
-[`comments.md`](#comments-private-hints-to-the-planner), which the planner reads.
+conjecture cannot replace one. To steer the planner, use
+[`--comments FILE` or a menu message](#comments-private-hints-to-the-planner).
 
 ### The status board
 
@@ -2288,23 +2299,51 @@ last update, or has sources but no index.
 
 ### Comments (private hints to the planner)
 
-A conjecture directory may hold a `comments.md` beside its
-`conjecture.md`: free-form notes on possible approaches to a proof or a
-counterexample — routes to try, objects or theorems worth using, or dead
-ends to avoid. No tooling touches it; you just edit it. On every planning
-step the run hands the file's contents to the planner verbatim as a
-**Human comments** section, and the planner is told how to read it: weigh
-the suggestions — turning a viable one into one of its priorities — but
-treat them as suggestions, not instructions, since a comment may be
-mistaken or stale. The note telling it how is added to its prompt only when
-there is a `comments.md` (and the note on the axioms only when it is
-shown axioms).
+**Standing suggestions.** Give `proofs run` a file of approaches to try,
+results worth using, or dead ends to avoid:
 
-The file is gitignored: each user keeps their own `comments.md`. **Published
-plans can reflect these suggestions**, so don't include secrets and review
-`plans/` before sharing it. The planner is the only agent that sees the file
-(the prover, verifiers and reviser are deliberately left to judge the
-mathematics on its own), and a conjecture directory without a `comments.md`
-runs with no comments section in the planner's prompt, the same way the
-axiom blocks are left out when there are no axioms. The run banner announces the file when it
-is present.
+```bash
+proofs run parity --comments conjectures/parity/comments.md
+proofs run parity --resume RUN_ID --comments strategies/induction.md
+```
+
+**There is no default comments file.** `proofs new` no longer creates
+`comments.md`, and an existing one is ignored unless you pass its path.
+Use any filename, absolute or relative to the current working directory.
+The run banner names the file. Pass the flag again on resume: neither
+its path nor its contents are saved in the checkpoint.
+
+The planner rereads the file at the start of each planning round. Editing
+it does not interrupt work or trigger a review. An empty file removes the
+**Human comments** section. An unreadable, missing or invalid UTF-8 file
+is an error at startup; later, the run warns and skips it for that round,
+then tries again at the next review.
+
+**One-time message.** Press `m` to open the menu, then type `m` and Enter.
+Type or paste your message, finishing with `!` on a line by itself:
+
+```text
+Try the contrapositive first.
+
+What can the square of an odd number look like?
+!
+```
+
+An empty message or Ctrl-D cancels. A message requests a review without
+rejecting the shortlist, unlike the menu's `r`. Both preserve the candidate buffer and
+proofs in progress. A review still reasoning is superseded; one already
+publishing finishes first. The next free worker handles the review. Pending
+messages are kept in order in the private checkpoint across retries and
+resumes until a review succeeds, even if it keeps the current plan.
+
+Use `c` at the menu to clear **all pending messages and replan reasons**
+and continue the review without them. This does not change `--comments`
+or undo a completed review. If the prompt is too large, the run warns and
+tries the review once without pending feedback. If that succeeds, the
+feedback is cleared; send a shorter message if it still matters.
+
+The planner alone receives the file and messages, as suggestions, not
+instructions or evidence. **Published plans can reflect them.** Avoid
+secrets and review `plans/` before sharing. The workspace ignores
+`conjectures/*/comments.md` in Git; other filenames are not automatically
+ignored by this feature.

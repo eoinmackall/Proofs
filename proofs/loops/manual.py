@@ -1,17 +1,15 @@
 """Manual mode: the menu the planning step puts to the operator, and the
 operator's own proof, checked by the verifiers like any other.
 
-The menu (menu) runs at exactly one point in the loop — the planning step —
-and only when the loop has already stopped and is waiting for a person:
-"a couple of keystrokes" means `2` then Enter, and that is the entire
-interaction; nothing downstream asks again. Its terminal input (ask,
-read_block) and the hotkey that brings it up mid-run are ui/input.py's.
+The same menu handles persistent manual selection and a one-time visit
+while the workers keep running. ui/input.py owns terminal input and hotkeys.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import (
     Any, Callable, Dict, List, Optional, Sequence, Set, Tuple,
@@ -19,7 +17,7 @@ from typing import (
 
 from ..core import resolution
 from ..core.dag import _verified_hash
-from ..ui.input import HotKey, ask, read_block
+from ..ui.input import HotKey, ask, menu_input, read_block, read_message
 from ..validity import verdicts
 from ..validity.citations import check_citations
 from ..validity.steps import VERIFIER_AGENTS, role_of
@@ -150,7 +148,7 @@ def _verify_operator_proof(
             ctx.ui.log(
                 f"The verification of your proof of {lemma_id} did not "
                 f"finish ({len(accepted)} of {len(VERIFIER_AGENTS)} verifiers "
-                f"accepted); nothing was added. Back to the menu.",
+                f"accepted); nothing was added.",
                 verbose,
             )
             return False
@@ -169,16 +167,14 @@ def _verify_operator_proof(
         )
         if decision == verdicts.REJECT:
             ctx.ui.log(
-                f"Your proof of {lemma_id} was rejected by {role}; nothing "
-                f"was added. Back to the menu.",
+                f"Your proof of {lemma_id} was rejected by {role}; nothing was added.",
                 verbose,
             )
             return False
         if decision != verdicts.ACCEPT:
             ctx.ui.log(
                 f"No verdict on your proof of {lemma_id} from {role} (the "
-                f"server failed or the reply could not be read); nothing "
-                f"was added. Back to the menu.",
+                f"server failed or the reply could not be read); nothing was added.",
                 verbose,
             )
             return False
@@ -210,7 +206,7 @@ def choose(ctx, *args: Any, **kwargs: Any) -> Choice:
     loop is waiting on the operator, and a live renderer paused while they
     read and type."""
     ctx.status(role="waiting for you", lemma="", attempt="")
-    with ctx.ui.paused():
+    with ctx.ui.paused(), menu_input(ctx.run.cancel):
         return menu(*args, **kwargs)
 
 
@@ -227,7 +223,10 @@ class Choice:
                       three verifiers, exactly as it would the prover's;
                       nothing enters the DAG on the operator's say-so
         "prove"     - send `lemma` down the usual prover/verifier pipeline
-        "replan"    - discard all candidates, ask the planner again
+        "replan"    - ask the planner to reconsider the shortlist
+        "message"   - ask for one review with a suggestion, not a rejection
+        "clear"     - withdraw outstanding messages and replan reasons
+        "cancel"    - leave the operating mode unchanged
         "auto"      - hand control back to the automation, starting now
         "quit"      - stop the run and keep the DAG as it stands
 
@@ -237,6 +236,7 @@ class Choice:
     action: str
     lemma: Optional[Dict[str, Any]] = None
     notes: List[str] = field(default_factory=list)
+    buffered: bool = False  # must still be claimable when a worker takes this pick
     proof: Optional[str] = None
     cited_lemmas: List[Any] = field(default_factory=list)
     cited_axioms: List[Any] = field(default_factory=list)
@@ -246,8 +246,11 @@ _MENU = (
     "  [1-9]  prove that one yourself — your proof goes to the verifiers\n"
     "  [1p]   send that one to the proving pipeline instead\n"
     "  [w]    write your own lemma and proof   [wp] write one and have it proved\n"
-    "  [r]    none of these, re-plan           [a]  resume automation\n"
+    "  [m]    send a one-time message to the planner\n"
+    "  [c]    clear pending planner messages and re-plan reasons\n"
+    "  [r]    reject shortlist and re-plan     [a]  resume automation\n"
     "  [q]    quit and keep the DAG\n"
+    "  [b]    back without changes (also Enter or Ctrl-D)\n"
 )
 
 
@@ -270,6 +273,7 @@ def menu(
     hotkey: HotKey,
     plan_summary: str = "",
     check_citations: Optional[CitationCheck] = None,
+    *, once: bool = True,
 ) -> Choice:
     """Put the candidate list — each candidate with its notes — to the
     operator and return their decision.
@@ -279,25 +283,39 @@ def menu(
     operator writes, before the menu returns it: a citation that does not
     resolve is reported and the citations asked for again, so a pasted
     proof is not lost to a typo in an id."""
-    print("\n" + "─" * 72)
-    print(f"Planner proposes {len(shortlist)} next steps:\n")
-    print(render(shortlist, plan_summary))
-    print("\n" + _MENU)
-
     with hotkey.paused():
+        print("\n" + "─" * 72)
+        print(f"Planner proposes {len(shortlist)} next steps:\n")
+        print(render(shortlist, plan_summary))
+        print("\n" + _MENU)
         while True:
             answer = ask("> ")
-            if answer is None:  # end of input at the menu: quit
-                return Choice("quit")
+            if answer is None:
+                # A closed pipe in persistent manual mode cannot answer
+                # another prompt. A terminal Ctrl-D just backs out.
+                if not once and not sys.stdin.isatty():
+                    return Choice('quit')
+                return Choice('cancel')
             reply = answer.lower()
 
+            if reply in ('', 'b', 'back'):
+                return Choice('cancel')
+            if reply in ('c', 'clear'):
+                return Choice('clear')
             if reply in ("q", "quit"):
                 return Choice("quit")
             if reply in ("a", "auto"):
                 return Choice("auto")
-            if reply in ("r", "replan", ""):
-                # End of input here is no reason given, not a reason "q".
+            if reply in ('m', 'message'):
+                message = read_message()
+                if not message or not message.strip():
+                    print('  Message cancelled.')
+                    return Choice('cancel')
+                return Choice('message', notes=[message])
+            if reply in ("r", "replan"):
                 why = ask("reason for the planner (optional): ")
+                if why is None:
+                    return Choice('cancel')
                 note = why or "Rejected by the operator without a stated reason."
                 return Choice("replan", notes=[note])
             if reply in ("w", "write", "wp", "pw", "writep"):
@@ -319,11 +337,12 @@ def menu(
             if match and 1 <= int(match.group(2)) <= len(shortlist):
                 cand, _ = shortlist[int(match.group(2)) - 1]
                 if match.group(1) or match.group(3):
-                    return Choice("prove", lemma=cand)
+                    return Choice("prove", lemma=cand, buffered=True)
                 own = _own_proof(cand, check_citations)
                 if own is None:
                     print(_MENU)
                     continue
+                own.buffered = True
                 return own
 
             print("  ? unrecognised. " + _MENU)

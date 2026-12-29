@@ -32,7 +32,7 @@ class RegressionTests(PlanningCase):
     def review(self, state, answer):
         with patch('proofs.loops.prompts._prompt_tokens', return_value=100), \
                 patch.object(parallel, 'reason', side_effect=answer):
-            return parallel._plan_round(self.ctx, state, False, 'review', 'C', '', '', state.plan_epoch, '')
+            return parallel._plan_round(self.ctx, state, False, 'review', 'C', '', state.plan_epoch)
 
     def test_no_back_to_back_reviews(self):
         dag = SimpleNamespace(lemmas={'suspended': {}, 'new': {}, 'later': {}},
@@ -315,7 +315,7 @@ class RegressionTests(PlanningCase):
 
         with patch.object(prompts, '_prompt_tokens', side_effect=tokens), \
                 patch('proofs.loops.reasoning._reason', side_effect=respond):
-            self.assertTrue(parallel._plan_round(self.ctx, state, False, 'review', 'C', '', '', 0, ''))
+            self.assertTrue(parallel._plan_round(self.ctx, state, False, 'review', 'C', '', 0))
         self.assertIn(long_id, calls[0])
         self.assertNotIn(long_id, calls[1])
         self.assertIn(short_id, calls[1])

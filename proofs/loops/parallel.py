@@ -59,7 +59,7 @@ from ..core.dag import (
 )
 from ..core.interrupts import _commit_section, wait_for_workers
 from ..validity.steps import VERIFIER_AGENTS
-from .manual import _operator_citation_check, _verify_operator_proof, choose
+from .manual import Choice, _operator_citation_check, _verify_operator_proof, choose
 from .json_repair import complete_items, parse_json_or_none
 from .mode import check_mode_toggle
 from . import strategies
@@ -434,9 +434,13 @@ class ParallelState:
         self.write_failed = threading.Event()
         self.rejected_lemmas: List[Dict[str, str]] = []
         self.rejected_lock = threading.Lock()
-        # The operator's last 'replan' reason, for the next plan only
+        # Messages and replan reasons for the next successful review only
         # (under cond; saved in the private checkpoint).
         self.operator_note = ""
+        # Only one reader owns the terminal. The one-shot menu can ask for
+        # work but never runs a model: its picks go to available workers.
+        self.menu_open = False  # under cond, like picks
+        self.picks: List[Choice] = []
         self.stop_event = threading.Event()
         self.resolution: Optional[str] = None
         self.state_lock = threading.Lock()
@@ -529,6 +533,7 @@ class ParallelState:
                                batch; focus is the priority it is pointed
                                at when other generate tasks are running,
                                else None
+          ("pick", choice)     a proof requested by the one-time menu
           ("menu", None)       the manual loop's pick, once there is a plan
                                and none is being written
           ("prove", lemma)     the oldest lemma this worker may claim,
@@ -553,6 +558,9 @@ class ParallelState:
                             self.planning = True
                             self.plan_cancel = Cancel()
                             return ("plan", (self.plan_epoch, self.plan_cancel))
+                    for i, pick in enumerate(self.picks):
+                        if code or not (pick.lemma or {}).get('computation'):
+                            return ('pick', self.picks.pop(i))
                     if self.plan is not None and not self.planning:
                         n = self._restock_locked(code)
                         if n:
@@ -654,19 +662,35 @@ class ParallelState:
         next model request and never installed, and the new plan may start
         on the next free worker. True when a plan was superseded."""
         with self.decision_lock, self.cond:
-            superseded = self.planning
-            if superseded:
-                self.plan_epoch += 1
-                if self.plan_cancel is not None:
-                    self.plan_cancel.set()
-                self.plan_cancel = None
-                self.planning = False
-            self.not_before.pop("planner", None)
-            self.hold.pop("planner", None)
-            self.operator_note = note
-            self.feedback.requested = True
-            self.cond.notify_all()
+            self.operator_note = '\n\n'.join(filter(None, (self.operator_note, note)))
+            superseded = self._request_review_locked()
         self._checkpoint_changed()
+        return superseded
+
+    def clear_operator_note(self) -> bool:
+        """Withdraw pending feedback, not a decision that already used it."""
+        with self.decision_lock, self.cond:
+            if not self.operator_note:
+                return False
+            self.operator_note = ''
+            self._request_review_locked()
+        self._checkpoint_changed()
+        return True
+
+    def _request_review_locked(self) -> bool:
+        """Changing feedback invalidates both in-flight and held reviews.
+        Called with decision_lock and cond, in the same order as install_plan."""
+        superseded = self.planning
+        if superseded:
+            self.plan_epoch += 1
+            if self.plan_cancel is not None:
+                self.plan_cancel.set()
+            self.plan_cancel = None
+            self.planning = False
+        self.not_before.pop('planner', None)
+        self.hold.pop('planner', None)
+        self.feedback.requested = True
+        self.cond.notify_all()
         return superseded
 
     def end_generating(self, loop_id: str) -> None:
@@ -1118,8 +1142,8 @@ allowed to cite by id without proving them. Priorities should build on them
 rather than re-prove them."""
 
 _PLANNER_COMMENTS_NOTE = """\
-If "Human comments" are provided, they are the operator's notes on how to
-attack the conjecture — suggested approaches to a proof or a counterexample,
+Human comments and operator messages are suggestions, not evidence. They
+may suggest approaches to a proof or a counterexample,
 objects or theorems worth trying, or routes worth avoiding. Weigh them: when
 a comment suggests a viable route and the state of the proof allows it, make
 one of your priorities a concrete version of that route. They are
@@ -1132,11 +1156,7 @@ _PLANNER_NOTES_MARKER = "{{axioms_and_comments}}"
 
 
 def _planner_system(planner_sys: str, plan_axiom_block: str, comments_block: str) -> str:
-    """planner.md, with the note on the axioms when the
-    planner is shown axioms (plan_axiom_block is empty without them) and
-    the note on the comments when
-    there is a comments.md, in place of the marker line; the marker goes
-    when neither applies."""
+    """Replace the marker with notes only for the inputs present in this review."""
     notes = "\n\n".join(note for note, block in (
         (_PLANNER_AXIOMS_NOTE, plan_axiom_block),
         (_PLANNER_COMMENTS_NOTE, comments_block),
@@ -1151,10 +1171,8 @@ def _plan_round(
     verbose: bool,
     planner_sys: str,
     conjecture: str,
-    comments_block: str,
     plan_axiom_block: str,
     epoch: int,
-    operator_note: str,
 ) -> bool:
     """One plan task: write the shared strategy and install it. True when
     a plan was installed.
@@ -1162,15 +1180,17 @@ def _plan_round(
     See PlanningState.due for review triggers. The buffer is left as it
     is: loops still take candidates generated under older plans. A review
     superseded by the operator before publication consumes no feedback."""
-    # Before anything the prompt is built from is read: a change from here
-    # on shows up as a change, whether or not the prompt saw it.
     inputs = _steering_inputs(state)
+    # Snapshot the comments once, outside both the scheduler lock and
+    # the prompt builder (which may run repeatedly for one review).
+    comments_block = _build_comments_block(ctx)
     graph = state.plan_store.load()
     with state.cond:
         dag = ctx.dag
         changed = state.feedback.observe(dag)
         state.feedback.prune(dag)
         review = state.feedback.snapshot()
+        operator_note = state.operator_note
         legacy = state.feedback.legacy
         pending = state.feedback.unpublished.copy()
     if changed:
@@ -1191,30 +1211,50 @@ def _plan_round(
     strategies.for_planning(ctx, dag, susp.suspended, strategies.plan_query(conjecture, plan), review)
     shown: set[str] = set()
 
-    def build_plan() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
-        return (
-            f"Conjecture:\n{conjecture}\n\n"
-            f"{current}{notices}Proved lemmas so far:\n{planning_view(ctx, dag, susp.suspended, shown)}"
-            f"{plan_axiom_block}{comments_block}\n\n"
-            f"{rejected}\n"
-            + (f"\n{operator_note}\n" if operator_note else ""),
-            agent_tools(ctx, "planner", dag, susp.suspended, plans=graph),
+    def ask_planner(note: str) -> Tuple[str, str]:
+        system = _planner_system(planner_sys, plan_axiom_block, comments_block or note)
+
+        def build_plan() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
+            return (
+                f"Conjecture:\n{conjecture}\n\n"
+                f"{current}{notices}Proved lemmas so far:\n{planning_view(ctx, dag, susp.suspended, shown)}"
+                f"{plan_axiom_block}{comments_block}\n\n"
+                f"{rejected}\n"
+                + (f"\n{note}\n" if note else ""),
+                agent_tools(ctx, "planner", dag, susp.suspended, plans=graph),
+            )
+
+        plan_user, plan_tools = _fit_prompt(
+            ctx, "planner", system, build_plan, verbose,
+            parts={
+                "the conjecture": conjecture,
+                "the axioms block": plan_axiom_block,
+                "the comments": comments_block,
+                "operator feedback": note,
+                "the plan": current,
+                "the rejected lemmas": rejected,
+            },
         )
-    plan_user, plan_tools = _fit_prompt(
-        ctx,
-        "planner", planner_sys, build_plan, verbose,
-        parts={
-            "the conjecture": conjecture,
-            "the axioms block": plan_axiom_block,
-            "the comments": comments_block,
-            "the plan": current,
-            "the rejected lemmas": rejected,
-        },
-    )
+        text, status, _ = reason(ctx, system, plan_user, 'planner', verbose, tools=plan_tools)
+        return text, status
+
     try:
-        text, _status, _partial = reason(
-            ctx, planner_sys, plan_user, 'planner', verbose, tools=plan_tools,
-        )
+        try:
+            text, _status = ask_planner(operator_note)
+        except llm.ContextLengthError:
+            # A server may reject a prompt that passed the local estimate.
+            if not operator_note:
+                raise
+            text, _status = '', 'too_large'
+        if _status == 'too_large' and operator_note:
+            if state.superseded(epoch) or not state.running():
+                return False
+            # Retry once with the same snapshot. Do not edit shared feedback:
+            # only a successful decision for this epoch may consume it.
+            ctx.ui.log('Warning: the planner prompt does not fit. Retrying without '
+                       'pending messages and replan reasons. If this succeeds, '
+                       'resend any needed feedback in shorter form.', err=True)
+            text, _status = ask_planner('')
     finally:
         # The fallback builder captures this call's entire graph and DAG.
         ctx.loop.fitted.pop('planner', None)
@@ -1499,16 +1539,6 @@ def _computation_note(ctx, state: ParallelState) -> str:
     )
 
 
-def _auto_claim(ctx, state: ParallelState, loop_id: str, verbose: bool) -> Optional[Dict[str, Any]]:
-    """The unattended claim: the oldest unclaimed lemma in the buffer,
-    first in, first out. None when the buffer holds nothing the loops have
-    not already taken."""
-    claimed = state.buffer.claim_oldest(loop_id, code=ctx.loop.code_loop)
-    if claimed is not None:
-        _log_claim(ctx, loop_id, claimed, verbose)
-    return claimed
-
-
 def _log_claim(ctx, loop_id: str, claimed: Dict[str, Any], verbose: bool) -> None:
     """An unattended claim, as the log tells it."""
     ctx.ui.log(f"[{loop_id}] Took {claimed['id']}, "
@@ -1516,30 +1546,20 @@ def _log_claim(ctx, loop_id: str, claimed: Dict[str, Any], verbose: bool) -> Non
            else "the oldest in the buffer."), verbose)
 
 
-def _parallel_manual_step(
-    ctx,
-    state: ParallelState,
-    loop_id: str,
-    verbose: bool,
-    conjecture: str,
-    axioms: List[Dict[str, Any]],
-    axiom_ids: Set[str],
-    verifier_sys: Dict[str, str],
-) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """One manual planning step: the buffer on the menu. Loops until the operator commits to a
-    lemma, hands the loop to automation, asks for a re-plan, or quits — the
-    action is returned with the lemma, if any — and a quit stops the whole
-    run, not just this loop, and says so. A re-plan is recorded and handed
-    back to the scheduler, which writes the new plan (this worker, when no
-    other is free) before the menu comes back; the operator's own proof is
-    committed when the verifiers accept it and not otherwise, and the menu
-    comes right back."""
-    while True:
-        if not state.running():
-            # Settled (the operator's own proof may have done it) or
-            # stopped while the operator was busy: the run ends here
-            # rather than at another menu.
-            return "quit", None
+def _menu_step(ctx, state: ParallelState, axiom_ids: Set[str], *, once: bool) -> Optional[Choice]:
+    """One visit, from loop-0 or the menu hotkey. Only proof work needs a worker."""
+    verbose = state.verbose
+    with state.cond:
+        if not state.running() or (not once and ctx.run.mode != 'manual'):
+            return None
+        if state.menu_open:
+            # Coalesce duplicate hotkeys. Loop-0 must reschedule after the
+            # visit (it may have requested a review) or wake on shutdown.
+            if not once:
+                state.cond.wait_for(lambda: not state.menu_open or not state.running())
+            return None
+        state.menu_open = True
+    try:
         dag = ctx.dag
         susp = dag.suspension()
         snapshot = state.buffer.snapshot()
@@ -1563,9 +1583,12 @@ def _parallel_manual_step(
                 check_citations=_operator_citation_check(
                     dag, axiom_ids, susp.suspended
                 ),
+                once=once,
             )
         finally:
             ctx.run.at_menu.discard(me)
+        if not state.running() or choice.action == 'cancel':
+            return None
         if choice.action == "quit":
             ctx.ui.log(
                 "\nStopped by the operator; the DAG and the checkpoint "
@@ -1573,7 +1596,17 @@ def _parallel_manual_step(
                 verbose,
             )
             state.request_stop()
-            return "quit", None
+            return None
+        if choice.action == 'clear':
+            if state.clear_operator_note():
+                ctx.ui.log('Pending messages and replan reasons cleared. Reviewing without them.')
+            else:
+                ctx.ui.log('No pending planner feedback to clear.')
+            return None
+        if choice.action == 'message':
+            state.request_replan('Message from the operator:\n' + choice.notes[0])
+            ctx.ui.log('Message received. Planning review requested.')
+            return None
         if choice.action == "replan":
             # For the next plan only: the buffer was turned down, not
             # tried, so none of it goes on the reject list. A plan being
@@ -1587,58 +1620,69 @@ def _parallel_manual_step(
                    if superseded else "."),
                 verbose,
             )
-            return "replan", None
-        if choice.action == "auto":
-            ctx.run.mode = "auto"
-            ctx.ui.log(f"{loop_id} handed to automation. {ctx.run.hotkey.hint()}", verbose)
-            return "auto", None
-        if choice.action == "own_proof":
-            own = resolution.pin(choice.lemma or {}, conjecture)
-            own_id = str(own.get("id") or "").strip()
-            # A buffered id is claimed before the operator's proof is
-            # verified, the way a 'prove' pick is: a lemma another loop is
-            # proving is not the operator's to prove over (its slot would be
-            # freed under that loop, and the two would commit one id), and
-            # one still unclaimed must not be picked up by a loop while the
-            # verifiers run.
-            buffered = own_id in {e["lemma"]["id"] for e in state.buffer.snapshot()}
-            claimed = state.buffer.claim_id(loop_id, own_id) if buffered else None
-            if buffered and claimed is None:
-                ctx.ui.log(
-                    f"  {own_id} is claimed by another loop, which is "
-                    f"proving it; pick another, or let that loop finish.",
-                    verbose,
-                )
-                continue
-            verified = _verify_operator_proof(
-                ctx,
-                choice, dag, axioms, axiom_ids, susp.suspended,
-                conjecture, verifier_sys, verbose,
-            )
-            if verified is None:
-                if buffered:
-                    # Back in the buffer for any loop, this one included.
-                    state.buffer.release_claims(loop_id)
-                continue
-            lid, node, vh = verified
-            with _commit_section(ctx):
-                state.add_lemma(lid, node, vh, verbose, origin=(claimed or {}).get('origin_plan'))
-                state.buffer.consume(lid)
-            continue
-        # 'prove': a buffer lemma, claimed atomically, or a written one.
-        lemma = choice.lemma or {}
-        lemma_id = str(lemma.get("id") or "").strip()
-        if lemma_id in {e["lemma"]["id"] for e in snapshot}:
-            claimed = state.buffer.claim_id(loop_id, lemma_id)
-            if claimed is None:
-                ctx.ui.log(
-                    f"  {lemma_id} was claimed in the meantime; pick another.",
-                    verbose,
-                )
-                continue
-            return "prove", claimed
-        # A written lemma: its id is drawn already (the menu's new_id).
-        return "prove", resolution.pin(lemma, conjecture)
+            return None
+        if choice.action == 'auto':
+            ctx.run.mode = 'auto'
+            ctx.ui.log(f'Automation resumed. {ctx.run.hotkey.hint()}', verbose)
+            return None
+        if not once:
+            return choice
+        with state.cond:
+            state.picks.append(choice)
+        ctx.ui.log('Selection queued for an available worker.', verbose)
+        return None
+    finally:
+        with state.cond:
+            state.menu_open = False
+            state.cond.notify_all()
+
+
+def _one_time_menus(ctx, state: ParallelState, axiom_ids: Set[str]) -> None:
+    """Wait independently of the proof workers, not on the keyboard listener
+    itself: it must be free to pause before the menu takes over stdin."""
+    requested = ctx.run.hotkey.menu_requested
+    while state.running():
+        requested.wait()
+        requested.clear()
+        if not state.running():
+            return
+        try:
+            _menu_step(ctx, state, axiom_ids, once=True)
+        except CitationCheckpointError as exc:
+            state.stop_on_write_error(str(exc))
+        except Exception as exc:
+            ctx.ui.log(f'Manual menu failed: {exc}', err=True)
+        finally:
+            ctx.ui.done(ctx.loop.agent)
+
+
+def _manual_target(ctx, state: ParallelState, choice: Choice, axioms, axiom_ids,
+                   verifier_sys) -> Optional[Dict[str, Any]]:
+    """Run a menu pick on a worker. Never treat a stale buffer id as a new lemma."""
+    loop_id = ctx.loop.agent
+    lemma = choice.lemma or {}
+    if choice.buffered:
+        claimed = state.buffer.claim_id(loop_id, lemma['id'])
+        if claimed is None:
+            ctx.ui.log(f"{lemma['id']} is no longer available; pick another.")
+            return None
+        lemma = claimed
+    if choice.action == 'prove':
+        return resolution.pin(lemma, state.conjecture)
+    dag = ctx.dag
+    verified = _verify_operator_proof(
+        ctx, choice, dag, axioms, axiom_ids, dag.suspension().suspended,
+        state.conjecture, verifier_sys, state.verbose,
+    )
+    if verified is None:
+        if choice.buffered:
+            state.buffer.release_claims(loop_id)
+        return None
+    lid, node, vh = verified
+    with _commit_section(ctx):
+        state.add_lemma(lid, node, vh, state.verbose, origin=lemma.get('origin_plan'))
+        state.buffer.consume(lid)
+    return None
 
 
 def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str],
@@ -1647,18 +1691,14 @@ def _run_plan(ctx, state: ParallelState, verbose: bool, steering: Dict[str, str]
     either the worker's own (a stop of the run) or the task's, which the
     operator's replan sets (its model call in flight is then abandoned,
     and Cancelled raised), with the scheduler's planning flag cleared
-    however the round ends. The operator's note goes back for the next
-    plan however this one ends without a plan installed, a crash
-    included."""
+    however the round ends. Only installing a decision consumes the
+    pending operator notes."""
     worker_cancel = ctx.loop.cancel
     ctx.loop.cancel = Cancel(worker_cancel, cancel)
-    with state.cond:
-        operator_note = state.operator_note
     try:
         _plan_round(
             ctx, state, verbose, steering["planner_sys"], conjecture,
-            steering["comments_block"], steering["plan_axiom_block"], epoch,
-            operator_note)
+            steering["plan_axiom_block"], epoch)
     except Cancelled:
         if worker_cancel is not None and worker_cancel.is_set():
             raise           # the run is stopping, not just this plan
@@ -1701,7 +1741,7 @@ def _parallel_worker(
     — write a plan, write a batch of candidates, or claim a lemma and run
     the shared proof engine on it — until the worker spends its iteration
     budget, the run resolves, or it is stopped. steering holds the plan and
-    generate tasks' prompts: planner_sys, generator_sys, comments_block and
+    generate tasks' prompts: planner_sys, generator_sys and
     plan_axiom_block (the axioms both the planner and the generator are
     shown).
 
@@ -1794,27 +1834,12 @@ def _parallel_worker(
                 _run_generate(ctx, state, verbose, steering, conjecture,
                               needed, focus)
                 continue
-            if kind == "menu":
-                action, lemma = _parallel_manual_step(
-                    ctx,
-                    state, loop_id, verbose, conjecture,
-                    axioms, axiom_ids, verifier_sys,
-                )
-                if action == "quit":
-                    # The operator ended the run: stop every
-                    # loop (their in-flight lemmas stay in the checkpoint),
-                    # not just this one.
-                    state.request_stop()
-                    break
-                if action == "replan":
-                    # Back to the scheduler, which has a plan due.
+            if kind in ('menu', 'pick'):
+                choice = _menu_step(ctx, state, axiom_ids, once=False) if kind == 'menu' else payload
+                if choice is None:
                     continue
-                if action == "prove":
-                    fresh_target = lemma
-                else:  # 'auto': the operator delegated the pick.
-                    fresh_target = _auto_claim(ctx, state, loop_id, verbose)
+                fresh_target = _manual_target(ctx, state, choice, axioms, axiom_ids, verifier_sys)
                 if fresh_target is None:
-                    # Nothing to claim just now: the scheduler waits for it.
                     continue
             else:
                 fresh_target = payload
@@ -1943,9 +1968,6 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
     # own framing of the same list through axiom_block.
     plan_axiom_block = planner_axiom_block
     axiom_ids = {str(a["id"]) for a in axioms}
-    comments_block = _build_comments_block(ctx)
-    planner_sys = _planner_system(planner_sys, plan_axiom_block, comments_block)
-
     loop_ids = [f"loop-{i}" for i in range(parallel_loops)]
     state = ParallelState(ctx, loop_ids, ctx.settings.max_iterations,
                           conjecture, verbose)
@@ -2001,7 +2023,7 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         ctx.run.failed = True
         return ctx.dag
     steering = {"planner_sys": planner_sys, "generator_sys": generator_sys,
-                "comments_block": comments_block, "plan_axiom_block": plan_axiom_block}
+                "plan_axiom_block": plan_axiom_block}
 
     # A worker is restarted after a crash. A server context 400 (a
     # mis-sized --ctx-budget) is not a crash — every restart would 400 the
@@ -2146,11 +2168,18 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         for i, lid in enumerate(loop_ids)
     ]
     ctx.run.parallel = state
+    menu_thread = None
     try:
         # The DAG may settle the conjecture already (another user's pulled
         # file); after this, every commit is checked as it lands.
         state.check_dag()
         if state.running():
+            if ctx.run.hotkey.available and ctx.run.hotkey.menu_key:
+                menu_thread = threading.Thread(
+                    target=_one_time_menus, args=(ctx.for_loop(agent='menu'), state, axiom_ids),
+                    name='one-time-menu', daemon=True,
+                )
+                menu_thread.start()
             for t in threads:
                 t.start()
             # Joined here, on the main thread, which also answers a Ctrl-C
@@ -2160,6 +2189,9 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
         # workers' progress is safe, the first Ctrl-C can interrupt those.
         saved = _save_final_checkpoint(state)
     finally:
+        if menu_thread is not None:
+            ctx.run.hotkey.menu_requested.set()
+            menu_thread.join(timeout=1.0)
         ctx.run.parallel = None
     if ctx.run.sigint_count:
         # SIGINT raced the last worker's exit or the final checkpoint.

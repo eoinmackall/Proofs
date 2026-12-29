@@ -147,6 +147,7 @@ def setup_code(
                     limits_mod.total_memory(lim, code.loops),
                     limits_mod.total_tasks(lim, code.loops),
                     files=[settings_file] if settings_file is not None else [],
+                    comments=getattr(args, 'comments_file', None),
                 )
             except sandbox.SandboxError as e:
                 parser.error(str(e))

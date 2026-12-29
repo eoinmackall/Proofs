@@ -73,7 +73,7 @@ point, where the command's own docstring says what it does:
     marker and writes or updates the proofs block of DIR/.gitignore. It
     is safe to re-run, and refuses a DIR inside another workspace.
   * new creates conjectures/NAME/ under the workspace root with an empty
-    references/ directory, an empty conjecture.md and comments.md, and an
+    references/ directory, an empty conjecture.md, and an
     axioms.toml holding only a comment on its format. It refuses a NAME
     that is already there.
 
@@ -312,8 +312,8 @@ def build_parser() -> argparse.ArgumentParser:
              "workspace root.",
         description=(
             "Create conjectures/NAME/, relative to the workspace root, with "
-            "an empty references/ directory, an empty conjecture.md and "
-            "comments.md, and an axioms.toml holding only a comment on its "
+            "an empty references/ directory, an empty conjecture.md, "
+            "and an axioms.toml holding only a comment on its "
             "format. An existing NAME is refused. Write the statement into "
             "conjecture.md before proofs run."
         ),
@@ -330,7 +330,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Run the multi-agent proof loop on a conjecture. Anything after "
             "DIR is passed to the loop unchanged (--model, --mode, "
-            "--max-iterations, --parallel, ...)."
+            "--max-iterations, --parallel, ...). Use --comments FILE for "
+            "planner suggestions reread at every review. Press m to open "
+            "the menu once or h to toggle manual mode. See proofs run DIR --help."
         ),
     )
     p.add_argument("dir", metavar="DIR", help=_DIR_HELP)
@@ -779,7 +781,7 @@ def _cmd_new(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             workspace.NotInWorkspace) as e:
         parser.error(str(e))
     print(
-        f"Created {root}/: conjecture.md, comments.md, axioms.toml, "
+        f"Created {root}/: conjecture.md, axioms.toml, "
         f"references/.\n"
         f"Write the statement into {root / workspace.CONJECTURE_FILENAME}, "
         f"then: proofs run {root}"

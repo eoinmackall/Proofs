@@ -22,7 +22,7 @@ Layout:
         library/index.sqlite       <- gitignored: the library's index, built by proofs library update
         axioms.toml                <- committed: the results proofs may cite unproved (proofs/axioms)
         axioms.lock                <- committed with it: what proofs axioms lock/update pinned
-        comments.md                <- optional, gitignored: this user's notes, passed to the planner
+        comments.md                <- gitignored; used only if named with run --comments
         flake.nix, flake.lock      <- optional, committed: the maintainer's code tools
         tools.lock                 <- committed with them: the tools runs may use (codetools.py)
         scratch/<user_id>/<run_id>/  <- gitignored: the scripts of a run's live proof loops (run_code/files.py)
@@ -84,13 +84,6 @@ DAGS_DIRNAME = "dags"
 REFERENCES_DIRNAME = "references"
 # The axioms (proofs/axioms, which also names their lock), committed.
 AXIOMS_FILENAME = axioms_mod.AXIOMS_FILENAME
-# Free-form operator notes on possible approaches to a proof or
-# counterexample. Read once per run and handed to the planner verbatim on
-# every iteration; the planner is the only agent that sees it, and a
-# conjecture directory without the file runs without the section. Gitignored
-# and never committed or shared: each user keeps their own copy in their
-# own clone (see the README's "Comments" section).
-COMMENTS_FILENAME = "comments.md"
 # The scripts of a run with --tools (tools/run_code/files.py): one directory
 # per run under scratch/<user_id>/, local to the machine and never committed.
 SCRATCH_DIRNAME = "scratch"
@@ -101,8 +94,7 @@ AGENTS_DIR = "agents"
 #
 # Each entry maps the lookup name (what Paths.prompt_paths is keyed by) to
 # the path the prompt lives at, relative to the package's agents/. Prompts
-# are read only from there: a conjecture cannot replace one (comments.md is
-# how a conjecture steers the planner).
+# are read only from there: a conjecture cannot replace one.
 PROMPT_FILES: Dict[str, str] = {
     "planner.md": "planner.md",
     "lemma_generator.md": "lemma_generator.md",
@@ -264,7 +256,6 @@ class RunPaths:
     dags_dir: Path              # conjectures/algebra_example/dags/ (every run's lemma stream)
     references_dir: Path        # conjectures/algebra_example/references/ (source material)
     axioms: Path                # conjectures/algebra_example/axioms.toml
-    comments: Path              # conjectures/algebra_example/comments.md (optional, gitignored, per user)
     prompts: Dict[str, Path]    # "prover.md" -> its path in the package's agents/
 
 
@@ -282,8 +273,8 @@ def create(name: str, project_root: Optional[Path]) -> Path:
     proofs new. project_root is the workspace root (find_root()); None, no
     workspace, raises NotInWorkspace.
 
-    The source directory references/ and the files: conjecture.md and
-    comments.md empty, axioms.toml holding only a comment on its format (no
+    The source directory references/ and the files: conjecture.md empty,
+    axioms.toml holding only a comment on its format (no
     axioms, so no lock is needed yet). An existing
     directory is refused, never filled in: it may hold someone's work.
     Returns the new conjecture directory.
@@ -301,7 +292,6 @@ def create(name: str, project_root: Optional[Path]) -> Path:
     root.mkdir(parents=True)
     (root / REFERENCES_DIRNAME).mkdir()
     (root / CONJECTURE_FILENAME).write_text("", encoding="utf-8")
-    (root / COMMENTS_FILENAME).write_text("", encoding="utf-8")
     (root / AXIOMS_FILENAME).write_text(axioms_mod.TEMPLATE, encoding="utf-8")
     return root
 
@@ -420,7 +410,6 @@ def resolve(
     return RunPaths(root=root, conjecture=conjecture, dags_dir=dags_dir,
                     references_dir=root / REFERENCES_DIRNAME,
                     axioms=root / AXIOMS_FILENAME,
-                    comments=root / COMMENTS_FILENAME,
                     prompts=prompts)
 
 
@@ -456,9 +445,4 @@ def describe(paths: RunPaths) -> str:
             lines.append(f"  axioms={paths.axioms.name} ({n} axiom(s))")
         except axioms_mod.AxiomsError as e:
             lines.append(f"  axioms: {e}")
-    comments = paths.comments
-    if comments.is_file() and comments.read_text(encoding="utf-8").strip():
-        lines.append(
-            f"  comments={comments.name} passed to the planner verbatim as suggestions"
-        )
     return "\n".join(lines)

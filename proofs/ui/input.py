@@ -4,9 +4,8 @@ manual selection, and the readers the manual menu (loops/manual.py) uses.
 Two mechanisms, kept separate because they solve opposite problems:
 
   * The MENU (loops/manual.py) is line-oriented and reads with input()
-    (ask). It runs at exactly one point in the loop — the planning step —
-    and only when the loop has already stopped and is waiting for a
-    person, so ordinary cooked-mode input is exactly right: you get
+    (ask). It opens at selection time in manual mode, or on demand via
+    the one-time menu key. With the listener paused you get
     editing, backspace, and somewhere to type a lemma of your own. A
     pasted proof is read whole by read_block.
 
@@ -14,7 +13,8 @@ Two mechanisms, kept separate because they solve opposite problems:
     seconds into a prover call and you have changed your mind about who should
     be driving. Nothing can be read line-wise there, so a daemon thread
     watches stdin in cbreak mode and sets a flag that the loops check at
-    several points per iteration. It toggles, so it works in both directions;
+    several points per iteration. A separate event wakes the one-time
+    menu even while all the workers are busy. The mode key toggles;
     because the loop is blocked on HTTP, the press is acknowledged as soon as
     the current call returns and takes effect at the next planning step.
 
@@ -40,6 +40,7 @@ from __future__ import annotations
 import atexit
 import codecs
 import contextlib
+import contextvars
 import sys
 import threading
 import time
@@ -74,7 +75,7 @@ _SCROLL_KEYS = {
 
 
 class HotKey:
-    """Watches stdin for a single character while the main thread works.
+    """Watches stdin for the mode toggle, menu shortcut and scrolling.
 
     Usage:
 
@@ -94,15 +95,18 @@ class HotKey:
         enabled: bool = True,
         on_press: Optional[Any] = None,
         on_scroll: Optional[Callable[[str], None]] = None,
+        menu_key: str = '',
     ) -> None:
         # The toggle keys, none when disabled. on_scroll, when given, is
         # called with a scroll key's name (_SCROLL_KEYS): the listener runs
         # for it even with no toggle keys.
         self.keys = {k.lower() for k in keys if k.strip()} if enabled else set()
+        self.menu_key = menu_key.lower() if enabled else ''
+        self.menu_requested = threading.Event()
         self.on_press = on_press
         self.on_scroll = on_scroll
         self.available = bool(
-            (self.keys or on_scroll is not None)
+            (self.keys or self.menu_key or on_scroll is not None)
             and sys.stdin.isatty()
             and (_HAVE_TERMIOS or _HAVE_MSVCRT)
         )
@@ -196,6 +200,11 @@ class HotKey:
                     except Exception:
                         pass
                 continue
+            if ch and ch.lower() == self.menu_key:
+                self.menu_requested.set()
+                # Give the menu a chance to pause us before reading another key.
+                self._pause.wait(0.2)
+                continue
             if ch and ch.lower() in self.keys and not self._pressed.is_set():
                 self._pressed.set()
                 if self.on_press:
@@ -264,7 +273,8 @@ class HotKey:
         if not self.available or not self.keys:
             return ""
         keys = "/".join(sorted(self.keys))
-        return f"(press '{keys}' at any time to switch between manual and auto)"
+        menu = f", '{self.menu_key}' to open the menu once" if self.menu_key else ''
+        return f"(press '{keys}' to switch between manual and auto{menu})"
 
 
 class NullHotKey(HotKey):
@@ -274,6 +284,38 @@ class NullHotKey(HotKey):
         super().__init__(keys="", enabled=False)
 
 
+# A run can finish while the user is typing (even with just one worker).
+# Apply the same cancellation to every nested prompt, including pasted proofs.
+_menu_cancel: contextvars.ContextVar[Any] = contextvars.ContextVar('menu_cancel', default=None)
+
+
+@contextlib.contextmanager
+def menu_input(cancel: Any):
+    token = _menu_cancel.set(cancel)
+    try:
+        yield
+    finally:
+        _menu_cancel.reset(token)
+
+
+def _wait_for_input() -> bool:
+    cancel = _menu_cancel.get()
+    if cancel is None or not _HAVE_TERMIOS or not sys.stdin.isatty():
+        return True
+    while not cancel.is_set():
+        if select.select([sys.stdin], [], [], 0.1)[0]:
+            return True
+    return False
+
+
+def _line(prompt: str = '') -> str:
+    if prompt:
+        print(prompt, end='', flush=True)
+    if not _wait_for_input():
+        raise EOFError
+    return input()
+
+
 def ask(prompt: str) -> Optional[str]:
     """One line from the operator, stripped — or None at end of input
     (Ctrl-D, a closed stdin) or a KeyboardInterrupt. None is kept apart from
@@ -281,7 +323,7 @@ def ask(prompt: str) -> Optional[str]:
     "q" stood in for it once, and the statement prompt took it for a
     statement."""
     try:
-        return input(prompt).strip()
+        return _line(prompt).strip()
     except (EOFError, KeyboardInterrupt):
         print()
         return None
@@ -321,7 +363,7 @@ def _restore_terminal() -> None:
 atexit.register(_restore_terminal)
 
 
-def read_block(prompt: str) -> Optional[str]:
+def read_block(prompt: str, *, end: Optional[str] = None) -> Optional[str]:
     """A block of text, line breaks and all, from the operator — or None
     when they cancel (Ctrl-D on an empty block, or a KeyboardInterrupt
     where Ctrl-C raises one; in a proofs run, Ctrl-C stops the run as it
@@ -335,13 +377,13 @@ def read_block(prompt: str) -> Optional[str]:
     Editing is minimal: Backspace, and Ctrl-U to clear the current line;
     other keys that move the cursor are ignored.
 
-    Anywhere else — no terminal, or no termios (Windows) — the text is
-    read a line at a time and ended by a line holding a single ".".
+    With a single-character end marker, Enter adds a line break until
+    the marker is typed on its own line. Ctrl-D cancels the whole message.
+    Without a POSIX terminal, read lines up to that marker ('.' for proofs).
     """
-    sys.stdout.write(prompt)
-    sys.stdout.flush()
     if not (_HAVE_TERMIOS and sys.stdin.isatty()):
-        return _read_block_lines()
+        print(prompt, end='', flush=True)
+        return _read_block_lines(end or '.')
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     raw = termios.tcgetattr(fd)
@@ -361,9 +403,13 @@ def read_block(prompt: str) -> Optional[str]:
     try:
         _RAW_SAVED = (fd, saved)
         termios.tcsetattr(fd, termios.TCSADRAIN, raw)
-        sys.stdout.write(_PASTE_ON)
+        # Leave canonical mode before inviting a paste: its line buffer
+        # silently discards input beyond 4095 bytes on Linux.
+        sys.stdout.write(_PASTE_ON + prompt)
         sys.stdout.flush()
         while True:
+            if not _wait_for_input():
+                return None
             data = os.read(fd, 4096)
             if not data:
                 # End of input: the terminal hung up (an SSH session that
@@ -400,13 +446,20 @@ def read_block(prompt: str) -> Optional[str]:
                     else:
                         _put(buf, ch)
                     continue
-                if ch == "\r":
+                if end is not None and ch in ('\r', '\n'):
+                    if buf and buf[-1] == end and (len(buf) == 1 or buf[-2] == '\n'):
+                        sys.stdout.write('\n')
+                        return ''.join(buf[:-2])  # exclude the newline and marker
+                    if ch == '\r' and text.startswith('\n', i):
+                        i += 1
+                    _put(buf, '\n')
+                elif ch == "\r":
                     sys.stdout.write("\n")
                     return "".join(buf)
-                if ch == "\n":
+                elif ch == "\n":
                     _put(buf, "\n")
                 elif ch == "\x04":   # Ctrl-D
-                    if not buf:
+                    if end is not None or not buf:
                         sys.stdout.write("\n")
                         return None
                 elif ch in ("\x7f", "\x08"):
@@ -467,17 +520,23 @@ def _backspace(buf: List[str]) -> None:
         sys.stdout.write(f"\x1b[{len(line)}C")
 
 
-def _read_block_lines() -> Optional[str]:
-    """read_block without a terminal: lines up to one holding a single
-    ".", or None at end of input before any line."""
-    print('  (end the proof with a line holding a single ".")')
+def read_message() -> Optional[str]:
+    """Use the proof reader's unbounded lines but require an explicit send."""
+    return read_block('Message to the planner. Enter ! alone on a line to send; '
+                      'empty message or Ctrl-D cancels.\n', end='!')
+
+
+def _read_block_lines(end: str = '.') -> Optional[str]:
+    """A proof can also end at EOF; never send an unfinished message."""
+    if end == '.':
+        print('  (end the proof with a line holding a single ".")')
     lines: List[str] = []
     while True:
         try:
-            line = input()
+            line = _line()
         except (EOFError, KeyboardInterrupt):
             print()
-            return "\n".join(lines) if lines else None
-        if line.strip() == ".":
+            return "\n".join(lines) if lines and end == '.' else None
+        if line.strip() == end:
             return "\n".join(lines)
         lines.append(line)

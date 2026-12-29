@@ -50,17 +50,24 @@ Linux. The macOS backend is not yet tested on a Mac. Elsewhere a run with
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence
 
 # Set in the relaunched program: it is already inside the outer sandbox.
 INSIDE_ENV = "PROOFS_SANDBOXED"
+_COMMENTS_FD = "PROOFS_COMMENTS_FD"
+# A superseded review can still be opening the file as its replacement starts.
+_comments_lock = threading.Lock()
 BWRAP_ENV = "PROOFS_BWRAP"
 
 # What an execution may read: the system's software, read-only. Paths that
@@ -307,6 +314,66 @@ def python_paths() -> List[Path]:
     return paths
 
 
+def _open_comments(path: Path, directory: Optional[int] = None) -> int:
+    # A file replaced by a pipe between reviews must not hang the planner.
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
+    if directory is not None:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, dir_fd=directory)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, 'expected a regular file')
+    return fd
+
+
+def read_comments(path: Path) -> str:
+    """Open the selected file anew; outside-workspace paths may need a host open."""
+    if inside() and _COMMENTS_FD in os.environ:
+        channel = int(os.environ[_COMMENTS_FD])
+        os.set_inheritable(channel, False)
+        with _comments_lock, socket.fromfd(channel, socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+            client.sendall(b'?')
+            data, fds, _, _ = socket.recv_fds(client, 512, 1)
+        if not fds:
+            raise OSError(data.decode(errors='replace') or 'comments reader stopped')
+        fd = fds[0]
+    else:
+        fd = _open_comments(path)
+    with os.fdopen(fd, encoding='utf-8') as f:
+        return f.read()
+
+
+def _comments_channel(path: Path) -> int:
+    """For an external --comments file, a bind of one file would pin the old
+    inode across editor saves; a directory bind would expose its neighbours.
+    Before exec, leave a helper with only one operation: reopen this basename
+    in this directory, read-only. No path comes from the sandbox. The private
+    socket survives exec into proofs and closes when the run exits.
+    """
+    path = path.resolve(strict=True)
+    directory = os.open(path.parent, os.O_PATH | os.O_DIRECTORY)
+    client, host = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    if os.fork() == 0:
+        client.close()
+        try:
+            while host.recv(1):
+                try:
+                    fd = _open_comments(Path(path.name), directory)
+                except OSError as exc:
+                    host.sendall(str(exc).encode()[:512])
+                    continue
+                try:
+                    socket.send_fds(host, [b'+'], [fd])
+                finally:
+                    os.close(fd)
+        finally:
+            os._exit(0)
+    os.close(directory)
+    host.close()
+    client.set_inheritable(True)
+    return client.detach()
+
+
 def relaunch(
     workspace_root: Path,
     readable: Iterable[Path],
@@ -314,6 +381,7 @@ def relaunch(
     total_tasks: int,
     writable: Iterable[Path] = (),
     files: Iterable[Path] = (),
+    comments: Optional[Path] = None,
 ) -> None:
     """Re-exec this command inside the outer sandbox. Never returns.
 
@@ -343,6 +411,15 @@ def relaunch(
     sys.stdout.flush()
     sys.stderr.flush()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    env.pop(_COMMENTS_FD, None)
+    if comments is not None:
+        try:
+            # Both the command-line path and its target must remain visible.
+            root = workspace_root.resolve()
+            if not (_under(comments, root) and _under(comments.resolve(), root)):
+                env[_COMMENTS_FD] = str(_comments_channel(comments))
+        except OSError as exc:
+            raise SandboxError(f'--comments {comments}: {exc}') from exc
     os.execvpe(argv[0], argv, env)
 
 

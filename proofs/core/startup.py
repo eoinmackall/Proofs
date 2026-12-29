@@ -150,7 +150,8 @@ You can cross between them mid-run, in either direction, without restarting.
 'h' toggles: press it during a planner, prover, verifier or reviser call and
 the mode flips at the next planning step, which is the earliest a change of
 mode can mean anything. 'a' at the menu does the same thing for the case where the
-menu is already up and the listener is therefore paused. See ui/input.py
+menu is already up and the listener is therefore paused. 'm' opens the menu
+once without changing mode, including during model calls. See ui/input.py
 for why one of these is a keystroke and the other is a line of input.
 
 Usage
@@ -174,13 +175,9 @@ reads the DAG. The run shows every axiom in full to the planner, the lemma
 generator, the prover and the reviser on every call (the list is capped, so
 it always fits), and the verifiers the statements of the ones a proof cites.
 
-A conjecture directory may also carry a comments.md beside its
-conjecture.md: free-form operator notes on possible approaches to a proof or
-a counterexample. The run reads it once and hands it to the planner verbatim
-on every call as a "Human comments" section — the planner is told to treat
-it as suggestions to weigh, not as instructions. No other agent sees the file, and
-a directory without one runs without the section. The file is gitignored and
-never committed or shared: each user keeps their own.
+Only --comments FILE supplies standing suggestions. Each planning round
+rereads that file. The menu's 'm' requests one review with a message.
+Neither form of guidance is evidence, and only the planner sees it.
 
 Sharing a conjecture
 --------------------
@@ -227,6 +224,7 @@ from ..loops.models import build as build_models
 from ..loops.parallel import run_parallel
 from ..loops.reasoning import _fail_context_length, _fail_terminal
 from ..planning.records import valid_id
+from ..tools.run_code import sandbox
 from ..tools.run_code.setup import add_code_flags, setup_code
 from ..ui import live
 from ..ui.input import HotKey
@@ -279,6 +277,11 @@ def main(
              f"{workspace.CONJECTURE_FILENAME}: a name under the workspace "
              f"root's {workspace.CONJECTURES_ROOT}/, or a path to it "
              "(required)",
+    )
+    parser.add_argument(
+        '--comments', dest='comments_file', type=Path, metavar='FILE',
+        help='UTF-8 file of suggestions for the planner only. Reread at every '
+             'planning step during this invocation; no default file.',
     )
     add_settings_file_flag(parser)
     add_settings_flags(parser)
@@ -342,7 +345,11 @@ def main(
     parser.add_argument(
         "--hotkey", default=HOTKEY_KEYS,
         help=f"Key that toggles between manual and automatic mid-run "
-             f"(default: {HOTKEY_KEYS!r}). Pass '' to disable the listener.",
+             f"(default: {HOTKEY_KEYS!r}). Pass '' to disable both shortcuts.",
+    )
+    parser.add_argument(
+        '--menu-hotkey', default='m', metavar='KEY',
+        help="Open the manual menu once without changing mode (default: 'm'; '' disables it).",
     )
     parser.add_argument(
         "--ui", choices=("auto", "live", "plain"), default="auto",
@@ -358,6 +365,16 @@ def main(
     add_tool_flags(parser)
     add_code_flags(parser)
     args = parser.parse_args(argv)
+    if args.menu_hotkey and (len(args.menu_hotkey) != 1 or args.menu_hotkey.isspace()):
+        parser.error('--menu-hotkey must be a single key or empty')
+    if args.menu_hotkey and args.menu_hotkey.lower() in args.hotkey.lower():
+        parser.error('--menu-hotkey and --hotkey must be different')
+    if args.comments_file is not None:
+        args.comments_file = args.comments_file.absolute()
+        try:
+            sandbox.read_comments(args.comments_file)
+        except (OSError, UnicodeError) as exc:
+            parser.error(f'--comments {args.comments_file}: {exc}')
     if args.plan is not None and not valid_id(args.plan):
         parser.error('--plan requires a complete 64-character lowercase SHA-256 hash')
     if args.plan and args.independent:
@@ -414,7 +431,10 @@ def main(
         return  # unreachable; parser.error exits, but keeps type checkers calm
 
     ctx.paths = Paths.from_run_paths(paths)
+    ctx.paths.comments_file = args.comments_file
     ctx.ui.log(workspace.describe(paths), args.verbose)
+    if args.comments_file is not None:
+        ctx.ui.log(f'  comments={args.comments_file} (reread at each planning step)', args.verbose)
     try:
         fresh = args.fresh or bool(args.plan) or (args.independent and not args.resume)
         run = start_run(ctx, paths.root, fresh=fresh, resume=args.resume,
@@ -445,6 +465,7 @@ def main(
     ctx.run.hotkey = HotKey(
         args.hotkey,
         enabled=bool(args.hotkey),
+        menu_key=args.menu_hotkey,
         on_press=lambda: ctx.ui.log(
             f"\nMode change queued: "
             f"{'automatic' if ctx.run.mode == 'manual' else 'manual'} "
@@ -454,10 +475,8 @@ def main(
         on_scroll=getattr(ctx.ui, "scroll", None),
     ).start()
     ctx.ui.listen(ctx.run.hotkey)
-    if ctx.run.mode == "auto" and ctx.run.hotkey.hint():
-        ctx.ui.log(f"mode=auto {ctx.run.hotkey.hint()}", args.verbose)
-    elif ctx.run.mode == "manual":
-        ctx.ui.log("mode=manual — you pick the lemma at every planning step.", args.verbose)
+    if ctx.run.hotkey.hint() or ctx.run.mode == 'manual':
+        ctx.ui.log(f'mode={ctx.run.mode} {ctx.run.hotkey.hint()}'.rstrip(), args.verbose)
 
     # Ctrl-C writes the checkpoint from the shared state (ctx.run.parallel)
     # and exits 130; a second Ctrl-C force-quits. The handler only counts

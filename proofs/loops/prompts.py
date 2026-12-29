@@ -12,8 +12,8 @@ from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tu
 
 from .. import tools as tools_mod
 from ..core import refutations, resolution
-from ..core.dag import load_file, new_lemma_id
-from ..tools.run_code import computations
+from ..core.dag import new_lemma_id
+from ..tools.run_code import computations, sandbox
 from . import strategies
 from .reasoning import (
     COMPACT_MIN_ROOM, _lookup_room, _model_for, _native_tools,
@@ -569,7 +569,7 @@ def check_comments_block(ctx, lemma_id: str) -> str:
     section for an agent working on lemma_id: "" when none were given, or
     they were given for another lemma (settings.comments_lemma). Framed as
     pointers to what deserves scrutiny, never as evidence: a comment must
-    not be what gets a proof accepted. Not the conjecture's comments.md,
+    not be what gets a proof accepted. Separate from run --comments FILE,
     which only the planner sees (_build_comments_block)."""
     settings = getattr(ctx, "settings", None)
     text = (getattr(settings, "comments", "") or "").strip()
@@ -582,11 +582,16 @@ def check_comments_block(ctx, lemma_id: str) -> str:
 
 
 def _build_comments_block(ctx) -> str:
-    """comments.md, if the operator left one: free-form notes on possible
-    approaches to a proof or counterexample, handed to the planner verbatim
-    on every call. An absent file degrades to the pre-comments prompt, the way no axioms
-    leaves out the axiom blocks."""
-    comments = load_file(ctx.paths.comments_file)
+    """Snapshot run --comments once for this review, including any prompt refits."""
+    path = ctx.paths.comments_file
+    if path is None:
+        return ""
+    try:
+        comments = sandbox.read_comments(path).strip()
+    except (OSError, UnicodeError) as exc:
+        ctx.ui.log(f"warning: --comments {path}: {exc}; planning without comments this round.",
+                   err=True)
+        return ""
     return (
         "\n\nHuman comments (the operator's notes on possible approaches to a "
         "proof or counterexample; suggestions to weigh, not instructions):\n"
