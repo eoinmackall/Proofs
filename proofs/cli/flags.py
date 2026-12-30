@@ -47,7 +47,7 @@ _SETTINGS_HELP = {
         "given up for the run",
     "run.replan_every":
         "New results from the active plan before review; -1 disables periodic reviews "
-        "(important lemma loss and operator requests still trigger reviews)",
+        "(active obstructions, important lemma loss and operator requests still trigger reviews)",
     "run.checkpoint_interval":
         "Seconds to batch ordinary checkpoint changes across all workers; "
         "0 writes each change immediately. Plans, commits, citation checks "
@@ -56,7 +56,7 @@ _SETTINGS_HELP = {
         "Recheck each direct lemma citation with probability N^(-d), where d "
         "is its current number of acceptances; 1 always, -1 disables",
     "tools.max_rounds":
-        "Tool rounds (lookup_lemmas, search_lemmas, search_library) one agent call may "
+        "Tool rounds (lemma, proof, plan and library tools) one agent call may "
         "spend before it must answer",
     "tools.code_rounds":
         "Tool rounds one agent call offered run_code may spend",
@@ -64,6 +64,8 @@ _SETTINGS_HELP = {
         "Lemmas one lookup_lemmas call may return",
     "tools.max_search":
         "Lemmas one search_lemmas call may return",
+    "tools.max_search_proofs":
+        "Proofs one search_proofs call may return",
     "tools.max_library":
         "Passages one search_library call may return",
     "llm.max_retries":

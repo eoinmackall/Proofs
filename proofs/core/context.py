@@ -144,6 +144,10 @@ class RunState:
     # started the first time search_lemmas is offered and kept up to date
     # by the commits; None until then.
     search_index: Any = None
+    # Proof text is read from disk only on demand. The first search builds
+    # the index; subsequent searches reconcile it to the caller's snapshot.
+    proof_index: Any = None
+    proof_index_lock: Any = field(default_factory=threading.Lock)
     # Whether the conjecture's library can be searched (tools/search_library),
     # looked up the first time an agent could be offered it; None until then.
     library: Any = None

@@ -7,7 +7,8 @@ urgent task there is (ParallelState.next_task):
 
   plan      review the run's strategy on startup without one, after
             run.replan_every results from it, when an important lemma
-            becomes unavailable, or when the operator asks
+            becomes unavailable, on a new direct obstruction, or when
+            the operator asks
   generate  restock the buffer with up to k fresh candidate lemmas
             (batch_size) — when the stock falls to one batch, or when
             workers have nothing to claim. A single worker therefore keeps
@@ -34,6 +35,7 @@ import re
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -42,9 +44,10 @@ from .. import tools as tools_mod
 from ..core import merkle, resolution, streams
 from ..core.audits import CitationCommitError
 from ..core.refresh import publish as publication
-from ..planning.decisions import decide, validate_write
+from ..planning.decisions import PlanningDecision, require_responses, revalidate, validate_write
 from ..planning.graph import PlanGraph
-from ..planning.records import Plan
+from ..planning.obstructions import Assessment
+from ..planning.records import Annotation, Plan
 from ..planning.state import PlanningState, Review
 from ..planning.storage import DIR_NAME as PLANS_DIR, PlanStore
 from ..workspace import settings as settings_mod
@@ -81,6 +84,15 @@ LOOP_RESTART_DELAY = 10
 # How long a plan or generate task waits before it is tried again after a
 # round that came back with nothing usable.
 STEERING_RETRY_DELAY = 10
+MAX_PLANNER_REJECTIONS = 3
+
+
+@dataclass(frozen=True)
+class _PlanRetry:
+    """Scheduler state, not an operator message or a published decision."""
+    failures: int = 0
+    feedback: str = ''
+    paused_at: int | None = None  # proof snapshot, not buffer or reject-list activity
 
 
 def batch_size(ctx_budget: int, loops: int) -> int:
@@ -431,6 +443,7 @@ class ParallelState:
         self.idle = 0
         self.not_before: Dict[str, float] = {}
         self.hold: Dict[str, Tuple[Any, ...]] = {}
+        self.plan_retry = _PlanRetry()
         self.write_failed = threading.Event()
         self.rejected_lemmas: List[Dict[str, str]] = []
         self.rejected_lock = threading.Lock()
@@ -542,6 +555,8 @@ class ParallelState:
         A worker with none of these waits — on_wait is told, once — until
         something changes. No new batch is written while a new plan is
         being written: it would be steered by the plan on its way out."""
+        # Work from the last planning snapshot. A checkout in progress
+        # must not interrupt workers claiming ordinary tasks.
         claimed = None
         waited = False
         with self.cond:
@@ -594,6 +609,11 @@ class ParallelState:
         return ("prove", claimed)
 
     def _plan_due_locked(self) -> bool:
+        if self.plan_retry.paused_at is not None:
+            if self.plan_retry.paused_at == self.ctx.run.snapshot_number:
+                return False
+            # Fresh evidence earns another attempt, still with the last diagnostic.
+            self.plan_retry = _PlanRetry(feedback=self.plan_retry.feedback)
         return self.feedback.due(self.ctx.settings.replan_every, self.ctx.run.dag)
 
     def _restock_locked(self, code: bool) -> int:
@@ -689,6 +709,7 @@ class ParallelState:
             self.planning = False
         self.not_before.pop('planner', None)
         self.hold.pop('planner', None)
+        self.plan_retry = _PlanRetry()
         self.feedback.requested = True
         self.cond.notify_all()
         return superseded
@@ -712,6 +733,26 @@ class ParallelState:
                 return
             self.not_before[name] = time.monotonic() + STEERING_RETRY_DELAY
             self.cond.notify_all()
+
+    def reject_plan(self, epoch: int, snapshot: int, reason: str) -> None:
+        """Limit paid retries of unusable decisions without consuming the review.
+        A change during the last call counts: pause on its inputs, not today's."""
+        with self.cond:
+            if epoch != self.plan_epoch or not self.running() or (self.plan_cancel and self.plan_cancel.is_set()):
+                return
+            failures = self.plan_retry.failures + 1
+            feedback = (f'Previous planner decision rejected (attempt {failures}): {reason}\n'
+                        'Nothing from that answer was published. Return a complete corrected decision, '
+                        'including all required responses and any notes you still intend to publish.\n\n')
+            paused = failures >= MAX_PLANNER_REJECTIONS
+            self.plan_retry = _PlanRetry(failures, feedback, snapshot if paused else None)
+            if paused:
+                action = 'Pausing automatic retries until the proof DAG changes or you request a review.'
+            else:
+                self.retry_later('planner', epoch)
+                action = f'Retrying in {STEERING_RETRY_DELAY}s.'
+        self.ctx.ui.log(f'Planner decision rejected ({failures}/{MAX_PLANNER_REJECTIONS}): '
+                        f'{reason}. {action}', err=True)
 
     def hold_until_changed(
         self, name: str, inputs: Tuple[Any, ...], epoch: Optional[int] = None,
@@ -738,30 +779,36 @@ class ParallelState:
     def _stuck_locked(self) -> bool:
         """Whether the run can never move again: every live worker is
         waiting here for a task, and the only one any of them could take is
-        a steering prompt held for being too large (hold_until_changed)
-        whose inputs have not changed — a generator's, or the planner's
-        while there is no plan to steer by. Nothing left running could
+        a held steering task — the generator, or the planner while there
+        is no plan to steer by. Nothing left running could
         change those inputs, so the wait would be for ever. Call with cond
         held; every worker that comes back here asks it, and one leaving
         its loop wakes the rest to ask (note_loop_exit)."""
-        if not self.hold or self.planning or self.generators:
+        no_plan = self.plan is None and self.plan_retry.paused_at is not None
+        if self.planning or self.generators or not (self.hold or no_plan):
             return False
         with self.state_lock:
             if self.idle < len(self.live):
                 return False
+        if no_plan:
+            return not self.has_work()
         inputs = _steering_inputs(self)
         held = [name for name, was in self.hold.items()
                 if was == inputs and (name == "generator" or self.plan is None)]
         return bool(held) and not self.has_work()
 
     def _stop_stuck_locked(self) -> None:
-        held = "planner's" if "planner" in self.hold and self.plan is None else "lemma generator's"
-        self.ctx.ui.log(
-            f"The {held} prompt does not fit the context window even with no "
-            f"lemmas shown in full, and no loop has work left that could "
-            f"change it. Stopping the run: re-run with a larger budget "
-            f"(--ctx-budget, up to the server's window) or a smaller part.",
-            self.verbose)
+        if self.plan is None and self.plan_retry.paused_at is not None:
+            self.ctx.ui.log('Stopping: no usable initial plan and no work left that could '
+                            'change the proof DAG. Resume to retry planning.', err=True)
+        else:
+            held = "planner's" if "planner" in self.hold and self.plan is None else "lemma generator's"
+            self.ctx.ui.log(
+                f"The {held} prompt does not fit the context window even with no "
+                f"lemmas shown in full, and no loop has work left that could "
+                f"change it. Stopping the run: re-run with a larger budget "
+                f"(--ctx-budget, up to the server's window) or a smaller part.",
+                self.verbose)
         self.ctx.run.failed = True
         self._stop_all()
 
@@ -785,13 +832,22 @@ class ParallelState:
         with self.cond:
             return self.plan.view() if self.plan else None
 
-    def publish_results(self, plan: Plan | None = None, model: str = '') -> None:
+    def load_plans(self, active: Plan | None) -> PlanGraph:
+        """Reviews and installations need the active plan on disk. Ordinary
+        workers only use the last snapshot. Call under decision_lock, not cond."""
+        graph = self.plan_store.load()
+        if active and active.id not in graph.plans:
+            raise RunError(f'Active plan {active.id} is missing; restore its plan stream.')
+        return graph
+
+    def publish_results(self, plan: Plan | None = None, model: str = '',
+                        annotations: tuple[Annotation, ...] = ()) -> None:
         """Only at a review or clean shutdown. Don't clear work that arrived
         while the batch was being appended, or any work on a failed write."""
         with self.cond:
             batch = self.feedback.unpublished.copy()
         try:
-            self.plan_store.publish(batch, plan, model)
+            self.plan_store.publish(batch, plan, model, annotations)
         except OSError as e:
             raise RunError(f'Could not publish planning progress: {e}') from e
         with self.cond:
@@ -814,7 +870,8 @@ class ParallelState:
             self.ctx.ui.log(f'{exc}. Resume to reconcile pending plan results.', err=True)
 
     def install_plan(self, plan: Plan, epoch: int, review: Review, shown: set[str],
-                     write: bool, model: str) -> bool:
+                     write: bool, model: str, annotations: tuple[Annotation, ...] = (),
+                     responses: frozenset[str] = frozenset()) -> bool:
         # Once we start appending, an operator request must follow this
         # decision, not supersede it. No scheduler lock across the I/O.
         with self.decision_lock, _commit_section(self.ctx):
@@ -825,19 +882,27 @@ class ParallelState:
             # the proposal. Recheck under the normal publication locks, not
             # against the model's (potentially much older) prompt snapshot.
             with publication(self.ctx) as dag:
-                graph = self.plan_store.load()
-                if review.active and review.active.id not in graph.plans:
-                    raise RunError(f'Active plan {review.active.id} is missing; restore its plan stream.')
+                graph = self.load_plans(review.active)
                 if write:
                     validate_write(plan, graph, dag)
                 elif plan.id not in graph.plans:
                     raise ValueError('the chosen plan is no longer available')
-                if not self.running():
+                notes = revalidate(annotations, graph, dag, lambda msg: self.ctx.ui.log(msg, err=True))
+                # A challenge that lost its support cannot satisfy a required
+                # response. New, unseen warnings will trigger their own review.
+                responses = require_responses(plan, graph, dag, notes, responses,
+                                              review.obstruction_ids if plan == review.active else None)
+                if not self.running() or (self.plan_cancel and self.plan_cancel.is_set()):
                     return False
-                self.publish_results(plan if write and plan.id not in graph.plans else None, model)
+                new = plan if write and plan.id not in graph.plans else None
+                self.publish_results(new, model, notes)
+                if notes or new:
+                    graph = self.plan_store.load()
                 with self.cond:
-                    self.feedback.apply(plan, review, shown, dag)
+                    self.feedback.graph = graph
+                    self.feedback.apply(plan, review, shown, dag, responses, notes)
                     self.feedback.prune(dag)
+                    self.plan_retry = _PlanRetry()
                     self.operator_note = ''
             if not self.write_checkpoint():
                 raise RunError('Could not checkpoint the new plan')
@@ -1028,6 +1093,7 @@ class ParallelState:
             if lid in graph.results.get(pid, ()):
                 self.feedback.unpublished.pop(lid, None)
         self.feedback.prune(self.ctx.dag)
+        self.feedback.observe(self.ctx.dag)
         # A claim survives only where its loop holds the lemma in flight;
         # any other claim (taken, but no round published) is released.
         held = {
@@ -1184,15 +1250,21 @@ def _plan_round(
     # Snapshot the comments once, outside both the scheduler lock and
     # the prompt builder (which may run repeatedly for one review).
     comments_block = _build_comments_block(ctx)
-    graph = state.plan_store.load()
-    with state.cond:
-        dag = ctx.dag
-        changed = state.feedback.observe(dag)
-        state.feedback.prune(dag)
-        review = state.feedback.snapshot()
-        operator_note = state.operator_note
-        legacy = state.feedback.legacy
-        pending = state.feedback.unpublished.copy()
+    with state.decision_lock:
+        if state.superseded(epoch):
+            return False
+        graph = state.load_plans(state.plan)
+        with state.cond:
+            snapshot = ctx.run.snapshot_number
+            dag = ctx.dag
+            state.feedback.graph = graph
+            changed = state.feedback.observe(dag)
+            state.feedback.prune(dag)
+            review = state.feedback.snapshot()
+            operator_note = state.operator_note
+            correction = state.plan_retry.feedback
+            legacy = state.feedback.legacy
+            pending = state.feedback.unpublished.copy()
     if changed:
         state._checkpoint_changed()
     if pending:
@@ -1201,9 +1273,10 @@ def _plan_round(
             overlay.results[pid].add(lid)
         graph = graph.merged(overlay)
     susp = dag.suspension()
-    if review.active and review.active.id not in graph.plans:
-        raise RunError(f'Active plan {review.active.id} is missing; restore its plan stream.')
     plan = review.active.view() if review.active else legacy
+    if review.active:
+        plan.update(Assessment(graph, dag.lemmas, susp.suspended).summary(
+            review.active.id, priority=review.obstruction_ids))
     current = (f'Current plan:\n{json.dumps(plan, indent=2)}\n\n' if plan else '')
     notices = ''.join(f'Lemma {lid} is no longer available. Reassess the strategy in light '
                       'of this change.\n' for lid in sorted(review.unavailable))
@@ -1217,7 +1290,7 @@ def _plan_round(
         def build_plan() -> Tuple[str, Optional["tools_mod.ToolSet"]]:
             return (
                 f"Conjecture:\n{conjecture}\n\n"
-                f"{current}{notices}Proved lemmas so far:\n{planning_view(ctx, dag, susp.suspended, shown)}"
+                f"{current}{notices}{correction}Proved lemmas so far:\n{planning_view(ctx, dag, susp.suspended, shown)}"
                 f"{plan_axiom_block}{comments_block}\n\n"
                 f"{rejected}\n"
                 + (f"\n{note}\n" if note else ""),
@@ -1231,6 +1304,7 @@ def _plan_round(
                 "the axioms block": plan_axiom_block,
                 "the comments": comments_block,
                 "operator feedback": note,
+                "the previous decision error": correction,
                 "the plan": current,
                 "the rejected lemmas": rejected,
             },
@@ -1294,37 +1368,37 @@ def _plan_round(
         )
         state.hold_until_changed("planner", inputs, epoch)
         return False
-    if _status == "ceiling":
-        # A plan is one object, not a list: half of one would steer the
-        # run on gaps never weighed against the rest, so it is not salvaged.
-        ctx.ui.log(
-            "The parallel planner ran out of its context window; its "
-            "partial plan is discarded.",
-            verbose,
-        )
+    if not state.running() or (ctx.loop.cancel and ctx.loop.cancel.is_set()):
+        return False
+    if _status == 'ceiling':
+        state.reject_plan(epoch, snapshot, 'the reply ran out of context; give a shorter complete decision')
+        return False
+    if _status:
+        # A server outage is not a rejected decision.
+        state.retry_later('planner', epoch)
+        return False
     plan_res = parse_json_or_none(text, expect=('action',)) if text else None
     if plan_res is None and text:
         plan_res = extract(
             ctx,
             'Extract the final action: keep_current_plan, select_plan with id, or '
             'write_plan with the full strategy, parents and ordered priorities. '
-            'Never infer an action or ID not supplied.',
+            'Preserve obstructions, challenges, supports, uses_proof flags and obstruction_responses. '
+            'Never infer an action, annotation, response or ID not supplied.',
             text,
             PLANNER_SCHEMA,
             "planner",
             verbose,
         )
     try:
-        chosen = decide(plan_res if isinstance(plan_res, dict) else {}, graph, review.active, dag)
-        installed = state.install_plan(chosen, epoch, review, shown,
-                                       plan_res['action'] == 'write_plan', _served_model(ctx, 'planner'))
+        decision = PlanningDecision.parse(
+            plan_res if isinstance(plan_res, dict) else {}, graph, review.active, dag,
+            lambda msg: ctx.ui.log(msg, err=True), shown=review.obstruction_ids)
+        chosen = decision.plan
+        installed = state.install_plan(chosen, epoch, review, shown, decision.write,
+                                       _served_model(ctx, 'planner'), decision.annotations, decision.responses)
     except ValueError as exc:
-        ctx.ui.log(
-            f"Parallel planner gave no usable plan ({exc}); retrying in "
-            f"{STEERING_RETRY_DELAY}s.",
-            verbose,
-        )
-        state.retry_later("planner", epoch)
+        state.reject_plan(epoch, snapshot, str(exc))
         return False
     if not installed:
         ctx.ui.log('Dropping the review: ' + ('superseded by the operator.' if state.superseded(epoch)
@@ -1366,15 +1440,15 @@ def _generate_round(
     with state.cond:
         dag = ctx.dag
         state.feedback.prune(dag)
-        review = state.feedback.snapshot()
-    assert review.active is not None
-    plan = review.active.view()
+        progress = state.feedback.progress()
+    assert progress.active is not None
+    plan = progress.active.view()
     susp = dag.suspension()
-    plan['unavailable'] = [lid for lid in review.important
+    plan['unavailable'] = [lid for lid in progress.important
                            if lid not in dag.lemmas or lid in susp.suspended]
     buffer_snapshot = state.buffer.snapshot()
     rejected = rejected_block(ctx, state.rejected_snapshot())
-    strategies.for_planning(ctx, dag, susp.suspended, strategies.plan_query(conjecture, plan), review,
+    strategies.for_planning(ctx, dag, susp.suspended, strategies.plan_query(conjecture, plan), progress,
                             generator=True)
     priorities = plan.get("priorities") or []
     focus_note = (
@@ -1467,7 +1541,7 @@ def _generate_round(
     for raw in lemmas:
         cand = _clean_candidate(ctx, raw, conjecture)
         if cand is not None:
-            cand['origin_plan'] = review.active.id
+            cand['origin_plan'] = progress.active.id
             fresh.append(cand)
     added, duplicates = state.buffer.fill(
         fresh, taken=state.in_flight_statements(), owner=ctx.loop.agent,
@@ -2011,7 +2085,8 @@ def run_parallel(ctx, parallel_loops: int, verbose: bool = True) -> Dict[str, An
             verbose,
         )
     elif ctx.run.initial_plan:
-        state.feedback.active = state.plan_store.load().plans.get(ctx.run.initial_plan)
+        state.feedback.graph = state.plan_store.load()
+        state.feedback.active = state.feedback.graph.plans.get(ctx.run.initial_plan)
         if state.plan is None:
             raise RunError(f'No such plan: {ctx.run.initial_plan}')
         ctx.ui.log(f'Active plan {state.plan.id}: {state.plan.title}', verbose)

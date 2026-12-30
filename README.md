@@ -35,7 +35,8 @@ With the default single worker, that comes to:
    strategy — a summary and an ordered list of priorities — working either
    toward a proof of the conjecture or — where it looks false — toward a
    concrete counterexample to it. It reviews the active plan every
-   `run.replan_every` (5) results from that plan, when an important lemma
+   `run.replan_every` (5) results from that plan, when a direct obstruction
+   becomes active, when an important lemma
    becomes unavailable, or when the operator asks.
 2. **Lemma generator** (`lemma_generator.md`) turns the
    plan into candidate lemmas in a shared buffer. The code gives each
@@ -756,7 +757,7 @@ server options.
 | `--max-model-errors N` | `run.max_model_errors`, 3 | Unusable prover replies in a row (unreadable, empty, bad citations or script references) one round may have before the lemma is given up for the pass. Each is sent back to the prover, with what was wrong, to correct; none counts as a round. Also taken by `proofs repair`. |
 | `--max-new-lemmas N` | `run.max_new_lemmas`, 3 | How many times the reviser may replace a loop's lemma with a new one, each replacement restarting the prover rounds; `0` never. Also taken by `proofs repair`. |
 | `--max-rejected-lemmas N` | `run.max_rejected_lemmas`, 4 | How many of the most recently rejected lemmas — ones that went through every prover round without being proved — the planning agents are shown, by statement only. `0` shows none. |
-| `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which takes `--max-proof-attempts` only with `--full --repair`). |
+| `--max-loop-restarts`, `--max-tool-rounds`, `--max-code-rounds`, `--max-lookup`, `--max-search`, `--max-search-proofs`, `--max-library`, `--max-retries`, `--max-compaction-passes` | see [Settings](#settings) | Override one setting for this run; `-1` for no limit. All but `--max-loop-restarts` are also taken by `proofs repair` and `proofs verify` (which takes `--max-proof-attempts` only with `--full --repair`). |
 | `--strategy NAME[,DIAL]` | `none` for run; `recent` for repair | Supplement the planning window with `none`, `recent`, `random,BETA`, `depth,JITTER`, `breadth`, `relevance` or `popular`. See [The lemma window and tools](#the-lemma-window-and-tools). Also taken by `proofs repair`. |
 | `--window-size N` | 30 | Supplementary lemma window size; `recent` shows at most ⌊N/2⌋ from each of `--lemmas-all` and `--my-lemmas`. `-1` shows all. Also taken by `proofs repair`. |
 | `--lemmas-all N` | ⌊`--window-size`/2⌋ | `--strategy recent`: how many of the most recently proved lemmas (anyone's) the agents see. `-1` shows all. Also taken by `proofs repair`. |
@@ -830,22 +831,42 @@ lemmas out:
 * `lookup_lemmas` reads lemmas by id — ids from a `cited_lemmas` list or
   from search results.
 
-Neither returns a suspended lemma, and search leaves out the lemmas the
-prompt already shows in full. When the window holds every lemma, no tool
-is sent.
+Neither returns a suspended lemma, and `search_lemmas` leaves out the
+statements already shown in full.
 
-A third, `search_library`, searches the conjecture's [library](#the-library)
+The planner, lemma generator, prover and reviser can also read proofs,
+even when every statement fits in the window. Verifiers cannot.
+
+* `lookup_proof(lemma_id)` reads one proof directly from its stream.
+* `search_proofs(query, offset=0)` searches **proof text**, across all
+  available lemmas regardless of plan. As with statement search, use words,
+  `"quoted phrases"` or prefixes like `vacu*`. Results are ranked by BM25,
+  up to `tools.max_search_proofs` (3) per page. Pass `next_offset` as
+  `offset` to continue. A separate in-memory FTS5 index is built on the
+  first proof search, then updated on demand to match the caller's DAG
+  snapshot, including repairs that left the statement unchanged.
+
+Both return just the lemma ID and proof. Check the statement in the window
+or with `lookup_lemmas` before citing it: a proof may use an argument not
+mentioned in the statement, or show that its hypotheses are inconsistent.
+Results include as many whole proofs as fit before the reply reserve. Only
+if the first won't fit can it be shortened to a prefix, marked
+`"truncated": true` with the original `total_characters`.
+
+`search_library` searches the conjecture's [library](#the-library)
 rather than the DAG, and is offered whenever the library has an index.
 
 Tools are plug-ins under `proofs/tools/`
-(`lookup_lemmas/`, `search_lemmas/`, `search_library/`, `plans/`, `run_code/`), listed in a registry in
+(`lookup_lemmas/`, `search_lemmas/`, `lookup_proof/`, `search_proofs/`,
+`search_library/`, `plans/`, `run_code/`), listed in a registry in
 `proofs/tools/__init__.py`; for every agent call each one decides whether
 to offer itself. A tool is a name, a JSON Schema for its arguments, a
 handler, a hint (what the prompt tells the model about it) and its own
 round limit (`proofs/tools/base.py`). `reason()` runs the loop — at most
 `tools.max_rounds` (8) rounds per call unless a tool asks for more,
 `tools.max_lookup` (10) lemmas per lookup, `tools.max_search` (5) per
-search and `tools.max_library` (3) passages per library search (see
+statement search, `tools.max_search_proofs` (3) proofs per proof search
+and `tools.max_library` (3) passages per library search (see
 [Settings](#settings)) —
 using native tool calls where the server supports them and a JSON protocol
 otherwise (`--tool-mode`). In both modes, each tool turn carries back the
@@ -1645,7 +1666,8 @@ drawn once, so two loops never commit under one.
   failed.
 
 **What triggers a review?** Start without a plan, request one at the manual
-menu, lose an important lemma (suspension or removal), or commit
+menu, lose an important lemma (suspension or removal), encounter a newly
+active obstruction on the current plan, or commit
 `run.replan_every` (default 5) results from the active plan in this run.
 `-1` disables the last trigger only. Candidates keep their originating plan,
 even across revisions, replans and restarts. Buffered work, generators already
@@ -1657,8 +1679,60 @@ they stay pending unless pruned, and suspended ones can be shown again if
 reinstated. Selecting a historical plan with unavailable important lemmas
 requests reassessment rather than forbidding the strategy.
 
+**What if the planner gives an unusable answer?** A rejected decision publishes
+nothing. The next prompt explains the error and lists any unanswered obstruction
+IDs. After three rejected decisions, workers keep using the current plan but
+automatic retries pause until the proof DAG changes or you request a review.
+Buffer changes and rejected lemmas don't release the pause. The review remains
+pending; the retry count and error message are local to this invocation.
+If there's no initial plan and no work left that could change the DAG, the
+run stops with an error rather than waiting indefinitely. Resume to try again.
+
+**Obstructions and challenges.** A conditional result can be true precisely
+because its hypotheses are impossible. The planner can record this against
+an existing plan, even while switching to another one. An obstruction gives
+the plan ID, an explanation of what rules the strategy out, and at least one
+available supporting lemma ID and its role. The planner can
+infer the problem from the proof itself. A challenge explains why a particular
+obstruction may be mistaken; a purely logical criticism needs no lemma.
+Neither is mathematical evidence or a ban on exploring a strategy.
+
+Any successful planner action can include `obstructions` and `challenges` in
+its final answer. They are separate, immutable records in the run's `plans/`
+stream, not changes to the plan or its ID. The system records each support's
+statement hash, and its proof hash if the planner specified `uses_proof: true`.
+Invalid or stale notes are skipped individually, never silently rebound to a
+new version. Cancelled and superseded reviews publish no notes.
+
+- A note is **inactive** if any support disappears, is suspended or changes
+  the text it depends on. Otherwise an obstruction is **disputed** while any
+  applicable challenge exists, **active** otherwise.
+- A plan is **obstructed** by an active direct obstruction. **Ancestor
+  obstructed** warns that a parent strategy further up the graph has one;
+  a branch may no longer require that hypothesis. Otherwise the plan is **open**.
+- To keep a strategy, the planner must answer each active direct obstruction
+  shown in the review. Re-selecting or rewriting the identical plan is still
+  a continuation. Adopting another plan requires answering all its active
+  direct obstructions. Each answer must be either a valid challenge or an
+  `obstruction_responses` entry with the `obstruction_id` and a nonempty
+  `explanation` of why continuing makes sense. The latter is just for this
+  decision: it neither disputes the obstruction nor publishes a note.
+- A missing answer rejects the decision before publication. When keeping
+  a plan, the planner also acknowledges any new obstructions it publishes
+  against that plan. They stay active without immediately triggering another
+  review. Concurrent or omitted warnings still need review. Acknowledgements
+  survive restarts. If a warning stops applying and later becomes active
+  again, it warrants another review. Ancestor warnings are advisory only.
+
+The lemma generator gets the strategy and progress, not the planner's
+obstruction and challenge notes. Workers use the last planning snapshot
+when choosing tasks. Changes to supporting lemmas can trigger reviews
+without reading `plans/`. Changes only to another run's plan streams are
+seen at the next review, installation or restart, not on every task.
+
 **What is shared?** Commit `plans/` alongside `dags/`. The planner can use
-`list_plans` (recent or by ancestry), `search_plans` and `lookup_plan`.
+`list_plans` (recent or by ancestry), `search_plans` (including annotations)
+and `lookup_plan` (including paged notes, challenges and their current status).
 Plan IDs hash the strategy and its parents, not timestamps, authors or results.
 If Bob adopts Alice's plan, his results are appended to **Bob's** plan stream,
 grouped by plan ID at review or clean shutdown, including a controlled Ctrl-C
@@ -1716,6 +1790,11 @@ explicitly change it. Proofs and verification go to an available worker,
 not an extra model slot. A candidate another worker has already claimed or
 finished is no longer selectable. In either menu, `q` stops the whole run;
 in-flight lemmas go into the checkpoint and resume next time.
+
+An explicit shortcut overrides a conflicting default with a warning. For
+example, `--hotkey m` makes `m` toggle modes and disables the default menu
+shortcut. Use `--hotkey m --menu-hotkey k` to keep both actions available.
+Assigning the same key to both flags explicitly is an error.
 
 ### Checkpointing and resuming
 
@@ -1817,7 +1896,9 @@ proofs/
     base.py            # Tool, ToolSet and the two tool-calling protocols
     plans/             # list_plans, search_plans and lookup_plan (planner only)
     lookup_lemmas/     # reading a proved lemma by id
-    search_lemmas/     # finding proved lemmas by words or citations; index.py, the search index
+    search_lemmas/     # finding proved lemmas by words or citations; index.py, shared FTS5 machinery
+    lookup_proof/      # reading one proof by lemma id
+    search_proofs/     # finding arguments in proof text across the DAG
     search_library/    # searching the library's passages (never offered to verifiers)
     run_code/
       tool.py          # the run_code tool
@@ -2150,12 +2231,13 @@ which do not take `-1`. Unlimited tool rounds are still bounded by the context w
 | `run.max_rejected_lemmas` | 4 | `--max-rejected-lemmas` | Rejected lemmas the planning agents are shown. |
 | `run.max_loop_restarts` | 3 | `--max-loop-restarts` | Restarts in a row of a crashed thread before it is given up. |
 | `run.citation_recheck_base` | 2 | `--citation-recheck-base` | Direct citation check probability `p^(-d)`; `1` always, `-1` off. |
-| `run.replan_every` | 5 | `--replan-every` | New results from the active plan before review. `-1` disables periodic reviews, not operator requests or loss of important lemmas. |
+| `run.replan_every` | 5 | `--replan-every` | New results from the active plan before review. `-1` disables periodic reviews, not operator requests, loss of important lemmas or active direct obstructions. |
 | `run.checkpoint_interval` | 60 | `--checkpoint-interval` | Seconds from the first pending change to a shared checkpoint. `0` writes every change immediately. |
 | `tools.max_rounds` | 8 | `--max-tool-rounds` | Tool rounds one agent call may spend before it must answer. |
 | `tools.code_rounds` | 8 | `--max-code-rounds` | The same, for a call offered `run_code`. |
 | `tools.max_lookup` | 10 | `--max-lookup` | Lemmas one `lookup_lemmas` call may return. |
 | `tools.max_search` | 5 | `--max-search` | Lemmas one `search_lemmas` call may return. |
+| `tools.max_search_proofs` | 3 | `--max-search-proofs` | Proofs one `search_proofs` call may return. |
 | `tools.max_library` | 3 | `--max-library` | Passages one `search_library` call may return. |
 | `llm.max_retries` | 3 | `--max-retries` | Attempts at one model call. |
 | `llm.max_compaction_passes` | 2 | `--max-compaction-passes` | Compaction-and-resume passes one truncated call may get. |

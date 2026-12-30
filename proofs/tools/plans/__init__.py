@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 
+from ...planning.obstructions import Assessment
 from ..base import Tool, fit_entries
 
 _ID = {'type': 'string', 'description': 'Full plan hash.'}
@@ -13,10 +14,10 @@ _SPECS = {
         {'id': _ID, 'direction': {'type': 'string', 'enum': ['ancestors', 'descendants']},
          'depth': {'type': 'integer', 'minimum': 1}}, []),
     'search_plans': (
-        'Search strategy text by words, returning matching plans and short summaries.',
+        'Search strategies, obstructions and challenges by words; returns plans and short summaries.',
         {'query': {'type': 'string'}}, ['query']),
     'lookup_plan': (
-        'Read a strategy and page through its immediate parents, children and result IDs.',
+        'Read a strategy, obstructions and challenges with current status, parents, children and results.',
         {'id': _ID}, ['id']),
 }
 
@@ -37,9 +38,11 @@ class PlanTool:
         if call.role != 'planner' or graph is None or not graph.plans:
             return None
         description, fields, required = _SPECS[self.name]
+        lemmas = call.lemmas or {}
+        assessment = Assessment(graph, lemmas, call.suspended)
 
         def unavailable(lid):
-            return lid not in call.lemmas or lid in call.suspended
+            return lid not in lemmas or lid in call.suspended
 
         def handler(args, budget):
             offset = _number(args, 'offset', 0)
@@ -51,6 +54,10 @@ class PlanTool:
             if self.name == 'lookup_plan':
                 plan = graph.plans[pid]
                 entries = [('parents', p) for p in plan.parents]
+                for oid in assessment.direct(pid):
+                    entries.append(('obstructions', oid))
+                    entries.extend(('challenges', cid) for cid in sorted(graph.by_obstruction.get(oid, ())))
+                entries.extend(('ancestor_obstructions', oid) for oid in assessment.inherited(pid))
                 entries.extend(('children', p) for p in sorted(graph.children.get(pid, ())))
                 entries.extend(('results', lid) for lid in sorted(graph.results.get(pid, ())))
             elif self.name == 'search_plans':
@@ -69,10 +76,15 @@ class PlanTool:
             def render(page, omitted):
                 if self.name == 'lookup_plan':
                     out = plan.view()
-                    out.update(parents=[], children=[], results=[], unavailable=[
+                    out.update(status=assessment.plan_status(pid), obstructions=[], challenges=[],
+                               ancestor_obstructions=[], parents=[], children=[], results=[], unavailable=[
                         item.id for item in plan.important_lemmas if unavailable(item.id)])
                     for kind, ref in page:
-                        if kind == 'results':
+                        if kind in ('obstructions', 'ancestor_obstructions'):
+                            out[kind].append(assessment.view(graph.obstructions[ref]))
+                        elif kind == 'challenges':
+                            out[kind].append(assessment.view(graph.challenges[ref]))
+                        elif kind == 'results':
                             out[kind].append(ref)
                             if unavailable(ref) and ref not in out['unavailable']:
                                 out['unavailable'].append(ref)
@@ -83,7 +95,8 @@ class PlanTool:
                     out = {'plans': []}
                     for ref in page:
                         p = graph.plans[ref]
-                        row = {'id': p.id, 'title': p.title, 'parents': p.parents}
+                        row = {'id': p.id, 'title': p.title, 'parents': p.parents,
+                               'status': assessment.plan_status(ref)}
                         if self.name == 'search_plans':
                             row['summary'] = p.plan_summary[:200]
                         out['plans'].append(row)

@@ -270,11 +270,15 @@ class HotKey:
             self.resume()
 
     def hint(self) -> str:
-        if not self.available or not self.keys:
+        if not self.available:
             return ""
-        keys = "/".join(sorted(self.keys))
-        menu = f", '{self.menu_key}' to open the menu once" if self.menu_key else ''
-        return f"(press '{keys}' to switch between manual and auto{menu})"
+        hints = []
+        if self.keys:
+            keys = "/".join(sorted(self.keys))
+            hints.append(f"'{keys}' to switch between manual and auto")
+        if self.menu_key:
+            hints.append(f"'{self.menu_key}' to open the menu once")
+        return f"(press {', '.join(hints)})" if hints else ""
 
 
 class NullHotKey(HotKey):

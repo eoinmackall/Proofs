@@ -6,7 +6,9 @@ The message gives the conjecture, proved lemmas (each with its id and
 statement), any axioms, the target lemma, and one of four failures.
 If the target is the conjecture itself, or the statement that it is false,
 only a proof of that exact statement settles the conjecture: a revised or
-new statement becomes an ordinary lemma.
+new statement becomes an ordinary lemma. When proof tools are available,
+look for arguments that could repair the attempt or show why its hypotheses
+cannot hold together. Check a lemma's statement before relying on it.
 
 The four failures:
 - A rejected proof: the prover's purported proof and the verifier's reasons for

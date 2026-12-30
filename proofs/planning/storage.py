@@ -9,16 +9,16 @@ import threading
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from ..core import locking, streams
 from .graph import PlanGraph
-from .records import VERSION, Plan, strings, valid_id
+from .records import VERSION, Annotation, Obstruction, Plan, annotation, strings, valid_id
 
 DIR_NAME = 'plans'
-_Row = tuple[Plan, str] | tuple[str, tuple[str, ...]]
+_Row = tuple[Plan, str] | tuple[str, tuple[str, ...]] | Annotation
 
 
 @dataclass
@@ -37,6 +37,11 @@ def _parse(row: dict) -> _Row:
             raise ValueError('plan content does not match its hash')
         created = row.get('created_at')
         return plan, created if isinstance(created, str) else ''
+    if row.get('type') in ('obstruction', 'challenge'):
+        note = annotation(row)
+        if row.get('id') != note.id:
+            raise ValueError('annotation content does not match its hash')
+        return note
     if row.get('type') == 'results' and valid_id(row.get('plan_id')):
         if 'lemma_ids' not in row:
             raise ValueError('missing lemma_ids')
@@ -124,7 +129,11 @@ class PlanStore:
                 additions = [row for part in files.values() for row in part.rows]
             if rebuild or additions:
                 delta = PlanGraph()
-                for key, value in additions:
+                for row in additions:
+                    if isinstance(row, Annotation):
+                        delta.annotate(row)
+                        continue
+                    key, value = row
                     if isinstance(key, Plan):
                         delta.add(key, value)
                     else:
@@ -133,9 +142,10 @@ class PlanStore:
             self._files = files
             return self._graph
 
-    def publish(self, results: dict[str, str], plan: Plan | None = None, model: str = '') -> None:
+    def publish(self, results: dict[str, str], plan: Plan | None = None, model: str = '',
+                annotations: tuple[Annotation, ...] = ()) -> None:
         """results maps candidate ID to origin. Replaying an interrupted batch is harmless."""
-        if not results and plan is None:
+        if not results and plan is None and not annotations:
             return
         groups = defaultdict(list)
         for lid, pid in results.items():
@@ -150,7 +160,9 @@ class PlanStore:
             for pid, ids in groups.items():
                 self.writer.append({'type': 'results', 'version': VERSION,
                                     'plan_id': pid, 'lemma_ids': ids})
+            metadata = {'version': VERSION, 'created_at': datetime.now(UTC).isoformat(), 'model': model}
             if plan is not None:
-                self.writer.append({'type': 'plan', 'version': VERSION, **plan.view(),
-                                    'created_at': datetime.now(UTC).isoformat(),
-                                    'model': model})
+                self.writer.append({'type': 'plan', **metadata, **plan.view()})
+            for note in annotations:
+                kind = 'obstruction' if isinstance(note, Obstruction) else 'challenge'
+                self.writer.append({'type': kind, **metadata, **asdict(note)})

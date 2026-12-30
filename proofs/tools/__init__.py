@@ -1,7 +1,7 @@
 """Tools the agents can call, and which of them an agent call is offered.
 
 Each tool is a plug-in in a package of its own (lookup_lemmas/,
-search_lemmas/, search_library/, run_code/):
+search_proofs/, search_library/, run_code/, ...):
 an object with a name and an offer(ctx, call) that returns the Tool to offer
 the call described by call (Call), or None. The registry below lists them;
 offered() asks each in turn, and a call offered nothing carries no tools at
@@ -16,10 +16,12 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol, Set
 
 from .base import NO_ROOM, Tool, ToolSet, cut_to_budget, restore_result
 from .lookup_lemmas import LookupLemmas
+from .lookup_proof import LookupProof
 from .plans import PlanTool
 from .run_code.tool import RunCode
 from .search_lemmas import SearchLemmas
 from .search_library import SearchLibrary
+from .search_proofs import SearchProofs
 
 __all__ = [
     "Call", "NO_ROOM", "Tool", "ToolPlugin", "ToolSet", "cut_to_budget",
@@ -51,6 +53,17 @@ class Call:
     hidden: int = 0
     # Already scoped to the run's visibility, frozen for this planner call.
     plans: Any = None
+
+    def can_read_proof(self, lid: str) -> bool:
+        # The call can exclude more than the DAG suspends (e.g. a repair).
+        return (lid in self.lemmas and lid in self.dag.lemmas
+                and lid not in self.suspended and not self.dag.suspension().has(lid))
+
+    def offers_proofs(self) -> bool:
+        # Even a complete statement window contains no proof text.
+        return (self.role in ("planner", "lemma_generator", "prover", "reviser")
+                and self.dag is not None and self.lemmas is not None
+                and any(self.can_read_proof(lid) for lid in self.lemmas))
 
 
 class ToolPlugin(Protocol):
@@ -85,6 +98,8 @@ def offered(ctx: Any, call: Call) -> Optional[ToolSet]:
 
 register(LookupLemmas())
 register(SearchLemmas())
+register(LookupProof())
+register(SearchProofs())
 register(SearchLibrary())
 register(RunCode())
 register(PlanTool('list_plans'))

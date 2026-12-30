@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .records import Plan, valid_id
+from .graph import PlanGraph
+from .obstructions import Assessment, DIRECT_LIMIT
+from .records import Annotation, Obstruction, Plan, valid_id
 
 # A keep decision doesn't rewrite the plan's progress. Give the generator a
 # little continuity without putting the reviewed results back in the queue.
@@ -18,6 +20,9 @@ def validate_planning(raw: object) -> dict:
     pid = raw.get('active_plan')
     if pid is not None and not valid_id(pid):
         raise ValueError('invalid active_plan')
+    acknowledged = raw.get('acknowledged_obstructions', [])
+    if not isinstance(acknowledged, list) or not all(map(valid_id, acknowledged)) or (acknowledged and not pid):
+        raise ValueError('invalid acknowledged_obstructions')
     for name in ('unreviewed', 'unpublished'):
         mapping = raw.get(name, {})
         if not isinstance(mapping, dict) or not all(
@@ -45,17 +50,28 @@ def validate_planning(raw: object) -> dict:
 
 
 @dataclass(frozen=True)
-class Review:
+class Progress:
+    """The plan and lemma window inputs shared with the generator."""
     active: Plan | None
     current: tuple[str, ...]
     earlier: tuple[str, ...]
-    unavailable: frozenset[str]
-    revision: int
-    recent: tuple[str, ...] = ()
+    recent: tuple[str, ...]
 
     @property
     def important(self) -> tuple[str, ...]:
         return tuple(i.id for i in self.active.important_lemmas) if self.active else ()
+
+
+@dataclass(frozen=True)
+class Review(Progress):
+    """Planner-only context and the periods its answer may acknowledge."""
+    unavailable: frozenset[str]
+    revision: int
+    obstructions: tuple[tuple[str, int], ...] = ()
+
+    @property
+    def obstruction_ids(self) -> tuple[str, ...]:
+        return tuple(oid for oid, _ in self.obstructions)
 
 
 @dataclass
@@ -71,6 +87,10 @@ class PlanningState:
     unavailable: frozenset[str] = frozenset()
     revision: int = 0
     requested: bool = False
+    graph: PlanGraph = field(default_factory=PlanGraph)
+    active_obstructions: dict[str, int] = field(default_factory=dict)
+    acknowledged: set[str] = field(default_factory=set)
+    _period: int = 0
     # Version 2: local context for the first review, never automatically published.
     legacy: dict | None = None
 
@@ -83,7 +103,7 @@ class PlanningState:
             self.recent = (lid, *self.recent[:RECENT_RESULTS - 1])
 
     def due(self, every: int, dag=None) -> bool:
-        if not self.active or self.requested:
+        if not self.active or self.requested or self.active_obstructions.keys() - self.acknowledged:
             return True
         if every < 0 or len(self.since_review) < every:
             return False
@@ -105,8 +125,15 @@ class PlanningState:
         suspended = dag.suspension().suspended
         missing = frozenset(item.id for item in self.active.important_lemmas
                             if item.id not in dag.lemmas or item.id in suspended)
+        assessment = Assessment(self.graph, dag.lemmas, suspended)
+        active = assessment.active(self.active.id)
+        changed = active != self.active_obstructions.keys() or not self.acknowledged <= active
+        if changed:
+            self._period += 1
+            self.active_obstructions = {oid: self.active_obstructions.get(oid, self._period) for oid in active}
+            self.acknowledged.intersection_update(active)
         if missing == self.unavailable:
-            return False
+            return changed
         if missing - self.unavailable:
             self.requested = True
             self.revision += 1
@@ -121,13 +148,20 @@ class PlanningState:
                 self.since_review.discard(lid)
         self.recent = tuple(lid for lid in self.recent if lid in dag.lemmas)
 
-    def snapshot(self) -> Review:
+    def progress(self) -> Progress:
         pid = self.active.id if self.active else None
-        return Review(self.active, tuple(k for k, v in self.unreviewed.items() if v == pid),
-                      tuple(k for k, v in self.unreviewed.items() if v != pid),
-                      self.unavailable, self.revision, self.recent)
+        return Progress(self.active, tuple(k for k, v in self.unreviewed.items() if v == pid),
+                        tuple(k for k, v in self.unreviewed.items() if v != pid), self.recent)
 
-    def apply(self, plan: Plan, review: Review, shown: set[str], dag) -> None:
+    def snapshot(self) -> Review:
+        progress = self.progress()
+        ordered = sorted(self.active_obstructions, key=lambda oid: (oid in self.acknowledged, oid))
+        return Review(progress.active, progress.current, progress.earlier, progress.recent,
+                      self.unavailable, self.revision,
+                      tuple((oid, self.active_obstructions[oid]) for oid in ordered[:DIRECT_LIMIT]))
+
+    def apply(self, plan: Plan, review: Review, shown: set[str], dag,
+              responses: frozenset[str] = frozenset(), published: tuple[Annotation, ...] = ()) -> None:
         # A fallback may have fitted a smaller prompt. Only acknowledge the
         # results that made it into the successful call, never concurrent ones.
         for lid in (*review.current, *review.earlier):
@@ -142,14 +176,27 @@ class PlanningState:
             self.since_review.clear()
             self.recent = ()
             self.unavailable = frozenset()
+            self.active_obstructions.clear()
+            self.acknowledged.clear()
         self.active = plan
         self.legacy = None
         self.observe(dag)
+        if plan == review.active:
+            self.acknowledged.update(oid for oid, period in review.obstructions
+                                     if oid in responses and self.active_obstructions.get(oid) == period)
+            # The planner already knows its own new warnings. Only the notes
+            # actually appended by this decision qualify, not concurrent or
+            # previously omitted warnings (even if the reply repeated one).
+            self.acknowledged.update(note.id for note in published if isinstance(note, Obstruction)
+                                     and note.id in self.active_obstructions)
+        else:
+            self.acknowledged.update(responses.intersection(self.active_obstructions))
 
     def checkpoint(self, independent: bool) -> dict:
         return {'independent': independent, 'active_plan': self.active.id if self.active else None,
                 'unreviewed': self.unreviewed.copy(), 'unpublished': self.unpublished.copy(),
                 'unavailable': sorted(self.unavailable), 'requested': self.requested,
+                'acknowledged_obstructions': sorted(self.acknowledged),
                 'since_review': sorted(self.since_review), 'recent': list(self.recent),
                 'legacy': self.legacy}
 
@@ -163,7 +210,8 @@ class PlanningState:
         fresh = raw.get('since_review')
         if fresh is None:
             fresh = [lid for lid, p in pending.items() if p == pid][raw.get('deferred', 0):]
-        return cls(active=graph.plans.get(pid), unreviewed=pending.copy(),
+        return cls(active=graph.plans.get(pid), graph=graph, unreviewed=pending.copy(),
+                   acknowledged=set(raw.get('acknowledged_obstructions', ())),
                    unpublished={lid: p for lid, p in raw.get('unpublished', {}).items()
                                 if lid not in graph.results.get(p, ())},
                    unavailable=frozenset(raw.get('unavailable', ())),

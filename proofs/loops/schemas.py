@@ -24,6 +24,12 @@ _LEMMA_SCHEMA: Dict[str, Any] = {
 }
 
 
+_SUPPORTS = {"type": "array", "items": {
+    "type": "object", "properties": {
+        "id": {"type": "string"}, "role": {"type": "string"}, "uses_proof": {"type": "boolean"}},
+    "required": ["id", "role"],
+}}
+
 # The planner does not propose lemmas (the lemma generator does): it writes
 # a summary and the ordered priorities the generator works from. The
 # generator uses _LEMMA_SCHEMA for its batch.
@@ -38,6 +44,22 @@ PLANNER_SCHEMA: Dict[str, Any] = {
         "rationale": {"type": "string"},
         **{k: {"type": "array", "items": {"type": "string"}}
            for k in ("parents", "priorities", "obstacles", "alternatives")},
+        "obstructions": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "plan_id": {"type": "string"}, "explanation": {"type": "string"}, "supports": _SUPPORTS},
+            "required": ["plan_id", "explanation", "supports"],
+        }},
+        "obstruction_responses": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "obstruction_id": {"type": "string"}, "explanation": {"type": "string"}},
+            "required": ["obstruction_id", "explanation"],
+        }},
+        "challenges": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "obstruction_id": {"type": "string"}, "explanation": {"type": "string"},
+                "supports": _SUPPORTS},
+            "required": ["obstruction_id", "explanation"],
+        }},
         "important_lemmas": {"type": "array", "items": {
             "type": "object", "properties": {"id": {"type": "string"}, "role": {"type": "string"}},
             "required": ["id", "role"],

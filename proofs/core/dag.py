@@ -546,17 +546,20 @@ class Dag:
             if str(ref.get("lemma_id") or "") == str(lemma_id)
         ]
 
-    def proofs(self, lemma_ids: Iterable[str]) -> Dict[str, str]:
+    def proofs(self, lemma_ids: Iterable[str], *, missing_ok: bool = False) -> Dict[str, str]:
         """The proofs of the lemmas' current versions (read)."""
-        return {lid: rec["proof"] for lid, rec in self.read(lemma_ids, ("proof",)).items()}
+        records = self.read(lemma_ids, ("proof",), missing_ok=missing_ok)
+        return {lid: rec["proof"] for lid, rec in records.items()}
 
-    def read(self, lemma_ids: Iterable[str],
-             fields: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    def read(self, lemma_ids: Iterable[str], fields: Sequence[str], *,
+             missing_ok: bool = False) -> Dict[str, Dict[str, Any]]:
         """The given fields of the stream records of the lemmas' current
         versions. Seek straight to each record. A path and offset are only
         hints: a record is taken only when its id and proof hash match. On
         a move (a prune, a pull) the streams are scanned again under the
-        workspace lock, so a prune in progress is waited for, not raced."""
+        workspace lock, so a prune in progress is waited for, not raced.
+        A search can skip versions no longer on disk (missing_ok); even
+        then, never substitute another version or ignore a read error."""
         by_file: Dict[str, List[str]] = {}
         for lid in lemma_ids:
             by_file.setdefault(self.lemmas[lid]['file'], []).append(lid)
@@ -605,7 +608,7 @@ class Dag:
                                 break
             except OSError as exc:
                 raise streams.StreamError(self.root / DIR_NAME, 0, f'cannot be read: {exc}') from exc
-        if missing:
+        if missing and not missing_ok:
             lid = min(missing)
             node = self.lemmas[lid]
             raise RecordMissing(self.root / node['file'], node['line'], _CHANGED.format(lid), lid)

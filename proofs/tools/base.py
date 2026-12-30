@@ -33,8 +33,8 @@ Every result lands in a prompt that shares one context window with the
 answer still to come, so run() takes the room left for it, in characters
 (reason() works it out before each call, keeping its reply reserve out of
 it). A tool that knows its own structure trims to whole entries
-(fit_entries: lookup_lemmas and search_lemmas return whole statements); any
-other result is cut at a line boundary, with a marker saying so. If the
+(fit_entries: always whole statements; optionally a marked proof prefix);
+other results are cut at a line boundary, with a marker saying so. If the
 full prompt counts higher than expected, reason() can apply a smaller
 budget, or restore more of the result on a fresh task, without calling
 the handler a second time.
@@ -135,12 +135,11 @@ def cut_to_budget(text: str, budget: Optional[int]) -> str:
 
 
 def fit_entries(entries: List[Any], render: Callable[[List[Any], int], str],
-                budget: Optional[int]) -> str:
-    """The trim of a tool that returns whole entries (lookup_lemmas,
-    search_lemmas): render(entries, 0) when it fits the budget, or there is
-    none; else render(the first k, how many were left out) for the largest
-    k that fits; NO_ROOM when not even one does. Half a statement is worse
-    than none — the model would build on a hypothesis list cut short."""
+                budget: Optional[int], *, partial_field: Optional[str] = None) -> str:
+    """Render the largest initial page that fits. Never cut a statement:
+    the model could build on a hypothesis list cut short. A tool may opt
+    into a marked prefix of one field when even the first entry won't fit.
+    Always refit from the originals, including after a NO_ROOM view."""
     text = render(entries, 0)
     full_size = len(text)
     if budget is not None and full_size > budget:
@@ -150,9 +149,24 @@ def fit_entries(entries: List[Any], render: Callable[[List[Any], int], str],
             if len(trial) > budget:
                 break
             text = trial
+        if text == NO_ROOM and entries and partial_field:
+            first = entries[0]
+            value = first[partial_field]
+            # Measure the actual JSON including escaping, the marker and
+            # pagination. A raw character can cost more than one on output.
+            lo, hi = 1, min(len(value) - 1, budget)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                partial = {**first, partial_field: value[:mid],
+                           "truncated": True, "total_characters": len(value)}
+                trial = render([partial], len(entries) - 1)
+                if len(trial) <= budget:
+                    text, lo = trial, mid + 1
+                else:
+                    hi = mid - 1
     page = _ResultPage(text)
     page.full_size = full_size
-    page.refit = lambda size: fit_entries(entries, render, size)
+    page.refit = lambda size: fit_entries(entries, render, size, partial_field=partial_field)
     return page
 
 

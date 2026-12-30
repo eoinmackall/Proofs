@@ -245,6 +245,23 @@ def _positive(text: str) -> int:
     return n
 
 
+def _hotkeys(toggle: str | None, menu: str | None) -> tuple[str, str, str]:
+    """Explicit shortcuts outrank defaults. An empty toggle disables both."""
+    if menu and (len(menu) != 1 or menu.isspace()):
+        raise ValueError('--menu-hotkey must be a single key or empty')
+    if toggle == '':
+        return '', '', ''
+    keys = HOTKEY_KEYS if toggle is None else toggle
+    key = 'm' if menu is None else menu
+    if not key or key.lower() not in keys.lower():
+        return keys, key, ''
+    if menu is None:
+        return keys, '', f"--hotkey uses '{key}'; disabling the default menu shortcut."
+    if toggle is None:
+        return '', key, f"--menu-hotkey uses '{key}'; disabling the default mode shortcut."
+    raise ValueError('--menu-hotkey and --hotkey must be different')
+
+
 def main(
     argv: Optional[List[str]] = None,
     prog: Optional[str] = None,
@@ -343,13 +360,14 @@ def main(
              "either way.",
     )
     parser.add_argument(
-        "--hotkey", default=HOTKEY_KEYS,
+        "--hotkey",
         help=f"Key that toggles between manual and automatic mid-run "
              f"(default: {HOTKEY_KEYS!r}). Pass '' to disable both shortcuts.",
     )
     parser.add_argument(
-        '--menu-hotkey', default='m', metavar='KEY',
-        help="Open the manual menu once without changing mode (default: 'm'; '' disables it).",
+        '--menu-hotkey', metavar='KEY',
+        help="Open the manual menu once without changing mode (default: 'm'; '' disables it). "
+             "An explicit shortcut overrides a conflicting default.",
     )
     parser.add_argument(
         "--ui", choices=("auto", "live", "plain"), default="auto",
@@ -365,10 +383,10 @@ def main(
     add_tool_flags(parser)
     add_code_flags(parser)
     args = parser.parse_args(argv)
-    if args.menu_hotkey and (len(args.menu_hotkey) != 1 or args.menu_hotkey.isspace()):
-        parser.error('--menu-hotkey must be a single key or empty')
-    if args.menu_hotkey and args.menu_hotkey.lower() in args.hotkey.lower():
-        parser.error('--menu-hotkey and --hotkey must be different')
+    try:
+        args.hotkey, args.menu_hotkey, hotkey_warning = _hotkeys(args.hotkey, args.menu_hotkey)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.comments_file is not None:
         args.comments_file = args.comments_file.absolute()
         try:
@@ -462,9 +480,11 @@ def main(
     # The listener puts the terminal in cbreak mode, so it has to be stopped on
     # every exit path — including a traceback — or the shell you return to has
     # no echo. Hence try/finally rather than a stop() at the end of the run.
+    if hotkey_warning:
+        ctx.ui.log(f'warning: {hotkey_warning}', err=True)
     ctx.run.hotkey = HotKey(
         args.hotkey,
-        enabled=bool(args.hotkey),
+        enabled=bool(args.hotkey or args.menu_hotkey),
         menu_key=args.menu_hotkey,
         on_press=lambda: ctx.ui.log(
             f"\nMode change queued: "

@@ -5,7 +5,9 @@ target statement: it may be true or false.
 
 You decide which of the proved lemmas that your work needs; nothing has been
 chosen for you. Read their statements, use the ones that help, and ignore the
-rest.
+rest. When proof tools are available, look for arguments you can adapt.
+A citation gives you the stated result, not every intermediate step of its
+proof. If you need such a step, justify it in your own argument.
 
 Each proved lemma is listed with its id, a string like
 "alice/3f9a2c1b4d5e6f70/12". Always cite a lemma by its id, copied verbatim

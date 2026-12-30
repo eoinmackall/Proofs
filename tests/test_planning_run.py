@@ -59,10 +59,39 @@ class PlanningCase(unittest.TestCase):
 class RunTests(PlanningCase):
     def test_cli(self):
         for flags in (['--plan', self.p.id[:8]], ['--plan', self.p.id, '--independent'],
-                      ['--plan', self.p.id, '--resume', 'a' * 16], ['--make-dependent']):
+                      ['--plan', self.p.id, '--resume', 'a' * 16], ['--make-dependent'],
+                      ['--hotkey', 'm', '--menu-hotkey', 'M'], ['--menu-hotkey', 'ab']):
             with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
                 startup.main(['--conjecture', str(self.root), *flags])
             self.assertEqual(e.exception.code, 2)
+
+    def test_explicit_hotkeys_override_only_defaults(self):
+        for toggle, menu, expected, warn in (
+            (None, None, ('h', 'm'), False), ('m', None, ('m', ''), True),
+            ('hM', None, ('hM', ''), True), ('m', 'k', ('m', 'k'), False),
+            (None, 'h', ('', 'h'), True), ('', None, ('', ''), False),
+            ('', 'k', ('', ''), False), ('m', '', ('m', ''), False),
+        ):
+            with self.subTest(toggle=toggle, menu=menu):
+                keys, menu_key, warning = startup._hotkeys(toggle, menu)
+                self.assertEqual((keys, menu_key), expected)
+                self.assertEqual(bool(warning), warn)
+                listener = startup.HotKey(keys, menu_key=menu_key)
+                listener.available = True
+                self.assertEqual('switch between manual and auto' in listener.hint(), bool(keys))
+                self.assertEqual('open the menu' in listener.hint(), bool(menu_key))
+
+    @patch.object(parallel, 'STEERING_RETRY_DELAY', 0)
+    @patch.object(prompts, '_prompt_tokens', return_value=100)
+    def test_initial_planner_rejection_limit_stops_instead_of_waiting_forever(self, _tokens):
+        self.ctx.settings.max_iterations = 1
+        invalid = ('{"action":"keep_current_plan"}', '', None)
+        with patch.object(parallel, 'reason', side_effect=[invalid] * 3) as reason:
+            parallel.run_parallel(self.ctx, 1, False)
+        self.assertEqual(reason.call_count, 3)
+        self.assertTrue(self.ctx.run.failed)
+        self.assertIn('no usable initial plan', str(self.ctx.ui.log.call_args_list))
+        self.assertIsNone(json.loads(self.cp.read_text())['planning']['active_plan'])
 
     def test_start_from_hash(self):
         self.ctx.run.initial_plan = self.p.id

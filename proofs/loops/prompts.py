@@ -65,11 +65,9 @@ def agent_tools(
     suspended: Optional[Collection[str]] = None,
     *, plans=None,
 ) -> Optional["tools_mod.ToolSet"]:
-    """The tools an agent shown the lemma window is offered (tools/): today
-    lookup_lemmas and search_lemmas, over the same lemmas the window chose
-    from, when the window leaves some out; and run_code under the role's
-    hint, when the run was given --tools and the role has one. None when no
-    tool offers itself, so a small DAG's prompts carry no tools."""
+    """Offer tools over the same snapshot as the window. Statement tools
+    are needed only when it leaves lemmas out; proofs are never in the
+    window. The exclusions also cover a repair's forbidden citations."""
     shown, hidden = lemma_window(ctx, dag, suspended)
     return tools_mod.offered(ctx, tools_mod.Call(
         role=role, lemmas=dag.lemmas, suspended=set(suspended or ()),

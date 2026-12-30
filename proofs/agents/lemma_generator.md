@@ -26,8 +26,10 @@ Propose lemmas that move the plan forward. They must be distinct from
 each other and from everything already known: never reuse, restate, or
 reword a statement that is among the proved lemmas, the
 possible-lemma list, or the rejected lemmas. When proved lemmas are left
-out of the input and you have the tools, search for each candidate before
-you settle on it. A lemma another loop is already working on is as
+out of the input, use search_lemmas when available to check each candidate
+before you settle on it. Use proof tools to find useful intermediate steps
+and to check that a conditional result's proof doesn't already rule out the
+hypotheses you propose to realise. A lemma another loop is already working on is as
 unavailable as a proved one — the list shows who claims what, so do not
 propose it again.
 

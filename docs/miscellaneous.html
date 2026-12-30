@@ -217,8 +217,14 @@ print('RESULT: {"residues_checked": 2}')</code></pre>
         <ul>
           <li><code>search_lemmas</code>: searches all unsuspended lemmas outside the prompt using an in-memory SQLite <strong>FTS5</strong> BM25 index (built in the background on first use and updated live on commit). Supports phrase/word queries, citation traversal via <code>cites</code> and <code>cited_by</code>, and pagination (capped at <code>tools.max_search</code>, default <code>5</code>).</li>
           <li><code>lookup_lemmas</code>: reads full lemma statements by ID—for chasing citations in <code>cited_lemmas</code> or inspecting search hits (up to <code>tools.max_lookup</code>, default <code>10</code> per call).</li>
+          <li><code>lookup_proof</code>: reads one proof by <code>lemma_id</code>, including for statements already shown in the prompt.</li>
+          <li><code>search_proofs</code>: searches proof text across all available lemmas, regardless of plan. Use words, quoted phrases or prefixes like <code>vacu*</code>. It ranks by BM25 and pages with <code>offset</code> (up to <code>tools.max_search_proofs</code>, default <code>3</code>).</li>
           <li><code>search_library</code>: searches the conjecture’s <a href="#library">library</a> of source material, when it has been indexed. Background only, never cited.</li>
         </ul>
+
+        <p>
+          The planner, lemma generator, prover and reviser can inspect proofs even when every statement fits in the window. Verifiers cannot. Proof tools return just IDs and proofs. If no whole proof fits before the reply reserve, the first proof may be shortened to a prefix marked <code>truncated</code> with its original <code>total_characters</code>.
+        </p>
 
         <h2 id="comments">Private Planner Comments (<code>comments.md</code>)</h2>
         <p>
