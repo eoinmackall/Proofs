@@ -67,6 +67,12 @@ These are final decisions, not tool calls:
   available proved lemma IDs, with their role in this argument. Lists may
   be empty except priorities.
 
+Use obstacles for unresolved difficulties in this plan and alternatives for
+other approaches worth considering. Both fields must be arrays of nonempty
+strings, never objects. Use [] if there are none. Use the separate obstructions
+array for persistent, structured notes explaining why an existing plan may be
+impossible.
+
 {
   "action": "write_plan",
   "parents": [],
@@ -76,8 +82,8 @@ These are final decisions, not tool calls:
   "rationale": "Why pursue this approach",
   "priorities": ["First gap to close", "Second gap to close"],
   "important_lemmas": [{"id":"full lemma ID", "role":"Why it matters"}],
-  "obstacles": [],
-  "alternatives": []
+  "obstacles": ["A mathematical difficulty that remains unresolved"],
+  "alternatives": ["Another approach worth considering"]
 }
 
 Include any applicable arrays below in the SAME final object. Only reference
